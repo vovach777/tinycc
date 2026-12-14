@@ -3289,6 +3289,9 @@ static int elf_output_obj(TCCState *s1, const char *filename)
 
 LIBTCCAPI int tcc_output_file(TCCState *s, const char *filename)
 {
+#ifdef TCC_TARGET_PCCIR
+    return pccir_output_file(s, filename);
+#endif
     s->nb_errors = 0;
     if (s->test_coverage)
         tcc_tcov_add_file(s, filename);

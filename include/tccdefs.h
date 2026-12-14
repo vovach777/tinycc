@@ -186,7 +186,11 @@
     #define __uint128_t struct __uint128__
 
     /* __builtin_va_list */
-#if defined __x86_64__
+#if defined TCC_TARGET_PCCIR
+    typedef char *__builtin_va_list;
+    #define __builtin_va_arg(ap, t) (*(t *)((ap += 8) - 8))
+    #define __builtin_va_copy(dest, src) ((dest) = (src))
+#elif defined __x86_64__
 #if !defined _WIN32
     /* GCC compatible definition of va_list. */
     /* This should be in sync with the declaration in our lib/va_list.c */
