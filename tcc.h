@@ -212,6 +212,9 @@ extern long double strtold (const char *__nptr, char **__endptr);
 #else
 #  define CONFIG_TCC_BCHECK 1 /* enable bound checking code */
 #endif
+#ifdef TCC_TARGET_PCCIR
+#  undef CONFIG_TCC_BCHECK /* IR for cc2.python: no native bound checking */
+#endif
 
 #if defined CONFIG_NEW_MACHO && CONFIG_NEW_MACHO==0
 #  undef CONFIG_NEW_MACHO
