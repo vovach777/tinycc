@@ -1583,7 +1583,7 @@ static void move_reg(int r, int s, int t)
 /* get address of vtop (vtop MUST BE an lvalue) */
 ST_FUNC void gaddrof(void)
 {
-    vtop->r &= ~VT_LVAL;
+    vtop->r &= ~(VT_LVAL | VT_UNALIGNED);
     /* tricky: if saved lvalue, then we can go back to lvalue */
     if ((vtop->r & VT_VALMASK) == VT_LLOCAL)
         vtop->r = (vtop->r & ~VT_VALMASK) | VT_LOCAL | VT_LVAL;
@@ -3906,7 +3906,7 @@ ST_FUNC void vstore(void)
                 sv.c.i = vtop[-1].c.i;
 		sv.sym = NULL;
                 load(r, &sv);
-                vtop[-1].r = r | VT_LVAL;
+                vtop[-1].r = r | VT_LVAL | (vtop[-1].r & VT_UNALIGNED);
             }
 
             r = vtop->r & VT_VALMASK;
@@ -6254,15 +6254,21 @@ special_math_val:
             inc(1, tok);
             next();
         } else if (tok == '.' || tok == TOK_ARROW) {
-            int qualifiers, cumofs;
+            int qualifiers, cumofs, salign, falign, is_unal;
             /* field */ 
             if (tok == TOK_ARROW) 
                 indir();
             qualifiers = vtop->type.t & VT_QUAL;
             test_lvalue();
+            salign = vtop->type.ref ? vtop->type.ref->r : 1;
             /* expect pointer on structure */
             next();
 	    s = find_field(&vtop->type, tok, &cumofs);
+            falign = 1;
+            type_size(&s->type, &falign);
+            is_unal = (falign > 1) &&
+                (salign < falign || (cumofs % falign) != 0 || s->a.packed ||
+                 (s->a.aligned && (1 << (s->a.aligned - 1)) < falign));
             /* add field offset to pointer */
             gaddrof();
             vtop->type = char_pointer_type; /* change type to 'char *' */
@@ -6275,6 +6281,8 @@ special_math_val:
             /* an array is never an lvalue */
             if (!(vtop->type.t & VT_ARRAY)) {
                 vtop->r |= VT_LVAL;
+                if (is_unal)
+                    vtop->r |= VT_UNALIGNED;
 #ifdef CONFIG_TCC_BCHECK
                 /* if bound checking, the referenced pointer must be checked */
                 if (tcc_state->do_bounds_check)
