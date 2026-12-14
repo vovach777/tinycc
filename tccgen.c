@@ -3288,7 +3288,9 @@ static void gen_cast(CType *type)
 {
     int sbt, dbt, sf, df, c;
     int dbt_bt, sbt_bt, ds, ss, bits, trunc;
+#ifdef TCC_TARGET_PCCIR
     CType orig_src_type = vtop->type;
+#endif
 
     /* special delayed cast for char/short */
     if (vtop->r & VT_MUSTCAST)
