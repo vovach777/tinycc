@@ -587,6 +587,23 @@ ST_FUNC void load(int r, SValue *sv)
         }
         if (v == VT_LOCAL) {
             int pty = pcc_is_pointer(ty) ? ty : PCC_PTR_INT;
+            if (sv->c.i < 0) {
+                int al = 1, sz = 0;
+                CType deref = sv->type;
+                if ((deref.t & VT_BTYPE) == VT_PTR && deref.ref) {
+                    deref = deref.ref->type;
+                    sz = type_size(&deref, &al);
+                } else {
+                    sz = type_size(&sv->type, &al);
+                }
+                if (sv->sym) {
+                    int sal = 1, ssz = type_size(&sv->sym->type, &sal);
+                    if (ssz > sz) sz = ssz;
+                }
+                if (sz > 0)
+                    sb_printf(&cur_func_stargs, "$ @laddr %s %lld %d\n",
+                              cur_func_name, -(long long)sv->c.i, sz);
+            }
             sb_printf(&sb, "\" %d %d 0\n", OP_ASSIGN, pty);
             sb_node_temp(&sb, pty, dst_t);
             sb_node_local_addr(&sb, pty, sv->c.i);
@@ -707,6 +724,16 @@ static void gen_opil(int op, int ll)
     long long imm_val = 0;
     StrBuf sb = {0};
 
+    int is_ptr_arith = ll && (op == '+' || op == '-') &&
+        (((vtop[-1].type.t & VT_BTYPE) == VT_PTR) ||
+         ((vtop[0].type.t & VT_BTYPE) == VT_PTR));
+
+    if ((vtop->r & (VT_VALMASK | VT_LVAL | VT_SYM)) != VT_CONST &&
+        (vtop[-1].r & (VT_VALMASK | VT_LVAL | VT_SYM)) == VT_CONST &&
+        (op == '+' || op == '*' || op == '&' || op == '|' || op == '^')) {
+        vswap();
+    }
+
     if ((vtop->r & (VT_VALMASK | VT_LVAL | VT_SYM)) == VT_CONST) {
         rhs_imm = 1;
         imm_val = vtop->c.i;
@@ -743,7 +770,9 @@ static void gen_opil(int op, int ll)
     else if (op == '/' || op == '%' || op == TOK_SAR || op == TOK_PDIV)
         is_uns = 0;
 
-    if (ll)
+    if (is_ptr_arith)
+        pcc_ty = PCC_PTR_INT;
+    else if (ll)
         pcc_ty = is_uns ? PCC_ULONGLONG : PCC_LONGLONG;
     else
         pcc_ty = is_uns ? PCC_UNSIGNED : PCC_INT;
@@ -1088,6 +1117,12 @@ ST_FUNC void gfunc_call(int nb_args)
     vtop -= nb_args + 1;
 }
 
+ST_FUNC void pccir_record_local(long long off, int sz)
+{
+    if (off > 0 && sz > 0 && cur_func_name[0])
+        sb_printf(&cur_func_stargs, "$ @laddr %s %lld %d\n", cur_func_name, off, sz);
+}
+
 ST_FUNC void gfunc_prolog(Sym *func_sym)
 {
     CType *func_type = &func_sym->type;
@@ -1114,12 +1149,7 @@ ST_FUNC void gfunc_prolog(Sym *func_sym)
         int al = pcc_talign_b(PCC_PTR_INT);
         off = (off + al - 1) & ~(al - 1);
         func_vc = off;
-        sb_reset(&sb);
-        sb_printf(&sb, "\" %d %d 0\n", OP_ASSIGN, PCC_PTR_INT);
-        sb_node_temp(&sb, PCC_PTR_INT, next_extra_temp++);
-        sb_printf(&sb, "\" %d %d 0 0\n", OP_UMUL, PCC_PTR_INT);
-        sb_node_local_addr(&sb, PCC_PTR_INT, off);
-        ir_emit_raw(sb.data);
+        sb_printf(&cur_func_stargs, "$ @param %s %d %d\n", cur_func_name, off, PCC_PTR_INT);
         off += pcc_argadvance(PCC_PTR_INT);
     }
 
@@ -1138,13 +1168,7 @@ ST_FUNC void gfunc_prolog(Sym *func_sym)
             off = (off + al - 1) & ~(al - 1);
             sym_push(sym->v & ~SYM_FIELD, type, VT_LOCAL | VT_LVAL, off);
 
-            /* Touch load into a fresh temp so cc2.python.c registers this parameter */
-            sb_reset(&sb);
-            sb_printf(&sb, "\" %d %d 0\n", OP_ASSIGN, ty);
-            sb_node_temp(&sb, ty, next_extra_temp++);
-            sb_printf(&sb, "\" %d %d 0 0\n", OP_UMUL, ty);
-            sb_node_local_addr(&sb, PCC_PTR(ty), off);
-            ir_emit_raw(sb.data);
+            sb_printf(&cur_func_stargs, "$ @param %s %d %d\n", cur_func_name, off, ty);
 
             off += pcc_argadvance(ty);
         }

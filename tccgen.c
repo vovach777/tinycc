@@ -8468,6 +8468,9 @@ static void decl_initializer_alloc(CType *type, AttributeDef *ad, int r,
         loc = (loc - size) & -align;
         addr = loc;
         p.local_offset = addr + size;
+#ifdef TCC_TARGET_PCCIR
+        if (size > 0) pccir_record_local(-loc, size);
+#endif
 #ifdef CONFIG_TCC_BCHECK
         if (bcheck && v) {
             /* add padding between stack variables for bound checking */
