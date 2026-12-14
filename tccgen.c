@@ -1784,8 +1784,10 @@ static void load_packed_bf(CType *type, int bit_pos, int bit_size)
     vswap(), vpop();
     if (!(type->t & VT_UNSIGNED)) {
         n = ((type->t & VT_BTYPE) == VT_LLONG ? 64 : 32) - bits;
-        vpushi(n), gen_op(TOK_SHL);
-        vpushi(n), gen_op(TOK_SAR);
+        if (n > 0) {
+            vpushi(n), gen_op(TOK_SHL);
+            vpushi(n), gen_op(TOK_SAR);
+        }
     }
 }
 
@@ -3115,6 +3117,7 @@ op_err:
             vswap();
             gen_op(TOK_PDIV);
         } else {
+            int ptr_unal;
             /* exactly one pointer : must be '+' or '-'. */
             if (op != '-' && op != '+')
                 goto op_err;
@@ -3129,6 +3132,7 @@ op_err:
                 /* XXX: truncate here because gen_opl can't handle ptr + long long */
                 gen_cast_s(VT_INT);
 #endif
+            ptr_unal = (vtop[-1].r & VT_LVAL) ? 0 : (vtop[-1].r & VT_UNALIGNED);
             type1 = vtop[-1].type;
             vpush_type_size(pointed_type(&vtop[-1].type), &align);
             vtop->type.t &= ~VT_UNSIGNED;
@@ -3151,6 +3155,8 @@ op_err:
             type1.t &= ~(VT_ARRAY|VT_VLA);
             /* put again type if gen_opic() swaped operands */
             vtop->type = type1;
+            if (ptr_unal && !(vtop->r & VT_LVAL))
+                vtop->r |= VT_UNALIGNED;
         }
     } else {
         /* floats can only be used for a few operations */
@@ -3282,6 +3288,7 @@ static void gen_cast(CType *type)
 {
     int sbt, dbt, sf, df, c;
     int dbt_bt, sbt_bt, ds, ss, bits, trunc;
+    CType orig_src_type = vtop->type;
 
     /* special delayed cast for char/short */
     if (vtop->r & VT_MUSTCAST)
@@ -3514,6 +3521,30 @@ error:
         gen_op(TOK_SHR);
     }
 done:
+#ifdef TCC_TARGET_PCCIR
+    if (!nocode_wanted && (type->t & VT_BTYPE) == VT_PTR) {
+        CType *dpt = pointed_type(type);
+        int dpt_bt = dpt->t & VT_BTYPE;
+        if (dpt_bt != VT_VOID && dpt_bt != VT_FUNC) {
+            int dalign = 1, salign = 1;
+            if (type_size(dpt, &dalign) >= 0 && dalign > 1) {
+                if ((orig_src_type.t & VT_BTYPE) == VT_PTR) {
+                    CType *spt = pointed_type(&orig_src_type);
+                    int spt_bt = spt->t & VT_BTYPE;
+                    if (spt_bt != VT_VOID && spt_bt != VT_FUNC) {
+                        if (type_size(spt, &salign) < 0)
+                            salign = 1;
+                    }
+                }
+                if (salign < dalign) {
+                    if (vtop->r & VT_LVAL)
+                        gv(RC_INT);
+                    vtop->r |= VT_UNALIGNED;
+                }
+            }
+        }
+    }
+#endif
     vtop->type = *type;
     vtop->type.t &= ~ ( VT_QUAL | VT_ARRAY | VT_TLS );
 }
@@ -4448,9 +4479,12 @@ static void struct_layout(CType *type, AttributeDef *ad)
         bit_pos = BIT_POS(f->type.t);
         size = type_size(&f->type, &align);
 
-        if (bit_pos + bit_size <= size * 8 && f->c + size <= c
-#ifdef TCC_TARGET_ARM
+        if (bit_size < 64 && bit_pos + bit_size <= size * 8 && f->c + size <= c
+#if defined(TCC_TARGET_ARM) || defined(TCC_TARGET_PCCIR)
             && !(f->c & (align - 1))
+#endif
+#ifdef TCC_TARGET_PCCIR
+            && type->ref->r >= align
 #endif
             )
             continue;
@@ -4478,9 +4512,12 @@ static void struct_layout(CType *type, AttributeDef *ad)
             c0 = cx;
         }
 
-        if (px + bit_size <= s * 8 && cx + s <= c
-#ifdef TCC_TARGET_ARM
+        if (bit_size < 64 && px + bit_size <= s * 8 && cx + s <= c
+#if defined(TCC_TARGET_ARM) || defined(TCC_TARGET_PCCIR)
             && !(cx & (align - 1))
+#endif
+#ifdef TCC_TARGET_PCCIR
+            && type->ref->r >= align
 #endif
             ) {
             /* update offset and bit position */
@@ -4725,8 +4762,6 @@ do_decl:
                                     && !ad.a.packed && !ad1.a.packed) {
                             /* no need for bit fields */
                             ;
-                        } else if (bit_size == 64) {
-                            tcc_error("field width 64 not implemented");
                         } else {
                             type1.t = (type1.t & ~VT_STRUCT_MASK)
                                 | VT_BITFIELD
@@ -6267,8 +6302,8 @@ special_math_val:
             falign = 1;
             type_size(&s->type, &falign);
             is_unal = (falign > 1) &&
-                (salign < falign || (cumofs % falign) != 0 || s->a.packed ||
-                 (s->a.aligned && (1 << (s->a.aligned - 1)) < falign));
+                ((vtop->r & VT_UNALIGNED) || salign < falign || (cumofs % falign) != 0 ||
+                 s->a.packed || (s->a.aligned && (1 << (s->a.aligned - 1)) < falign));
             /* add field offset to pointer */
             gaddrof();
             vtop->type = char_pointer_type; /* change type to 'char *' */
@@ -6283,6 +6318,8 @@ special_math_val:
                 vtop->r |= VT_LVAL;
                 if (is_unal)
                     vtop->r |= VT_UNALIGNED;
+            } else if (is_unal) {
+                vtop->r |= VT_UNALIGNED;
 #ifdef CONFIG_TCC_BCHECK
                 /* if bound checking, the referenced pointer must be checked */
                 if (tcc_state->do_bounds_check)

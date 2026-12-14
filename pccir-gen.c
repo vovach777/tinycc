@@ -502,11 +502,27 @@ ST_FUNC int gjmp_cond(int op, int t)
     return t;
 }
 
+static int pccir_alloc_slot(int sz)
+{
+    int al = sz;
+    if (al < 1) al = 1;
+    if (al > 8) al = 8;
+    loc = (loc - sz) & -al;
+    return loc;
+}
+
+static void sb_node_stasg_hdr(StrBuf *sb, int ty, int sz, int al)
+{
+    sb_printf(sb, "\" %d %d 0 0 + 7 2 %d %d\n", OP_STASG, ty, sz, al);
+}
+
 ST_FUNC void load(int r, SValue *sv)
 {
     int fr = sv->r;
     int v = fr & VT_VALMASK;
     int ty = tcc_type_to_pcc(&sv->type);
+    int sz = pcc_objbytes(ty);
+    int unal = (fr & VT_UNALIGNED) && sz > 1;
     int dst_t = reg_to_temp(r);
     StrBuf sb = {0};
 
@@ -514,6 +530,47 @@ ST_FUNC void load(int r, SValue *sv)
         return;
 
     if (fr & VT_LVAL) {
+        if (unal) {
+            int slot = pccir_alloc_slot(sz);
+            int ptr_t = -1;
+            if (v == VT_LLOCAL) {
+                ptr_t = next_extra_temp++;
+                sb_printf(&sb, "\" %d %d 0\n", OP_ASSIGN, PCC_PTR_INT);
+                sb_node_temp(&sb, PCC_PTR_INT, ptr_t);
+                sb_printf(&sb, "\" %d %d 0 0\n", OP_UMUL, PCC_PTR_INT);
+                sb_node_local_addr(&sb, PCC_PTR_INT, sv->c.i);
+                ir_emit_raw(sb.data);
+                sb_reset(&sb);
+            }
+            sb_node_stasg_hdr(&sb, ty, sz, 1);
+            sb_printf(&sb, "\" %d %d 0 0\n", OP_UMUL, ty);
+            sb_node_local_addr(&sb, PCC_PTR(ty), slot);
+            if (v == VT_LLOCAL) {
+                sb_node_temp(&sb, PCC_PTR(ty), ptr_t);
+            } else if (v == VT_LOCAL) {
+                sb_node_local_addr(&sb, PCC_PTR(ty), sv->c.i);
+            } else if (v == VT_CONST && (fr & VT_SYM)) {
+                char name[256];
+                get_tcc_sym_pcc_name(sv->sym, name, sizeof(name));
+                sb_node_icon_sym(&sb, PCC_PTR(ty), sv->c.i, name);
+            } else if (v == VT_CONST) {
+                sb_node_icon(&sb, PCC_PTR(ty), sv->c.i);
+            } else if (v < VT_CONST) {
+                sb_node_temp(&sb, PCC_PTR(ty), reg_to_temp(v));
+            } else {
+                tcc_error("pccir: unsupported unaligned lval load (v=%d)", v);
+            }
+            ir_emit_raw(sb.data);
+            sb_reset(&sb);
+
+            sb_printf(&sb, "\" %d %d 0\n", OP_ASSIGN, ty);
+            sb_node_temp(&sb, ty, dst_t);
+            sb_printf(&sb, "\" %d %d 0 0\n", OP_UMUL, ty);
+            sb_node_local_addr(&sb, PCC_PTR(ty), slot);
+            ir_emit_raw(sb.data);
+            tcc_free(sb.data);
+            return;
+        }
         if (v == VT_LLOCAL) {
             /* Value's address is stored in local slot sv->c.i */
             int ptr_t = next_extra_temp++;
@@ -526,7 +583,7 @@ ST_FUNC void load(int r, SValue *sv)
 
             sb_printf(&sb, "\" %d %d 0\n", OP_ASSIGN, ty);
             sb_node_temp(&sb, ty, dst_t);
-            sb_printf(&sb, "\" %d %d 0 %d\n", OP_UMUL, ty, (fr & VT_UNALIGNED) ? 1 : 0);
+            sb_printf(&sb, "\" %d %d 0 0\n", OP_UMUL, ty);
             sb_node_temp(&sb, PCC_PTR_INT, ptr_t);
             ir_emit_raw(sb.data);
             tcc_free(sb.data);
@@ -535,7 +592,7 @@ ST_FUNC void load(int r, SValue *sv)
         if (v == VT_LOCAL) {
             sb_printf(&sb, "\" %d %d 0\n", OP_ASSIGN, ty);
             sb_node_temp(&sb, ty, dst_t);
-            sb_printf(&sb, "\" %d %d 0 %d\n", OP_UMUL, ty, (fr & VT_UNALIGNED) ? 1 : 0);
+            sb_printf(&sb, "\" %d %d 0 0\n", OP_UMUL, ty);
             sb_node_local_addr(&sb, PCC_PTR(ty), sv->c.i);
             ir_emit_raw(sb.data);
             tcc_free(sb.data);
@@ -554,7 +611,7 @@ ST_FUNC void load(int r, SValue *sv)
         if (v == VT_CONST) {
             sb_printf(&sb, "\" %d %d 0\n", OP_ASSIGN, ty);
             sb_node_temp(&sb, ty, dst_t);
-            sb_printf(&sb, "\" %d %d 0 %d\n", OP_UMUL, ty, (fr & VT_UNALIGNED) ? 1 : 0);
+            sb_printf(&sb, "\" %d %d 0 0\n", OP_UMUL, ty);
             sb_node_icon(&sb, PCC_PTR(ty), sv->c.i);
             ir_emit_raw(sb.data);
             tcc_free(sb.data);
@@ -563,7 +620,7 @@ ST_FUNC void load(int r, SValue *sv)
         if (v < VT_CONST) {
             sb_printf(&sb, "\" %d %d 0\n", OP_ASSIGN, ty);
             sb_node_temp(&sb, ty, dst_t);
-            sb_printf(&sb, "\" %d %d 0 %d\n", OP_UMUL, ty, (fr & VT_UNALIGNED) ? 1 : 0);
+            sb_printf(&sb, "\" %d %d 0 0\n", OP_UMUL, ty);
             sb_node_temp(&sb, PCC_PTR(ty), reg_to_temp(v));
             ir_emit_raw(sb.data);
             tcc_free(sb.data);
@@ -667,16 +724,48 @@ ST_FUNC void store(int r, SValue *sv)
     int fr = sv->r;
     int v = fr & VT_VALMASK;
     int ty = tcc_type_to_pcc(&sv->type);
-    int src_ty = (!pcc_is_pointer(ty) && pcc_objbytes(ty) < 4) ? PCC_INT : ty;
+    int sz = pcc_objbytes(ty);
+    int unal = (fr & VT_UNALIGNED) && sz > 1;
+    int src_ty = (!pcc_is_pointer(ty) && sz < 4) ? PCC_INT : ty;
     int src_t = reg_to_temp(r);
     StrBuf sb = {0};
 
     if (nocode_wanted)
         return;
 
+    if (unal) {
+        int slot = pccir_alloc_slot(sz);
+        sb_printf(&sb, "\" %d %d 0\n", OP_ASSIGN, ty);
+        sb_printf(&sb, "\" %d %d 0 0\n", OP_UMUL, ty);
+        sb_node_local_addr(&sb, PCC_PTR(ty), slot);
+        sb_node_temp(&sb, src_ty, src_t);
+        ir_emit_raw(sb.data);
+        sb_reset(&sb);
+
+        sb_node_stasg_hdr(&sb, ty, sz, 1);
+        sb_printf(&sb, "\" %d %d 0 0\n", OP_UMUL, ty);
+        if (v == VT_LOCAL) {
+            sb_node_local_addr(&sb, PCC_PTR(ty), sv->c.i);
+        } else if (v == VT_CONST && (fr & VT_SYM)) {
+            char name[256];
+            get_tcc_sym_pcc_name(sv->sym, name, sizeof(name));
+            sb_node_icon_sym(&sb, PCC_PTR(ty), sv->c.i, name);
+        } else if (v == VT_CONST) {
+            sb_node_icon(&sb, PCC_PTR(ty), sv->c.i);
+        } else if (v < VT_CONST) {
+            sb_node_temp(&sb, PCC_PTR(ty), reg_to_temp(v));
+        } else {
+            tcc_error("pccir: unsupported unaligned store (v=%d)", v);
+        }
+        sb_node_local_addr(&sb, PCC_PTR(ty), slot);
+        ir_emit_raw(sb.data);
+        tcc_free(sb.data);
+        return;
+    }
+
     if (v == VT_LOCAL) {
         sb_printf(&sb, "\" %d %d 0\n", OP_ASSIGN, ty);
-        sb_printf(&sb, "\" %d %d 0 %d\n", OP_UMUL, ty, (fr & VT_UNALIGNED) ? 1 : 0);
+        sb_printf(&sb, "\" %d %d 0 0\n", OP_UMUL, ty);
         sb_node_local_addr(&sb, PCC_PTR(ty), sv->c.i);
         sb_node_temp(&sb, src_ty, src_t);
         ir_emit_raw(sb.data);
@@ -695,7 +784,7 @@ ST_FUNC void store(int r, SValue *sv)
     }
     if (v == VT_CONST) {
         sb_printf(&sb, "\" %d %d 0\n", OP_ASSIGN, ty);
-        sb_printf(&sb, "\" %d %d 0 %d\n", OP_UMUL, ty, (fr & VT_UNALIGNED) ? 1 : 0);
+        sb_printf(&sb, "\" %d %d 0 0\n", OP_UMUL, ty);
         sb_node_icon(&sb, PCC_PTR(ty), sv->c.i);
         sb_node_temp(&sb, src_ty, src_t);
         ir_emit_raw(sb.data);
@@ -704,7 +793,7 @@ ST_FUNC void store(int r, SValue *sv)
     }
     if (v < VT_CONST) {
         sb_printf(&sb, "\" %d %d 0\n", OP_ASSIGN, ty);
-        sb_printf(&sb, "\" %d %d 0 %d\n", OP_UMUL, ty, (fr & VT_UNALIGNED) ? 1 : 0);
+        sb_printf(&sb, "\" %d %d 0 0\n", OP_UMUL, ty);
         sb_node_temp(&sb, PCC_PTR(ty), reg_to_temp(v));
         sb_node_temp(&sb, src_ty, src_t);
         ir_emit_raw(sb.data);
