@@ -37,8 +37,13 @@ pccir-tcc: $(CORE_DEPS) pccir-gen.c pccir-link.c
 astir-tcc: $(CORE_DEPS) astir-gen.c astir-link.c
 	$(CC) $(CFLAGS) $(COMMON_DEFS) -DTCC_TARGET_ASTIR tcc.c -o $@
 
+LIBPY_DIR ?= ../libpy_repo
+
+libpy.so: astir-tcc tools/build_libpy_so.py tools/py2o.py
+	$(PYTHON) tools/build_libpy_so.py $(LIBPY_DIR) $@ ./astir-tcc
+
 test: pccir-tcc astir-tcc
 	$(PYTHON) tools/test_elf_ir.py
 
 clean:
-	rm -f pccir-tcc astir-tcc config.h tccdefs_.h
+	rm -f pccir-tcc astir-tcc libpy.so config.h tccdefs_.h

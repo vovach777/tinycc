@@ -5,7 +5,7 @@
 import os
 import struct
 import sys
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from elf_ir import read_elf64_sections
@@ -117,7 +117,9 @@ class ElfLoader:
         self.search_dirs = search_dirs
         self.fabric = FlatMemoryFabric()
         self.loaded: Dict[str, int] = {}  # realpath -> handle
-        self.handles: Dict[int, Tuple[str, Dict[str, Any], int]] = {}  # handle -> (realpath, mod_ns, refcnt)
+        # handle -> (realpath, mod_exports, fini_fn, refcnt)
+        self.handles: Dict[int, Tuple[str, Dict[str, Any], Optional[Callable[[], Any]], int]] = {}
+        self.load_order: List[int] = []
         self.next_handle = 1
         self.last_error: Optional[str] = None
 
@@ -171,16 +173,17 @@ class ElfLoader:
         entry = self.handles.get(handle)
         if not entry:
             return -1
-        real, mod_ns, refcnt = entry
+        real, mod_exports, fini_fn, refcnt = entry
         refcnt -= 1
         if refcnt <= 0:
-            fini = mod_ns.get("__elf_fini__")
-            if callable(fini):
-                fini()
+            if callable(fini_fn):
+                fini_fn()
             del self.handles[handle]
             self.loaded.pop(real, None)
+            if handle in self.load_order:
+                self.load_order.remove(handle)
         else:
-            self.handles[handle] = (real, mod_ns, refcnt)
+            self.handles[handle] = (real, mod_exports, fini_fn, refcnt)
         return 0
 
     def dlerror(self) -> Optional[str]:
@@ -188,12 +191,20 @@ class ElfLoader:
         self.last_error = None
         return err
 
+    def finalize_all(self) -> None:
+        """Run __elf_fini__ hooks in reverse load order (ELF .fini_array semantics)."""
+        for h in reversed(list(self.load_order)):
+            entry = self.handles.get(h)
+            if entry and callable(entry[2]):
+                entry[2]()
+        self.load_order.clear()
+
     def load_elf(self, path: str) -> int:
         real = os.path.realpath(path)
         if real in self.loaded:
             h = self.loaded[real]
-            r, mns, cnt = self.handles[h]
-            self.handles[h] = (r, mns, cnt + 1)
+            r, mex, fini, cnt = self.handles[h]
+            self.handles[h] = (r, mex, fini, cnt + 1)
             return h
 
         raw = open(real, "rb").read()
@@ -204,25 +215,45 @@ class ElfLoader:
             dep_path = find_so(dep, self.search_dirs)
             self.load_elf(dep_path)
 
-        # 2. Execute materialized .pycode section
+        # 2. Execute materialized .pycode section in its own module namespace
+        #    seeded with the current global dynamic symbol table (self.ns).
         pycode = secs.get(".pycode")
         if not pycode:
             raise ValueError(f"ELF file {path} has no materialized .pycode section")
 
-        before_keys = set(self.ns.keys())
+        mod_ns: Dict[str, Any] = dict(self.ns)
+        before_keys = set(mod_ns.keys())
         code_obj = compile(pycode.decode("utf-8"), real, "exec")
-        exec(code_obj, self.ns)
-        mod_exports = {k: self.ns[k] for k in self.ns.keys() - before_keys}
+        exec(code_obj, mod_ns)
 
         # Run optional module constructor
-        init_fn = mod_exports.get("__elf_init__")
-        if callable(init_fn):
+        init_fn = mod_ns.get("__elf_init__")
+        if callable(init_fn) and "__elf_init__" not in before_keys:
             init_fn()
+
+        fini_fn = mod_ns.get("__elf_fini__")
+        if not (callable(fini_fn) and "__elf_fini__" not in before_keys):
+            fini_fn = None
+
+        # If the module provides explicit __elf_exports__, publish only those into global ns
+        # (prevents internal Python helpers/builtins like open/pow/round from colliding).
+        explicit_exports = mod_ns.get("__elf_exports__")
+        if isinstance(explicit_exports, dict) and "__elf_exports__" not in before_keys:
+            mod_exports = dict(explicit_exports)
+        else:
+            mod_exports = {
+                k: mod_ns[k]
+                for k in (set(mod_ns.keys()) - before_keys)
+                if k not in ("__elf_init__", "__elf_fini__", "__elf_exports__")
+            }
+
+        self.ns.update(mod_exports)
 
         h = self.next_handle
         self.next_handle += 1
         self.loaded[real] = h
-        self.handles[h] = (real, mod_exports, 1)
+        self.handles[h] = (real, mod_exports, fini_fn, 1)
+        self.load_order.append(h)
         return h
 
 
@@ -245,7 +276,10 @@ def main() -> None:
     if entry is None:
         sys.stderr.write(f"No main() symbol found in {exe_path}\n")
         sys.exit(1)
-    rc = entry()
+    try:
+        rc = entry()
+    finally:
+        loader.finalize_all()
     sys.exit((rc or 0) & 0xFF)
 
 

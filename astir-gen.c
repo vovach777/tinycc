@@ -228,10 +228,27 @@ static int tmp_seq = 0;
 static AStrBuf mod_out;
 static AStrBuf func_body;
 
+static void flush_pending_calls_except(int skip_r)
+{
+    int i;
+    for (i = 0; i < NB_REGS; i++) {
+        if (i == skip_r)
+            continue;
+        if (reg_has_call[i] && reg_expr[i]) {
+            asb_printf(&func_body, "  CALL %s\n", reg_expr[i]);
+            reg_has_call[i] = 0;
+        }
+    }
+}
+
 static void set_reg(int r, char *expr, const char *ty, int has_call)
 {
     if (r < 0 || r >= NB_REGS)
         return;
+    if (reg_has_call[r] && reg_expr[r]) {
+        asb_printf(&func_body, "  CALL %s\n", reg_expr[r]);
+        reg_has_call[r] = 0;
+    }
     tcc_free(reg_expr[r]);
     reg_expr[r] = expr;
     snprintf(reg_ty[r], sizeof(reg_ty[r]), "%s", ty ? ty : "i64");
@@ -297,6 +314,7 @@ static char *sv_to_expr(SValue *sv, char *ty_out, int ty_sz)
         snprintf(ty_out, ty_sz, "%s", ty);
 
     if (v < VT_CONST && !(fr & VT_LVAL)) {
+        reg_has_call[v] = 0;
         return astr_fmt("%s", get_reg_expr(v));
     }
     if (v == VT_CONST && !(fr & VT_LVAL)) {
@@ -346,6 +364,7 @@ static char *sv_to_expr(SValue *sv, char *ty_out, int ty_sz)
         return astr_fmt("%s", get_tok_str(sv->sym->v, NULL));
     }
     if (v < VT_CONST && (fr & VT_LVAL)) {
+        reg_has_call[v] = 0;
         return astr_fmt("load_%s(%s)", ty, get_reg_expr(v));
     }
     if (v == VT_CMP) {
@@ -362,23 +381,29 @@ ST_FUNC void astir_mark(const char *tag)
         return;
     if (strcmp(tag, "RETURN_VAL") == 0) {
         int r = astir_is_float_ty(cur_func_ret_ty) ? REG_FRET : REG_IRET;
+        reg_has_call[r] = 0;
+        flush_pending_calls_except(r);
         asb_printf(&func_body, "  RETURN %s\n", get_reg_expr(r));
         return;
     }
     if (strcmp(tag, "RETURN_VOID") == 0) {
+        flush_pending_calls_except(-1);
         asb_printf(&func_body, "  RETURN\n");
         return;
     }
+    flush_pending_calls_except(-1);
     asb_printf(&func_body, "  @%s\n", tag);
 }
 
 ST_FUNC void astir_emit_goto(const char *name)
 {
+    flush_pending_calls_except(-1);
     asb_printf(&func_body, "  @GOTO %s\n", name);
 }
 
 ST_FUNC void astir_emit_label(const char *name)
 {
+    flush_pending_calls_except(-1);
     asb_printf(&func_body, "  @LABEL %s\n", name);
 }
 
@@ -453,6 +478,8 @@ ST_FUNC void store(int r, SValue *sv)
     int v = fr & VT_VALMASK;
     const char *ty = astir_ty(&sv->type);
     const char *val = get_reg_expr(r);
+    reg_has_call[r] = 0;
+    flush_pending_calls_except(r);
 
     if (v == VT_LOCAL) {
         const char *name = lookup_slot(sv->c.i, ty);
@@ -482,6 +509,7 @@ static void gen_binop_common(int op, int is_fp)
     r1 = vtop[-1].r & VT_VALMASK;
     e1 = astr_fmt("%s", get_reg_expr(r1));
     has_call |= reg_has_call[r1];
+    reg_has_call[r1] = 0;
     snprintf(ty1, sizeof(ty1), "%s", reg_ty[r1][0] ? reg_ty[r1] : res_ty);
 
     e2 = sv_to_expr(vtop, ty2, sizeof(ty2));
@@ -539,15 +567,19 @@ ST_FUNC void gen_cvt_csti(int t)
     int r = gv(RC_INT);
     CType ct = { t, NULL };
     const char *ty = astir_ty(&ct);
+    int hc = reg_has_call[r];
     char *e = astr_fmt("%s(%s)", ty, get_reg_expr(r));
-    set_reg(r, e, ty, reg_has_call[r]);
+    reg_has_call[r] = 0;
+    set_reg(r, e, ty, hc);
 }
 
 ST_FUNC void gen_cvt_sxtw(void)
 {
     int r = gv(RC_INT);
+    int hc = reg_has_call[r];
     char *e = astr_fmt("i64(%s)", get_reg_expr(r));
-    set_reg(r, e, "i64", reg_has_call[r]);
+    reg_has_call[r] = 0;
+    set_reg(r, e, "i64", hc);
 }
 
 ST_FUNC void gen_cvt_itof(int t)
@@ -581,7 +613,7 @@ ST_FUNC void gen_cvt_ftof(int t)
     int r = gv(RC_FLOAT);
     CType ct = { t, NULL };
     const char *ty = astir_ty(&ct);
-    set_reg(r, astr_fmt("%s(%s)", ty, get_reg_expr(r)), ty, reg_has_call[r]);
+    { int hc = reg_has_call[r]; char *ce = astr_fmt("%s(%s)", ty, get_reg_expr(r)); reg_has_call[r] = 0; set_reg(r, ce, ty, hc); }
 }
 
 ST_FUNC void ggoto(void) { }
@@ -617,6 +649,7 @@ ST_FUNC void gfunc_call(int nb_args)
     vtop -= nb_args + 1;
 
     if (is_void) {
+        flush_pending_calls_except(-1);
         asb_printf(&func_body, "  CALL %s\n", call_sb.data);
         tcc_free(call_sb.data);
     } else {
@@ -827,6 +860,7 @@ static void astir_lower_gotos(const char *body, int body_len, AStrBuf *out)
 
 ST_FUNC void gfunc_epilog(void)
 {
+    flush_pending_calls_except(-1);
     if (func_body.data && func_body.len > 0)
         astir_lower_gotos(func_body.data, func_body.len, &mod_out);
     asb_printf(&mod_out, "}\n\n");

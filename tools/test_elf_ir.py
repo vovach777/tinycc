@@ -117,6 +117,35 @@ def main() -> None:
         assert rc_mix == 80, f"MIX expected rc=80, got {rc_mix}"
         print(f"PASS MIXED PY+C .so + FlatMemoryFabric: rc={rc_mix}")
 
+        # 1d. Full ELF64 libpy.so (ET_DYN) + C libmath.so linked via DT_NEEDED
+        libpy_repo = os.path.abspath(os.path.join("..", "libpy_repo"))
+        if os.path.exists(os.path.join(libpy_repo, "libpy", "process.py")):
+            libpy_so = os.path.join(d, "libpy.so")
+            subprocess.check_call([sys.executable, "tools/build_libpy_so.py", libpy_repo, libpy_so, "./astir-tcc"])
+            lp_c = os.path.join(d, "app_libpy.c")
+            lp_o = os.path.join(d, "app_libpy.o")
+            lp_elf = os.path.join(d, "app_libpy.elf")
+            open(lp_c, "w").write(
+                "int malloc(int); void free(int); int putchar(int);\n"
+                "double sqrt(double); double floor(double); double fabs(double);\n"
+                "int fib(int);\n"
+                "int main(void) {\n"
+                "  int p1 = malloc(64); int p2 = malloc(64); int ok = 0;\n"
+                "  if (p1 > 0) { if (p2 > p1) { ok = 1; } }\n"
+                "  free(p1); free(p2);\n"
+                "  int s = (int)floor(sqrt(81.0) + 0.5);\n"
+                "  int f = (int)fabs(-3.0);\n"
+                "  if (ok) { putchar(79); putchar(75); putchar(10); }\n"
+                "  return s + f + fib(6) + ok;\n"
+                "}\n"
+            )
+            subprocess.check_call(["./astir-tcc", "-c", lp_c, "-o", lp_o])
+            subprocess.check_call(["./astir-tcc", lp_o, libpy_so, so_a, "-o", lp_elf])
+            p_lp = subprocess.run([sys.executable, "tools/elf_run.py", lp_elf], capture_output=True, text=True)
+            assert p_lp.returncode == 21, f"LIBPY expected rc=21, got {p_lp.returncode} stderr={p_lp.stderr!r}"
+            assert p_lp.stdout == "OK\n", f"LIBPY expected stdout='OK\\n', got {p_lp.stdout!r}"
+            print(f"PASS ELF64 libpy.so + libmath.so (DT_NEEDED): rc={p_lp.returncode} stdout={p_lp.stdout.strip()!r}")
+
         # 2. PCCIR separate compile + link -> ELF -> decode -> optional cc2.python.exe -> EXIT=120
         m_p = os.path.join(d, "m_p.o")
         n_p = os.path.join(d, "n_p.o")
