@@ -1766,6 +1766,8 @@ ST_FUNC void gen_increment_tcov(SValue *sv);
 ST_FUNC void gen_clear_cache(void);
 ST_FUNC void astir_emit_elf_section(TCCState *s1);
 ST_FUNC void astir_mark(const char *tag);
+ST_FUNC void astir_emit_goto(const char *name);
+ST_FUNC void astir_emit_label(const char *name);
 ST_FUNC void astir_record_local(long long off, const char *name, CType *type);
 #endif
 

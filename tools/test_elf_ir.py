@@ -82,6 +82,13 @@ def main() -> None:
         assert rc_stat == 120, f"ASTIR STATIC elf_run expected rc=120, got {rc_stat}"
         print(f"PASS ASTIR .so + DT_NEEDED + .pycode: dyn_rc={rc_dyn}, static_rc={rc_stat}")
 
+        # 1c. Goto -> try/except bench (tools/test_goto.c, expected rc=6)
+        goto_elf = os.path.join(d, "test_goto.elf")
+        subprocess.check_call(["./astir-tcc", "tools/test_goto.c", "-o", goto_elf])
+        rc_goto = subprocess.call([sys.executable, "tools/elf_run.py", goto_elf])
+        assert rc_goto == 6, f"ASTIR GOTO expected rc=6, got {rc_goto}"
+        print(f"PASS ASTIR GOTO (try/except): rc={rc_goto}")
+
         # 2. PCCIR separate compile + link -> ELF -> decode -> optional cc2.python.exe -> EXIT=120
         m_p = os.path.join(d, "m_p.o")
         n_p = os.path.join(d, "n_p.o")

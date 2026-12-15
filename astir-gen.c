@@ -372,6 +372,16 @@ ST_FUNC void astir_mark(const char *tag)
     asb_printf(&func_body, "  @%s\n", tag);
 }
 
+ST_FUNC void astir_emit_goto(const char *name)
+{
+    asb_printf(&func_body, "  @GOTO %s\n", name);
+}
+
+ST_FUNC void astir_emit_label(const char *name)
+{
+    asb_printf(&func_body, "  @LABEL %s\n", name);
+}
+
 /* ---------- TCC codegen hooks ---------- */
 
 static int fake_jmp_id = 1;
@@ -650,10 +660,175 @@ ST_FUNC void gfunc_prolog(Sym *func_sym)
     asb_printf(&mod_out, ") -> %s {\n", cur_func_ret_ty);
 }
 
+typedef struct {
+    char name[128];
+    int line_idx;
+    int depth;
+    int has_fwd;
+    int has_bwd;
+} GotoLabelInfo;
+
+static void astir_lower_gotos(const char *body, int body_len, AStrBuf *out)
+{
+    const char **lines = NULL;
+    int *lens = NULL;
+    int nlines = 0, cap = 0;
+    const char *p = body, *nl;
+    GotoLabelInfo lbls[64];
+    int nlbls = 0;
+    int depth = 0;
+    int has_any_goto = 0;
+    int i, j;
+    int bwd_open = 0;
+    int bwd_stack[64];
+
+    if (!body || body_len <= 0)
+        return;
+
+    if (!strstr(body, "@GOTO ") && !strstr(body, "@LABEL ")) {
+        asb_append(out, body, body_len);
+        return;
+    }
+
+    while (*p) {
+        int l;
+        nl = strchr(p, '\n');
+        l = nl ? (int)(nl - p) : (int)strlen(p);
+        if (nlines >= cap) {
+            cap = cap ? cap * 2 : 128;
+            lines = tcc_realloc(lines, cap * sizeof(char *));
+            lens = tcc_realloc(lens, cap * sizeof(int));
+        }
+        lines[nlines] = p;
+        lens[nlines] = l;
+        nlines++;
+        if (!nl) break;
+        p = nl + 1;
+    }
+
+    /* Pass 1: collect labels & their nesting depth */
+    depth = 0;
+    for (i = 0; i < nlines; i++) {
+        const char *ls = lines[i];
+        int l = lens[i];
+        while (l > 0 && (*ls == ' ' || *ls == '\t')) { ls++; l--; }
+        if (l > 7 && memcmp(ls, "@LABEL ", 7) == 0) {
+            if (nlbls < 64) {
+                int nl_len = l - 7;
+                if (nl_len >= 127) nl_len = 127;
+                memset(&lbls[nlbls], 0, sizeof(GotoLabelInfo));
+                memcpy(lbls[nlbls].name, ls + 7, nl_len);
+                lbls[nlbls].name[nl_len] = 0;
+                lbls[nlbls].line_idx = i;
+                lbls[nlbls].depth = depth;
+                nlbls++;
+            }
+        } else if (l == 8 && memcmp(ls, "@IF_THEN", 8) == 0) {
+            depth++;
+        } else if (l == 7 && memcmp(ls, "@IF_END", 7) == 0) {
+            depth--;
+        } else if (l == 11 && memcmp(ls, "@WHILE_BODY", 11) == 0) {
+            depth++;
+        } else if (l == 10 && memcmp(ls, "@WHILE_END", 10) == 0) {
+            depth--;
+        } else if (l == 9 && memcmp(ls, "@FOR_BODY", 9) == 0) {
+            depth++;
+        } else if (l == 8 && memcmp(ls, "@FOR_END", 8) == 0) {
+            depth--;
+        }
+    }
+
+    /* Pass 2: classify each @GOTO as forward or backward */
+    for (i = 0; i < nlines; i++) {
+        const char *ls = lines[i];
+        int l = lens[i];
+        while (l > 0 && (*ls == ' ' || *ls == '\t')) { ls++; l--; }
+        if (l > 6 && memcmp(ls, "@GOTO ", 6) == 0) {
+            char gname[128];
+            int gl = l - 6;
+            if (gl >= 127) gl = 127;
+            memcpy(gname, ls + 6, gl);
+            gname[gl] = 0;
+            has_any_goto = 1;
+            for (j = 0; j < nlbls; j++) {
+                if (strcmp(lbls[j].name, gname) == 0) {
+                    if (lbls[j].depth > 0)
+                        tcc_error("astir: jump-into-block goto '%s' is not supported", gname);
+                    if (i < lbls[j].line_idx)
+                        lbls[j].has_fwd = 1;
+                    else
+                        lbls[j].has_bwd = 1;
+                    break;
+                }
+            }
+        }
+    }
+
+    if (has_any_goto) {
+        for (j = nlbls - 1; j >= 0; j--) {
+            if (lbls[j].has_fwd)
+                asb_printf(out, "  @TRY_BEGIN\n");
+        }
+    }
+
+    /* Pass 3: emit lowered body */
+    for (i = 0; i < nlines; i++) {
+        const char *ls = lines[i];
+        int l = lens[i];
+        while (l > 0 && (*ls == ' ' || *ls == '\t')) { ls++; l--; }
+
+        if (l > 7 && memcmp(ls, "@LABEL ", 7) == 0) {
+            char lname[128];
+            int ll = l - 7;
+            if (ll >= 127) ll = 127;
+            memcpy(lname, ls + 7, ll);
+            lname[ll] = 0;
+            for (j = 0; j < nlbls; j++) {
+                if (strcmp(lbls[j].name, lname) == 0) {
+                    if (lbls[j].has_fwd) {
+                        asb_printf(out, "  EXCEPT _G_%s\n", lname);
+                        asb_printf(out, "  @TRY_END\n");
+                    }
+                    if (lbls[j].has_bwd && bwd_open < 64) {
+                        asb_printf(out, "  @WHILE_COND\n");
+                        asb_printf(out, "  COND True\n");
+                        asb_printf(out, "  @WHILE_BODY\n");
+                        asb_printf(out, "  @TRY_BEGIN\n");
+                        bwd_stack[bwd_open++] = j;
+                    }
+                    break;
+                }
+            }
+        } else if (l > 6 && memcmp(ls, "@GOTO ", 6) == 0) {
+            char gname[128];
+            int gl = l - 6;
+            if (gl >= 127) gl = 127;
+            memcpy(gname, ls + 6, gl);
+            gname[gl] = 0;
+            asb_printf(out, "  RAISE _G_%s\n", gname);
+        } else {
+            asb_append(out, lines[i], lens[i]);
+            asb_append(out, "\n", 1);
+        }
+    }
+
+    while (bwd_open > 0) {
+        int idx = bwd_stack[--bwd_open];
+        asb_printf(out, "  @BREAK\n");
+        asb_printf(out, "  EXCEPT _G_%s\n", lbls[idx].name);
+        asb_printf(out, "  @CONTINUE\n");
+        asb_printf(out, "  @TRY_END\n");
+        asb_printf(out, "  @WHILE_END\n");
+    }
+
+    tcc_free(lines);
+    tcc_free(lens);
+}
+
 ST_FUNC void gfunc_epilog(void)
 {
     if (func_body.data && func_body.len > 0)
-        asb_append(&mod_out, func_body.data, func_body.len);
+        astir_lower_gotos(func_body.data, func_body.len, &mod_out);
     asb_printf(&mod_out, "}\n\n");
     clear_regs();
 }
@@ -675,7 +850,11 @@ enum {
     AIR_SET        = 0x14, /* name(uleb), ty(uleb), expr(uleb) */
     AIR_CALL       = 0x15, /* expr(uleb) */
     AIR_RETURN     = 0x16, /* expr(uleb; 0 = void) */
-    AIR_STORE      = 0x17  /* ty(uleb), addr(uleb), val(uleb) */
+    AIR_STORE      = 0x17, /* ty(uleb), addr(uleb), val(uleb) */
+    AIR_TRY_BEGIN  = 0x18, /* (empty) -> try: */
+    AIR_EXCEPT     = 0x19, /* exc_name(uleb) -> except <name>: */
+    AIR_TRY_END    = 0x1a, /* (empty) */
+    AIR_RAISE      = 0x1b  /* exc_name(uleb) -> raise <name>() */
 };
 
 static const char *air_mark_names[] = {
@@ -759,6 +938,20 @@ static void astir_encode_line(BinBuf *recs, BinStrTab *st, const char *line, int
         }
     } else if (len == 1 && p[0] == '}') {
         bb_u8(recs, AIR_FUNC_END);
+        return;
+    } else if (len == 10 && memcmp(p, "@TRY_BEGIN", 10) == 0) {
+        bb_u8(recs, AIR_TRY_BEGIN);
+        return;
+    } else if (len == 8 && memcmp(p, "@TRY_END", 8) == 0) {
+        bb_u8(recs, AIR_TRY_END);
+        return;
+    } else if (len > 7 && memcmp(p, "EXCEPT ", 7) == 0) {
+        bb_u8(recs, AIR_EXCEPT);
+        bb_uleb(recs, (unsigned long long)bst_intern_n(st, p + 7, len - 7));
+        return;
+    } else if (len > 6 && memcmp(p, "RAISE ", 6) == 0) {
+        bb_u8(recs, AIR_RAISE);
+        bb_uleb(recs, (unsigned long long)bst_intern_n(st, p + 6, len - 6));
         return;
     } else if (p[0] == '@') {
         int mid = air_find_mark_id(p + 1, len - 1);
@@ -931,6 +1124,10 @@ static void astir_materialize_to_pycode(TCCState *s1)
                 memcpy(strtab[i], air_sec->data + p, slen);
             strtab[i][slen] = 0;
             p += slen;
+        }
+        for (i = 1; i <= scount; i++) {
+            if (memcmp(strtab[i], "_G_", 3) == 0)
+                asb_printf(&py, "class %s(BaseException): pass\n", strtab[i]);
         }
 
         memset(stk, 0, sizeof(stk));
@@ -1157,6 +1354,41 @@ static void astir_materialize_to_pycode(TCCState *s1)
                 asb_append(cur_out, ", ", 2);
                 py_append_expr(cur_out, strtab[vidx]);
                 asb_append(cur_out, ")\n", 2);
+                if (sp > 0) stk[sp - 1].has_body_stmt = 1;
+            } else if (tag == AIR_TRY_BEGIN) {
+                if (sp < 64) {
+                    memset(&stk[sp], 0, sizeof(PyBlockFrame));
+                    stk[sp].kind = 5;
+                    sp++;
+                }
+                py_indent(&py, depth);
+                asb_printf(&py, "try:\n");
+                depth++;
+                if (sp > 0) stk[sp - 1].has_body_stmt = 0;
+            } else if (tag == AIR_EXCEPT) {
+                int eidx = (int)air_rd_uleb(air_sec->data, &p, end);
+                if (sp > 0 && !stk[sp - 1].has_body_stmt) {
+                    py_indent(&py, depth);
+                    asb_printf(&py, "pass\n");
+                }
+                depth--;
+                py_indent(&py, depth);
+                asb_printf(&py, "except %s:\n", strtab[eidx]);
+                depth++;
+                if (sp > 0) stk[sp - 1].has_body_stmt = 0;
+            } else if (tag == AIR_TRY_END) {
+                if (sp > 0) {
+                    if (!stk[sp - 1].has_body_stmt) {
+                        py_indent(&py, depth);
+                        asb_printf(&py, "pass\n");
+                    }
+                    depth--;
+                    sp--;
+                }
+            } else if (tag == AIR_RAISE) {
+                int eidx = (int)air_rd_uleb(air_sec->data, &p, end);
+                py_indent(&py, depth);
+                asb_printf(&py, "raise %s()\n", strtab[eidx]);
                 if (sp > 0) stk[sp - 1].has_body_stmt = 1;
             }
         }

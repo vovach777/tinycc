@@ -189,6 +189,16 @@ def decode_astir_section(sec: bytes) -> str:
                 aidx, p = _read_uleb(payload, p)
                 vidx, p = _read_uleb(payload, p)
                 lines.append(f"  STORE {strtab[tidx]} [{strtab[aidx]}] = {strtab[vidx]}")
+            elif tag == 0x18:  # AIR_TRY_BEGIN
+                lines.append("  @TRY_BEGIN")
+            elif tag == 0x19:  # AIR_EXCEPT
+                eidx, p = _read_uleb(payload, p)
+                lines.append(f"  EXCEPT {strtab[eidx]}")
+            elif tag == 0x1A:  # AIR_TRY_END
+                lines.append("  @TRY_END")
+            elif tag == 0x1B:  # AIR_RAISE
+                eidx, p = _read_uleb(payload, p)
+                lines.append(f"  RAISE {strtab[eidx]}")
             else:
                 raise ValueError(f"Unknown AIR tag 0x{tag:02x}")
     return "\n".join(lines) + ("\n" if lines else "")

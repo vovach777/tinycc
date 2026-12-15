@@ -7597,6 +7597,9 @@ again:
             else if (s->r == LABEL_DECLARED)
               s->r = LABEL_FORWARD;
 
+#ifdef TCC_TARGET_ASTIR
+            astir_emit_goto(get_tok_str(tok, NULL));
+#endif
 	    if (s->r & LABEL_FORWARD) {
 		/* start new goto chain for cleanups, linked via label->next */
 		if (cur_scope->cl.s && !nocode_wanted) {
@@ -7639,6 +7642,9 @@ again:
             } else {
                 s = label_push(&global_label_stack, t, LABEL_DEFINED);
             }
+#ifdef TCC_TARGET_ASTIR
+            astir_emit_label(get_tok_str(t, NULL));
+#endif
             s->jind = gind();
             s->cleanupstate = cur_scope->cl.s;
 
