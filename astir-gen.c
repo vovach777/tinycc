@@ -1,0 +1,683 @@
+#ifdef TARGET_DEFS_ONLY
+
+/* Compile-time abstract expression slots only — NEVER materialized as registers! */
+#define NB_REGS 28
+
+#define TREG_R(x) (x)          /* x = 0..15 */
+#define TREG_F(x) ((x) + 16)   /* x = 0..11 */
+
+#define RC_INT   (1 << 0)
+#define RC_FLOAT (1 << 1)
+#define RC_R(x)  (1 << (2 + (x)))   /* bits 2..17 */
+#define RC_F(x)  (1 << (18 + (x)))  /* bits 18..29 */
+
+#define RC_IRET  RC_R(0)
+#define RC_IRE2  RC_R(1)
+#define RC_FRET  RC_F(0)
+
+#define REG_IRET TREG_R(0)
+#define REG_IRE2 TREG_R(1)
+#define REG_FRET TREG_F(0)
+
+#define PTR_SIZE 8
+#define LDOUBLE_SIZE  8
+#define LDOUBLE_ALIGN 8
+#define MAX_ALIGN 8
+
+#else /* !TARGET_DEFS_ONLY */
+
+#define USING_GLOBALS
+#include "tcc.h"
+#include <stdarg.h>
+
+ST_DATA const char * const target_machine_defs =
+    "__ASTIR__\0"
+    "__LP64__\0"
+    ;
+
+ST_DATA const int reg_classes[NB_REGS] = {
+    RC_INT | RC_R(0),  RC_INT | RC_R(1),  RC_INT | RC_R(2),  RC_INT | RC_R(3),
+    RC_INT | RC_R(4),  RC_INT | RC_R(5),  RC_INT | RC_R(6),  RC_INT | RC_R(7),
+    RC_INT | RC_R(8),  RC_INT | RC_R(9),  RC_INT | RC_R(10), RC_INT | RC_R(11),
+    RC_INT | RC_R(12), RC_INT | RC_R(13), RC_INT | RC_R(14), RC_INT | RC_R(15),
+    RC_FLOAT | RC_F(0), RC_FLOAT | RC_F(1), RC_FLOAT | RC_F(2), RC_FLOAT | RC_F(3),
+    RC_FLOAT | RC_F(4), RC_FLOAT | RC_F(5), RC_FLOAT | RC_F(6), RC_FLOAT | RC_F(7),
+    RC_FLOAT | RC_F(8), RC_FLOAT | RC_F(9), RC_FLOAT | RC_F(10), RC_FLOAT | RC_F(11),
+};
+
+/* ---------- Dynamic string buffer ---------- */
+
+typedef struct {
+    char *data;
+    int len;
+    int cap;
+} AStrBuf;
+
+static void asb_grow(AStrBuf *sb, int add)
+{
+    if (sb->len + add + 1 > sb->cap) {
+        int ncap = sb->cap ? sb->cap * 2 : 256;
+        while (ncap < sb->len + add + 1)
+            ncap *= 2;
+        sb->data = tcc_realloc(sb->data, ncap);
+        sb->cap = ncap;
+    }
+}
+
+static void asb_append(AStrBuf *sb, const char *s, int n)
+{
+    asb_grow(sb, n);
+    memcpy(sb->data + sb->len, s, n);
+    sb->len += n;
+    sb->data[sb->len] = '\0';
+}
+
+static void asb_printf(AStrBuf *sb, const char *fmt, ...)
+{
+    char tmp[1024];
+    va_list ap;
+    int n;
+    va_start(ap, fmt);
+    n = vsnprintf(tmp, sizeof(tmp), fmt, ap);
+    va_end(ap);
+    if (n < 0)
+        return;
+    if (n < (int)sizeof(tmp)) {
+        asb_append(sb, tmp, n);
+    } else {
+        char *big = tcc_malloc(n + 1);
+        va_start(ap, fmt);
+        vsnprintf(big, n + 1, fmt, ap);
+        va_end(ap);
+        asb_append(sb, big, n);
+        tcc_free(big);
+    }
+}
+
+static void asb_reset(AStrBuf *sb)
+{
+    sb->len = 0;
+    if (sb->data)
+        sb->data[0] = '\0';
+}
+
+static char *astr_fmt(const char *fmt, ...)
+{
+    char tmp[1024];
+    va_list ap;
+    int n;
+    char *out;
+    va_start(ap, fmt);
+    n = vsnprintf(tmp, sizeof(tmp), fmt, ap);
+    va_end(ap);
+    if (n < 0)
+        n = 0;
+    out = tcc_malloc(n + 1);
+    if (n < (int)sizeof(tmp)) {
+        memcpy(out, tmp, n + 1);
+    } else {
+        va_start(ap, fmt);
+        vsnprintf(out, n + 1, fmt, ap);
+        va_end(ap);
+    }
+    return out;
+}
+
+/* ---------- Python-friendly C type tags ---------- */
+
+static const char *astir_ty(const CType *ct)
+{
+    int t = ct->t;
+    int bt = t & VT_BTYPE;
+    int is_u = (t & VT_UNSIGNED) != 0;
+    if (bt == VT_PTR || bt == VT_FUNC || (t & VT_ARRAY))
+        return "ptr";
+    switch (bt) {
+    case VT_VOID:    return "void";
+    case VT_BOOL:    return "bool";
+    case VT_BYTE:    return is_u ? "u8" : "i8";
+    case VT_SHORT:   return is_u ? "u16" : "i16";
+    case VT_INT:     return is_u ? "u32" : "i32";
+    case VT_LLONG:   return is_u ? "u64" : "i64";
+    case VT_FLOAT:   return "f32";
+    case VT_DOUBLE:
+    case VT_LDOUBLE: return "f64";
+    case VT_STRUCT:  return "struct";
+    default:         return "i64";
+    }
+}
+
+static int astir_is_float_ty(const char *ty)
+{
+    return ty[0] == 'f';
+}
+
+/* ---------- Real local/param table (the ONLY materialized variables) ---------- */
+
+typedef struct {
+    long long off;
+    char name[96];
+    char ty[16];
+    int is_param;
+} LocalSlot;
+
+static LocalSlot cur_locals[512];
+static int nb_cur_locals = 0;
+
+static void clear_locals(void)
+{
+    nb_cur_locals = 0;
+}
+
+static const char *register_slot(long long off, const char *raw_name, const char *ty, int is_param)
+{
+    int i, dup = 0;
+    for (i = 0; i < nb_cur_locals; i++) {
+        if (cur_locals[i].off == off)
+            return cur_locals[i].name;
+        if (raw_name && strcmp(cur_locals[i].name, raw_name) == 0)
+            dup++;
+    }
+    if (nb_cur_locals >= 512)
+        return "_overflow";
+    LocalSlot *ls = &cur_locals[nb_cur_locals++];
+    ls->off = off;
+    ls->is_param = is_param;
+    snprintf(ls->ty, sizeof(ls->ty), "%s", ty);
+    if (raw_name && raw_name[0] && raw_name[0] != 'L') {
+        if (dup)
+            snprintf(ls->name, sizeof(ls->name), "%s_%d", raw_name, dup);
+        else
+            snprintf(ls->name, sizeof(ls->name), "%s", raw_name);
+    } else if (off > 0) {
+        snprintf(ls->name, sizeof(ls->name), "p%lld", off);
+    } else {
+        snprintf(ls->name, sizeof(ls->name), "_tmp%lld", -off);
+    }
+    return ls->name;
+}
+
+static const char *lookup_slot(long long off, const char *fallback_ty)
+{
+    int i;
+    for (i = 0; i < nb_cur_locals; i++) {
+        if (cur_locals[i].off == off)
+            return cur_locals[i].name;
+    }
+    return register_slot(off, NULL, fallback_ty ? fallback_ty : "i64", off > 0);
+}
+
+ST_FUNC void astir_record_local(long long off, const char *name, CType *type)
+{
+    register_slot(off, name, astir_ty(type), 0);
+}
+
+/* ---------- Abstract compile-time expression slots (NEVER emitted as regs) ---------- */
+
+static char *reg_expr[NB_REGS];
+static char reg_ty[NB_REGS][16];
+static int reg_has_call[NB_REGS];
+
+static char *cmp_expr = NULL;
+static int cur_func_is_void = 0;
+static char cur_func_ret_ty[16];
+static char cur_func_name[256];
+static int tmp_seq = 0;
+
+static AStrBuf mod_out;
+static AStrBuf func_body;
+
+static void set_reg(int r, char *expr, const char *ty, int has_call)
+{
+    if (r < 0 || r >= NB_REGS)
+        return;
+    tcc_free(reg_expr[r]);
+    reg_expr[r] = expr;
+    snprintf(reg_ty[r], sizeof(reg_ty[r]), "%s", ty ? ty : "i64");
+    reg_has_call[r] = has_call;
+}
+
+static const char *get_reg_expr(int r)
+{
+    if (r >= 0 && r < NB_REGS && reg_expr[r])
+        return reg_expr[r];
+    return "0";
+}
+
+static void clear_regs(void)
+{
+    int i;
+    for (i = 0; i < NB_REGS; i++) {
+        tcc_free(reg_expr[i]);
+        reg_expr[i] = NULL;
+        reg_ty[i][0] = '\0';
+        reg_has_call[i] = 0;
+    }
+    tcc_free(cmp_expr);
+    cmp_expr = NULL;
+}
+
+/* Snapshot any live abstract slot whose expression mentions `var_name`
+ * BEFORE `var_name` is overwritten (preserves C post-increment / side-effect order). */
+static void snapshot_dependent_regs(const char *var_name, int skip_r)
+{
+    int i;
+    SValue *p;
+    if (!var_name || !var_name[0])
+        return;
+    for (i = 0; i < NB_REGS; i++) {
+        int live = 0;
+        if (i == skip_r || !reg_expr[i])
+            continue;
+        if (!strstr(reg_expr[i], var_name))
+            continue;
+        for (p = vstack; p <= vtop; p++) {
+            if ((p->r & VT_VALMASK) == i || p->r2 == i) {
+                live = 1;
+                break;
+            }
+        }
+        if (live) {
+            char vname[32];
+            snprintf(vname, sizeof(vname), "_s%d", tmp_seq++);
+            asb_printf(&func_body, "  SET %s:%s = %s\n", vname, reg_ty[i], reg_expr[i]);
+            set_reg(i, astr_fmt("%s", vname), reg_ty[i], 0);
+        }
+    }
+}
+
+/* Format a TCC SValue directly as a symbolic expression (no register needed!) */
+static char *sv_to_expr(SValue *sv, char *ty_out, int ty_sz)
+{
+    int fr = sv->r;
+    int v = fr & VT_VALMASK;
+    const char *ty = astir_ty(&sv->type);
+    if (ty_out)
+        snprintf(ty_out, ty_sz, "%s", ty);
+
+    if (v < VT_CONST && !(fr & VT_LVAL)) {
+        return astr_fmt("%s", get_reg_expr(v));
+    }
+    if (v == VT_CONST && !(fr & VT_LVAL)) {
+        if (fr & VT_SYM) {
+            const char *sname = get_tok_str(sv->sym->v, NULL);
+            if (sv->c.i)
+                return astr_fmt("(%s + %lld)", sname, (long long)sv->c.i);
+            return astr_fmt("%s", sname);
+        }
+        if (astir_is_float_ty(ty))
+            return astr_fmt("%.17g", (double)sv->c.d);
+        if ((sv->type.t & VT_UNSIGNED) && (sv->type.t & VT_BTYPE) == VT_LLONG)
+            return astr_fmt("%llu", (unsigned long long)sv->c.i);
+        return astr_fmt("%lld", (long long)sv->c.i);
+    }
+    if (v == VT_LOCAL && (fr & VT_LVAL)) {
+        return astr_fmt("%s", lookup_slot(sv->c.i, ty));
+    }
+    if (v == VT_LOCAL && !(fr & VT_LVAL)) {
+        return astr_fmt("addr(%s)", lookup_slot(sv->c.i, ty));
+    }
+    if (v == VT_CONST && (fr & VT_LVAL) && (fr & VT_SYM)) {
+        /* Check if this is a float/double literal in .rodata! */
+        if (astir_is_float_ty(ty) && sv->sym->c > 0 && sv->sym->c < (int)cur_text_section->data_offset + 1000000) {
+            Section *sec = data_section;
+            if (sv->sym->type.t & VT_STATIC) {
+                /* Read literal bytes from section if available */
+                ElfW(Sym) *esym = &((ElfW(Sym) *)symtab_section->data)[sv->sym->c];
+                if (esym->st_shndx > 0 && esym->st_shndx < tcc_state->nb_sections) {
+                    sec = tcc_state->sections[esym->st_shndx];
+                    unsigned long off = (unsigned long)(esym->st_value + sv->c.i);
+                    if (sec && sec->data) {
+                        if (strcmp(ty, "f64") == 0 && off + 8 <= sec->data_offset) {
+                            double d;
+                            memcpy(&d, sec->data + off, 8);
+                            return astr_fmt("%.17g", d);
+                        }
+                        if (strcmp(ty, "f32") == 0 && off + 4 <= sec->data_offset) {
+                            float f;
+                            memcpy(&f, sec->data + off, 4);
+                            return astr_fmt("%.9g", (double)f);
+                        }
+                    }
+                }
+            }
+        }
+        return astr_fmt("%s", get_tok_str(sv->sym->v, NULL));
+    }
+    if (v < VT_CONST && (fr & VT_LVAL)) {
+        return astr_fmt("load_%s(%s)", ty, get_reg_expr(v));
+    }
+    if (v == VT_CMP) {
+        return astr_fmt("%s", cmp_expr ? cmp_expr : "0");
+    }
+    return astr_fmt("0");
+}
+
+/* ---------- Semantic block markers (called from tccgen.c under TCC_TARGET_ASTIR) ---------- */
+
+ST_FUNC void astir_mark(const char *tag)
+{
+    if (nocode_wanted)
+        return;
+    if (strcmp(tag, "RETURN_VAL") == 0) {
+        int r = astir_is_float_ty(cur_func_ret_ty) ? REG_FRET : REG_IRET;
+        asb_printf(&func_body, "  RETURN %s\n", get_reg_expr(r));
+        return;
+    }
+    if (strcmp(tag, "RETURN_VOID") == 0) {
+        asb_printf(&func_body, "  RETURN\n");
+        return;
+    }
+    asb_printf(&func_body, "  @%s\n", tag);
+}
+
+/* ---------- TCC codegen hooks ---------- */
+
+static int fake_jmp_id = 1;
+ST_FUNC void gsym_addr(int t, int a) { (void)t; (void)a; ind++; }
+ST_FUNC int gjmp(int t) { (void)t; return ++fake_jmp_id; }
+ST_FUNC void gjmp_addr(int a) { (void)a; }
+ST_FUNC int gjmp_append(int n, int t) { (void)t; return n ? n : ++fake_jmp_id; }
+
+static const char *cmp_op_str(int op, int invert)
+{
+    switch (op) {
+    case TOK_EQ:  return invert ? "!=" : "==";
+    case TOK_NE:  return invert ? "==" : "!=";
+    case TOK_LT:  return invert ? ">=" : "<";
+    case TOK_LE:  return invert ? ">"  : "<=";
+    case TOK_GT:  return invert ? "<=" : ">";
+    case TOK_GE:  return invert ? "<"  : ">=";
+    case TOK_ULT: return invert ? ">=" : "<";
+    case TOK_ULE: return invert ? ">"  : "<=";
+    case TOK_UGT: return invert ? "<=" : ">";
+    case TOK_UGE: return invert ? "<"  : ">=";
+    default:      return invert ? "==" : "!=";
+    }
+}
+
+ST_FUNC int gjmp_cond(int op, int t)
+{
+    (void)t;
+    /* In tccgen.c, gvtst(inv=1) passes an inverted op when jumping to false;
+     * cmp_expr already holds the comparison built by gen_opi/gen_opf.
+     * Emit COND with the true-branch condition! */
+    if (cmp_expr) {
+        asb_printf(&func_body, "  COND %s\n", cmp_expr);
+    }
+    return ++fake_jmp_id;
+}
+
+ST_FUNC int gtst(int inv, int t)
+{
+    int v = vtop->r & VT_VALMASK;
+    (void)t;
+    if (v == VT_CMP) {
+        /* inv == 1 means jump if false (if/while/for); inv == 0 means jump if true (do-while).
+         * cmp_expr was built for the original C comparison, which IS the true condition! */
+        asb_printf(&func_body, "  COND %s\n", cmp_expr ? cmp_expr : "1");
+    } else if (v == VT_JMP || v == VT_JMPI) {
+        asb_printf(&func_body, "  COND %s\n", cmp_expr ? cmp_expr : "1");
+    } else {
+        char ty[16];
+        char *e = sv_to_expr(vtop, ty, sizeof(ty));
+        asb_printf(&func_body, "  COND (%s != 0)\n", e);
+        tcc_free(e);
+    }
+    (void)inv;
+    vtop--;
+    return ++fake_jmp_id;
+}
+
+ST_FUNC void load(int r, SValue *sv)
+{
+    char ty[16];
+    char *e = sv_to_expr(sv, ty, sizeof(ty));
+    set_reg(r, e, ty, 0);
+}
+
+ST_FUNC void store(int r, SValue *sv)
+{
+    int fr = sv->r;
+    int v = fr & VT_VALMASK;
+    const char *ty = astir_ty(&sv->type);
+    const char *val = get_reg_expr(r);
+
+    if (v == VT_LOCAL) {
+        const char *name = lookup_slot(sv->c.i, ty);
+        snapshot_dependent_regs(name, r);
+        asb_printf(&func_body, "  SET %s:%s = %s\n", name, ty, val);
+    } else if (v == VT_CONST && (fr & VT_SYM)) {
+        const char *name = get_tok_str(sv->sym->v, NULL);
+        snapshot_dependent_regs(name, r);
+        asb_printf(&func_body, "  SET %s:%s = %s\n", name, ty, val);
+    } else if (v < VT_CONST) {
+        asb_printf(&func_body, "  STORE %s [%s] = %s\n", ty, get_reg_expr(v), val);
+    }
+}
+
+static void gen_binop_common(int op, int is_fp)
+{
+    char ty1[16], ty2[16];
+    const char *res_ty = astir_ty(&vtop[-1].type);
+    char *e1, *e2;
+    int r1, has_call = 0;
+
+    if ((vtop[-1].r & VT_VALMASK) >= VT_CONST) {
+        vswap();
+        gv(is_fp ? RC_FLOAT : RC_INT);
+        vswap();
+    }
+    r1 = vtop[-1].r & VT_VALMASK;
+    e1 = astr_fmt("%s", get_reg_expr(r1));
+    has_call |= reg_has_call[r1];
+    snprintf(ty1, sizeof(ty1), "%s", reg_ty[r1][0] ? reg_ty[r1] : res_ty);
+
+    e2 = sv_to_expr(vtop, ty2, sizeof(ty2));
+    if ((vtop->r & VT_VALMASK) < VT_CONST)
+        has_call |= reg_has_call[vtop->r & VT_VALMASK];
+
+    vtop--;
+
+    /* Comparisons -> store directly into cmp_expr and set VT_CMP */
+    if (op >= TOK_ULT && op <= TOK_GT) {
+        const char *cs = cmp_op_str(op, 0);
+        tcc_free(cmp_expr);
+        cmp_expr = astr_fmt("(%s %s %s)", e1, cs, e2);
+        tcc_free(e1);
+        tcc_free(e2);
+        vset_VT_CMP(op);
+        return;
+    }
+
+    const char *os = "+";
+    switch (op) {
+    case '+': os = "+"; break;
+    case '-': os = "-"; break;
+    case '*': os = "*"; break;
+    case '/':
+    case TOK_UDIV:
+    case TOK_PDIV: os = "/"; break;
+    case '%':
+    case TOK_UMOD: os = "%"; break;
+    case '&': os = "&"; break;
+    case '|': os = "|"; break;
+    case '^': os = "^"; break;
+    case TOK_SHL: os = "<<"; break;
+    case TOK_SAR:
+    case TOK_SHR: os = ">>"; break;
+    default: os = "+"; break;
+    }
+
+    char *res;
+    if (is_fp)
+        res = astr_fmt("(%s %s %s)", e1, os, e2);
+    else
+        res = astr_fmt("%s(%s %s %s)", res_ty, e1, os, e2);
+    tcc_free(e1);
+    tcc_free(e2);
+    set_reg(r1, res, res_ty, has_call);
+}
+
+ST_FUNC void gen_opi(int op) { gen_binop_common(op, 0); }
+ST_FUNC void gen_opl(int op) { gen_binop_common(op, 0); }
+ST_FUNC void gen_opf(int op) { gen_binop_common(op, 1); }
+
+ST_FUNC void gen_cvt_csti(int t)
+{
+    int r = gv(RC_INT);
+    CType ct = { t, NULL };
+    const char *ty = astir_ty(&ct);
+    char *e = astr_fmt("%s(%s)", ty, get_reg_expr(r));
+    set_reg(r, e, ty, reg_has_call[r]);
+}
+
+ST_FUNC void gen_cvt_sxtw(void)
+{
+    int r = gv(RC_INT);
+    char *e = astr_fmt("i64(%s)", get_reg_expr(r));
+    set_reg(r, e, "i64", reg_has_call[r]);
+}
+
+ST_FUNC void gen_cvt_itof(int t)
+{
+    int r_src = gv(RC_INT);
+    char *src = astr_fmt("%s", get_reg_expr(r_src));
+    int hc = reg_has_call[r_src];
+    int r_dst = get_reg(RC_FLOAT);
+    CType ct = { t, NULL };
+    const char *ty = astir_ty(&ct);
+    set_reg(r_dst, astr_fmt("%s(%s)", ty, src), ty, hc);
+    tcc_free(src);
+    vtop->r = r_dst;
+}
+
+ST_FUNC void gen_cvt_ftoi(int t)
+{
+    int r_src = gv(RC_FLOAT);
+    char *src = astr_fmt("%s", get_reg_expr(r_src));
+    int hc = reg_has_call[r_src];
+    int r_dst = get_reg(RC_INT);
+    CType ct = { t, NULL };
+    const char *ty = astir_ty(&ct);
+    set_reg(r_dst, astr_fmt("%s(%s)", ty, src), ty, hc);
+    tcc_free(src);
+    vtop->r = r_dst;
+}
+
+ST_FUNC void gen_cvt_ftof(int t)
+{
+    int r = gv(RC_FLOAT);
+    CType ct = { t, NULL };
+    const char *ty = astir_ty(&ct);
+    set_reg(r, astr_fmt("%s(%s)", ty, get_reg_expr(r)), ty, reg_has_call[r]);
+}
+
+ST_FUNC void ggoto(void) { }
+ST_FUNC int gfunc_sret(CType *vt, int variadic, CType *ret, int *align, int *regsize)
+{
+    (void)vt; (void)variadic; (void)ret; (void)align; (void)regsize;
+    return 0;
+}
+
+ST_FUNC void gfunc_call(int nb_args)
+{
+    AStrBuf call_sb = {0};
+    int i;
+    SValue *fn_sv = vtop - nb_args;
+    const char *ret_ty = astir_ty(&fn_sv->type.ref->type);
+    int is_void = (strcmp(ret_ty, "void") == 0);
+    char fn_ty[16];
+    char *fn_expr = sv_to_expr(fn_sv, fn_ty, sizeof(fn_ty));
+
+    asb_printf(&call_sb, "%s(", fn_expr);
+    tcc_free(fn_expr);
+    for (i = nb_args - 1; i >= 0; i--) {
+        char aty[16];
+        char *ae = sv_to_expr(vtop - i, aty, sizeof(aty));
+        if (i < nb_args - 1)
+            asb_append(&call_sb, ", ", 2);
+        asb_append(&call_sb, ae, (int)strlen(ae));
+        tcc_free(ae);
+    }
+    asb_append(&call_sb, ")", 1);
+
+    save_regs(nb_args + 1);
+    vtop -= nb_args + 1;
+
+    if (is_void) {
+        asb_printf(&func_body, "  CALL %s\n", call_sb.data);
+        tcc_free(call_sb.data);
+    } else {
+        int r = astir_is_float_ty(ret_ty) ? REG_FRET : REG_IRET;
+        set_reg(r, call_sb.data, ret_ty, 1);
+    }
+}
+
+ST_FUNC void gfunc_prolog(Sym *func_sym)
+{
+    CType *func_type = &func_sym->type;
+    Sym *sym = func_type->ref;
+    int off = 4;
+
+    clear_locals();
+    clear_regs();
+    asb_reset(&func_body);
+    tmp_seq = 0;
+
+    snprintf(cur_func_name, sizeof(cur_func_name), "%s", get_tok_str(func_sym->v, NULL));
+    snprintf(cur_func_ret_ty, sizeof(cur_func_ret_ty), "%s", astir_ty(&func_vt));
+    cur_func_is_void = ((func_vt.t & VT_BTYPE) == VT_VOID);
+    loc = 0;
+    if (ind < 1)
+        ind = 1;
+
+    asb_printf(&mod_out, "FUNC %s (", cur_func_name);
+    int first = 1;
+    while ((sym = sym->next) != NULL) {
+        CType *type = &sym->type;
+        const char *ty = astir_ty(type);
+        const char *raw = get_tok_str(sym->v & ~SYM_FIELD, NULL);
+        const char *pname = register_slot(off, raw, ty, 1);
+        sym_push(sym->v & ~SYM_FIELD, type, VT_LOCAL | VT_LVAL, off);
+        if (!first)
+            asb_append(&mod_out, ", ", 2);
+        asb_printf(&mod_out, "%s:%s", pname, ty);
+        first = 0;
+        off += 8;
+    }
+    asb_printf(&mod_out, ") -> %s {\n", cur_func_ret_ty);
+}
+
+ST_FUNC void gfunc_epilog(void)
+{
+    if (func_body.data && func_body.len > 0)
+        asb_append(&mod_out, func_body.data, func_body.len);
+    asb_printf(&mod_out, "}\n\n");
+    clear_regs();
+}
+
+ST_FUNC void gen_va_start(void) { }
+ST_FUNC void gen_fill_nops(int bytes) { (void)bytes; }
+ST_FUNC void gen_vla_sp_save(int addr) { (void)addr; }
+ST_FUNC void gen_vla_sp_restore(int addr) { (void)addr; }
+ST_FUNC void gen_vla_alloc(CType *type, int align) { (void)type; (void)align; }
+ST_FUNC void gen_clear_cache(void) { }
+ST_FUNC void gen_increment_tcov(SValue *sv) { (void)sv; }
+
+ST_FUNC int astir_output_file(TCCState *s1, const char *filename)
+{
+    FILE *f;
+    (void)s1;
+    f = fopen(filename, "wb");
+    if (!f) {
+        tcc_error_noabort("could not write '%s'", filename);
+        return -1;
+    }
+    if (mod_out.data && mod_out.len > 0)
+        fwrite(mod_out.data, 1, mod_out.len, f);
+    fclose(f);
+    return 0;
+}
+
+#endif /* !TARGET_DEFS_ONLY */

@@ -193,6 +193,8 @@ static const char version[] =
         "riscv64"
 #elif defined TCC_TARGET_PCCIR
         "pccir"
+#elif defined TCC_TARGET_ASTIR
+        "astir"
 #endif
 #ifdef TCC_TARGET_PE
         " Windows"

@@ -26,8 +26,13 @@
 #include "tccpp.c"
 #include "tccgen.c"
 #include "tccelf.c"
+#ifdef TCC_TARGET_ASTIR
+#include "astir-gen.c"
+#include "astir-link.c"
+#else
 #include "pccir-gen.c"
 #include "pccir-link.c"
+#endif
 #endif /* ONE_SOURCE */
 
 #include "tcc.h"
@@ -1756,6 +1761,8 @@ static const char dumpmachine_str[] =
     "riscv64"
 #elif defined TCC_TARGET_PCCIR
     "pccir"
+#elif defined TCC_TARGET_ASTIR
+    "astir"
 #endif
     "-"
 #ifdef TCC_TARGET_PE

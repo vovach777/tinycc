@@ -1,3 +1,8 @@
+#ifdef TCC_TARGET_ASTIR
+# define ASTIR_MARK(tag) astir_mark(tag)
+#else
+# define ASTIR_MARK(tag) ((void)0)
+#endif
 /*
  *  TCC - Tiny C Compiler
  *
@@ -3210,7 +3215,7 @@ op_err:
         gv(RC_TYPE(vtop->type.t));
 }
 
-#if defined TCC_TARGET_ARM64 || defined TCC_TARGET_RISCV64 || defined TCC_TARGET_PCCIR || defined TCC_TARGET_ARM || defined TCC_TARGET_PCCIR
+#if defined TCC_TARGET_ARM64 || defined TCC_TARGET_RISCV64 || defined TCC_TARGET_PCCIR || defined TCC_TARGET_ASTIR || defined TCC_TARGET_ARM
 #define gen_cvt_itof1 gen_cvt_itof
 #else
 /* generic itof for unsigned long long case */
@@ -3507,7 +3512,7 @@ error:
 
         if (ds >= ss)
             goto done;
-#if defined TCC_TARGET_I386 || defined TCC_TARGET_X86_64 || defined TCC_TARGET_ARM64 || defined TCC_TARGET_RISCV64 || defined TCC_TARGET_PCCIR
+#if defined TCC_TARGET_I386 || defined TCC_TARGET_X86_64 || defined TCC_TARGET_ARM64 || defined TCC_TARGET_RISCV64 || defined TCC_TARGET_PCCIR || defined TCC_TARGET_ASTIR
     if (ss == 4) {
         gen_cvt_csti(dbt);
         goto done;
@@ -7327,40 +7332,40 @@ again:
     if (t == TOK_IF) {
         new_scope_s(&o);
         skip('(');
-        pccir_ast_mark("IF_COND");
+        ASTIR_MARK("IF_COND");
         gexpr_decl();
         a = gvtst(1, 0);
         skip(')');
-        pccir_ast_mark("IF_THEN");
+        ASTIR_MARK("IF_THEN");
         block(0);
         if (tok == TOK_ELSE) {
             d = gjmp(0);
             gsym(a);
             next();
-            pccir_ast_mark("IF_ELSE");
+            ASTIR_MARK("IF_ELSE");
             block(0);
             gsym(d); /* patch else jmp */
         } else {
             gsym(a);
         }
-        pccir_ast_mark("IF_END");
+        ASTIR_MARK("IF_END");
         prev_scope_s(&o);
 
     } else if (t == TOK_WHILE) {
         new_scope_s(&o);
         d = gind();
         skip('(');
-        pccir_ast_mark("WHILE_COND");
+        ASTIR_MARK("WHILE_COND");
         gexpr();
         a = gvtst(1, 0);
         skip(')');
         b = 0;
-        pccir_ast_mark("WHILE_BODY");
+        ASTIR_MARK("WHILE_BODY");
         lblock(&a, &b);
         gjmp_addr(d);
         gsym_addr(b, d);
         gsym(a);
-        pccir_ast_mark("WHILE_END");
+        ASTIR_MARK("WHILE_END");
         prev_scope_s(&o);
 
     } else if (t == '{') {
@@ -7415,7 +7420,7 @@ again:
         leave_scope(root_scope);
         if (b)
             gfunc_return(&func_vt);
-        pccir_ast_mark(b ? "RETURN_VAL" : "RETURN_VOID");
+        ASTIR_MARK(b ? "RETURN_VAL" : "RETURN_VOID");
         skip(';');
         /* jump unless last stmt in top-level block */
         if (tok != '}' || local_scope != 1)
@@ -7432,7 +7437,7 @@ again:
             leave_scope(cur_switch->scope);
         else
             leave_scope(loop_scope);
-        pccir_ast_mark("BREAK");
+        ASTIR_MARK("BREAK");
         *cur_scope->bsym = gjmp(*cur_scope->bsym);
         skip(';');
 
@@ -7441,7 +7446,7 @@ again:
         if (!cur_scope->csym)
             tcc_error("cannot continue");
         leave_scope(loop_scope);
-        pccir_ast_mark("CONTINUE");
+        ASTIR_MARK("CONTINUE");
         *cur_scope->csym = gjmp(*cur_scope->csym);
         skip(';');
 
@@ -7460,13 +7465,13 @@ again:
         skip(';');
         a = b = 0;
         c = d = gind();
-        pccir_ast_mark("FOR_COND");
+        ASTIR_MARK("FOR_COND");
         if (tok != ';') {
             gexpr();
             a = gvtst(1, 0);
         }
         skip(';');
-        pccir_ast_mark("FOR_STEP");
+        ASTIR_MARK("FOR_STEP");
         if (tok != ')') {
             e = gjmp(0);
             d = gind();
@@ -7476,31 +7481,31 @@ again:
             gsym(e);
         }
         skip(')');
-        pccir_ast_mark("FOR_BODY");
+        ASTIR_MARK("FOR_BODY");
         lblock(&a, &b);
         gjmp_addr(d);
         gsym_addr(b, d);
         gsym(a);
-        pccir_ast_mark("FOR_END");
+        ASTIR_MARK("FOR_END");
         prev_scope(&o, 0);
 
     } else if (t == TOK_DO) {
         new_scope_s(&o);
         a = b = 0;
         d = gind();
-        pccir_ast_mark("DO_BEGIN");
+        ASTIR_MARK("DO_BEGIN");
         lblock(&a, &b);
         gsym(b);
         skip(TOK_WHILE);
         skip('(');
-        pccir_ast_mark("DO_COND");
+        ASTIR_MARK("DO_COND");
 	gexpr();
         c = gvtst(0, 0);
         skip(')');
         skip(';');
 	gsym_addr(c, d);
         gsym(a);
-        pccir_ast_mark("DO_END");
+        ASTIR_MARK("DO_END");
         prev_scope_s(&o);
 
     } else if (t == TOK_SWITCH) {
@@ -8537,6 +8542,8 @@ static void decl_initializer_alloc(CType *type, AttributeDef *ad, int r,
         p.local_offset = addr + size;
 #ifdef TCC_TARGET_PCCIR
         if (size > 0) pccir_record_local(-loc, size);
+#elif defined(TCC_TARGET_ASTIR)
+        if (size > 0) astir_record_local(loc, get_tok_str(v & ~SYM_FIELD, NULL), type);
 #endif
 #ifdef CONFIG_TCC_BCHECK
         if (bcheck && v) {

@@ -3291,6 +3291,8 @@ LIBTCCAPI int tcc_output_file(TCCState *s, const char *filename)
 {
 #ifdef TCC_TARGET_PCCIR
     return pccir_output_file(s, filename);
+#elif defined(TCC_TARGET_ASTIR)
+    return astir_output_file(s, filename);
 #endif
     s->nb_errors = 0;
     if (s->test_coverage)
