@@ -89,6 +89,34 @@ def main() -> None:
         assert rc_goto == 6, f"ASTIR GOTO expected rc=6, got {rc_goto}"
         print(f"PASS ASTIR GOTO (try/except): rc={rc_goto}")
 
+        # 1d. Mixed Python (.py -> py2o.py -> .o) + C (.c -> astir-tcc -c -> .o) -> .so -> app.elf
+        py_mod = os.path.join(d, "py_mem.py")
+        py_o = os.path.join(d, "py_mem.o")
+        mix_so = os.path.join(d, "libpy_mix.so")
+        mix_c = os.path.join(d, "app_mix.c")
+        mix_o = os.path.join(d, "app_mix.o")
+        mix_elf = os.path.join(d, "app_mix.elf")
+        open(py_mod, "w").write(
+            "import struct as _struct\n"
+            "def malloc(n): return builtin_malloc(n)\n"
+            "def free(p): builtin_free(p)\n"
+            "def mem_set32(p, idx, val): _struct.pack_into('<i', builtin_mem, p + idx * 4, int(val))\n"
+            "def mem_get32(p, idx): return _struct.unpack_from('<i', builtin_mem, p + idx * 4)[0]\n"
+        )
+        open(mix_c, "w").write(
+            "int fib(int); int sum_odd(int); long malloc(long); void free(long);\n"
+            "void mem_set32(long, int, int); int mem_get32(long, int);\n"
+            "int main(void){ long p=malloc(16); mem_set32(p,0,fib(10)); mem_set32(p,1,sum_odd(10));\n"
+            "  int r=mem_get32(p,0)+mem_get32(p,1); free(p); return r; }\n"
+        )
+        subprocess.check_call([sys.executable, "tools/py2o.py", py_mod, py_o])
+        subprocess.check_call(["./astir-tcc", "-shared", py_o, m_a, "-o", mix_so])
+        subprocess.check_call(["./astir-tcc", "-c", mix_c, "-o", mix_o])
+        subprocess.check_call(["./astir-tcc", mix_o, mix_so, "-o", mix_elf])
+        rc_mix = subprocess.call([sys.executable, "tools/elf_run.py", mix_elf])
+        assert rc_mix == 80, f"MIX expected rc=80, got {rc_mix}"
+        print(f"PASS MIXED PY+C .so + FlatMemoryFabric: rc={rc_mix}")
+
         # 2. PCCIR separate compile + link -> ELF -> decode -> optional cc2.python.exe -> EXIT=120
         m_p = os.path.join(d, "m_p.o")
         n_p = os.path.join(d, "n_p.o")
