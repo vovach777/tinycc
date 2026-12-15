@@ -335,8 +335,8 @@ extern long double strtold (const char *__nptr, char **__endptr);
 
 #include "libtcc.h"
 #include "elf.h"
-#include "stab.h"
-#include "dwarf.h"
+#define N_LBRAC 0xc0
+#define N_RBRAC 0xe0
 
 /* -------------------------------------------- */
 
