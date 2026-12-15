@@ -7327,33 +7327,40 @@ again:
     if (t == TOK_IF) {
         new_scope_s(&o);
         skip('(');
+        pccir_ast_mark("IF_COND");
         gexpr_decl();
         a = gvtst(1, 0);
         skip(')');
+        pccir_ast_mark("IF_THEN");
         block(0);
         if (tok == TOK_ELSE) {
             d = gjmp(0);
             gsym(a);
             next();
+            pccir_ast_mark("IF_ELSE");
             block(0);
             gsym(d); /* patch else jmp */
         } else {
             gsym(a);
         }
+        pccir_ast_mark("IF_END");
         prev_scope_s(&o);
 
     } else if (t == TOK_WHILE) {
         new_scope_s(&o);
         d = gind();
         skip('(');
+        pccir_ast_mark("WHILE_COND");
         gexpr();
         a = gvtst(1, 0);
         skip(')');
         b = 0;
+        pccir_ast_mark("WHILE_BODY");
         lblock(&a, &b);
         gjmp_addr(d);
         gsym_addr(b, d);
         gsym(a);
+        pccir_ast_mark("WHILE_END");
         prev_scope_s(&o);
 
     } else if (t == '{') {
@@ -7408,6 +7415,7 @@ again:
         leave_scope(root_scope);
         if (b)
             gfunc_return(&func_vt);
+        pccir_ast_mark(b ? "RETURN_VAL" : "RETURN_VOID");
         skip(';');
         /* jump unless last stmt in top-level block */
         if (tok != '}' || local_scope != 1)
@@ -7424,6 +7432,7 @@ again:
             leave_scope(cur_switch->scope);
         else
             leave_scope(loop_scope);
+        pccir_ast_mark("BREAK");
         *cur_scope->bsym = gjmp(*cur_scope->bsym);
         skip(';');
 
@@ -7432,6 +7441,7 @@ again:
         if (!cur_scope->csym)
             tcc_error("cannot continue");
         leave_scope(loop_scope);
+        pccir_ast_mark("CONTINUE");
         *cur_scope->csym = gjmp(*cur_scope->csym);
         skip(';');
 
@@ -7450,11 +7460,13 @@ again:
         skip(';');
         a = b = 0;
         c = d = gind();
+        pccir_ast_mark("FOR_COND");
         if (tok != ';') {
             gexpr();
             a = gvtst(1, 0);
         }
         skip(';');
+        pccir_ast_mark("FOR_STEP");
         if (tok != ')') {
             e = gjmp(0);
             d = gind();
@@ -7464,26 +7476,31 @@ again:
             gsym(e);
         }
         skip(')');
+        pccir_ast_mark("FOR_BODY");
         lblock(&a, &b);
         gjmp_addr(d);
         gsym_addr(b, d);
         gsym(a);
+        pccir_ast_mark("FOR_END");
         prev_scope(&o, 0);
 
     } else if (t == TOK_DO) {
         new_scope_s(&o);
         a = b = 0;
         d = gind();
+        pccir_ast_mark("DO_BEGIN");
         lblock(&a, &b);
         gsym(b);
         skip(TOK_WHILE);
         skip('(');
+        pccir_ast_mark("DO_COND");
 	gexpr();
         c = gvtst(0, 0);
         skip(')');
         skip(';');
 	gsym_addr(c, d);
         gsym(a);
+        pccir_ast_mark("DO_END");
         prev_scope_s(&o);
 
     } else if (t == TOK_SWITCH) {

@@ -175,6 +175,39 @@ static void ir_ensure(int idx)
     }
 }
 
+static const char *pcc_ty_pyname(int ty)
+{
+    if (ty & 0x20) return "ptr";
+    switch (ty) {
+    case PCC_VOID: return "void";
+    case PCC_BOOL: return "bool";
+    case PCC_CHAR: return "i8";
+    case PCC_UCHAR: return "u8";
+    case PCC_SHORT: return "i16";
+    case PCC_USHORT: return "u16";
+    case PCC_INT: return "i32";
+    case PCC_UNSIGNED: return "u32";
+    case PCC_LONG:
+    case PCC_LONGLONG: return "i64";
+    case PCC_ULONG:
+    case PCC_ULONGLONG: return "u64";
+    case PCC_FLOAT: return "f32";
+    case PCC_DOUBLE:
+    case PCC_LDOUBLE: return "f64";
+    default: return "i64";
+    }
+}
+
+static int astir_enabled(void)
+{
+    static int cached = -1;
+    if (cached < 0) {
+        const char *e = getenv("TCC_ASTIR");
+        cached = (e && e[0] && e[0] != '0') ? 1 : 0;
+    }
+    return cached;
+}
+
 static int ir_emit_raw(const char *text)
 {
     int pos;
@@ -1206,6 +1239,15 @@ ST_FUNC void gfunc_call(int nb_args)
     vtop -= nb_args + 1;
 }
 
+ST_FUNC void pccir_ast_mark(const char *tag)
+{
+    char buf[128];
+    if (!astir_enabled() || nocode_wanted)
+        return;
+    snprintf(buf, sizeof(buf), "$ @ast %s\n", tag);
+    ir_emit_raw(buf);
+}
+
 ST_FUNC void pccir_record_local(long long off, int sz)
 {
     if (off > 0 && sz > 0 && cur_func_name[0])
@@ -1229,6 +1271,9 @@ ST_FUNC void gfunc_prolog(Sym *func_sym)
     func_start_ind = ind;
     next_extra_temp = 64;
     sb_reset(&cur_func_stargs);
+    if (astir_enabled()) {
+        sb_printf(&cur_func_stargs, "$ @ast_func %s %s\n", cur_func_name, pcc_ty_pyname(cur_func_ret_ty));
+    }
 
     /* Assign parameter offsets matching cc2.python.c layout and emit touch loads
      * so cc2.python.c sees all parameters (including unused ones). */
@@ -1258,6 +1303,9 @@ ST_FUNC void gfunc_prolog(Sym *func_sym)
             sym_push(sym->v & ~SYM_FIELD, type, VT_LOCAL | VT_LVAL, off);
 
             sb_printf(&cur_func_stargs, "$ @param %s %d %d\n", cur_func_name, off, ty);
+            if (astir_enabled()) {
+                sb_printf(&cur_func_stargs, "$ @ast_param %s p%d %s\n", cur_func_name, off, pcc_ty_pyname(ty));
+            }
 
             off += pcc_argadvance(ty);
         }

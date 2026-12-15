@@ -1750,6 +1750,7 @@ ST_FUNC void gen_cvt_csti(int t);
 ST_FUNC void gen_increment_tcov(SValue *sv);
 ST_FUNC void gen_clear_cache(void);
 ST_FUNC int pccir_output_file(TCCState *s1, const char *filename);
+ST_FUNC void pccir_ast_mark(const char *tag);
 ST_FUNC void pccir_record_local(long long off, int sz);
 #endif
 
