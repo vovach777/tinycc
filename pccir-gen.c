@@ -32,6 +32,7 @@
 
 #define USING_GLOBALS
 #include "tcc.h"
+#include "ir_bin.h"
 #include <assert.h>
 #include <ctype.h>
 #include <stdarg.h>
@@ -1401,7 +1402,7 @@ static ElfW_Rel *find_reloc_at(Section *relsec, addr_t off)
     return NULL;
 }
 
-static void emit_section_statics(FILE *fp, Section *sec, int is_bss)
+static void emit_section_statics(StrBuf *sb, Section *sec, int is_bss)
 {
     int nb_syms, i, n = 0;
     DataSym *ds = NULL;
@@ -1450,11 +1451,11 @@ static void emit_section_statics(FILE *fp, Section *sec, int is_bss)
             end = start + 1;
 
         if (is_bss) {
-            fprintf(fp, "%s:\t.=.+%lld\n", ds[i].name, (long long)(end - start));
+            sb_printf(sb, "%s:\t.=.+%lld\n", ds[i].name, (long long)(end - start));
             continue;
         }
 
-        fprintf(fp, "%s:\n", ds[i].name);
+        sb_printf(sb, "%s:\n", ds[i].name);
         {
             addr_t p = start;
             while (p < end) {
@@ -1464,23 +1465,23 @@ static void emit_section_statics(FILE *fp, Section *sec, int is_bss)
                     char tname[256];
                     get_elf_sym_pcc_name(rsym, tname, sizeof(tname));
                     if (rel->r_addend > 0)
-                        fprintf(fp, "*\t.quad %s+%lld\n", tname, (long long)rel->r_addend);
+                        sb_printf(sb, "*\t.quad %s+%lld\n", tname, (long long)rel->r_addend);
                     else if (rel->r_addend < 0)
-                        fprintf(fp, "*\t.quad %s%lld\n", tname, (long long)rel->r_addend);
+                        sb_printf(sb, "*\t.quad %s%lld\n", tname, (long long)rel->r_addend);
                     else
-                        fprintf(fp, "*\t.quad %s\n", tname);
+                        sb_printf(sb, "*\t.quad %s\n", tname);
                     p += 8;
                 } else {
                     int cnt = 0;
-                    fprintf(fp, ".byte ");
+                    sb_printf(sb, ".byte ");
                     while (p < end && cnt < 24) {
                         if (cnt > 0 && find_reloc_at(sec->reloc, p))
                             break;
-                        fprintf(fp, "%s%o", cnt ? "," : "", (unsigned)sec->data[p]);
+                        sb_printf(sb, "%s%o", cnt ? "," : "", (unsigned)sec->data[p]);
                         p++;
                         cnt++;
                     }
-                    fprintf(fp, "\n");
+                    sb_printf(sb, "\n");
                 }
             }
         }
@@ -1489,7 +1490,7 @@ static void emit_section_statics(FILE *fp, Section *sec, int is_bss)
     tcc_free(ds);
 }
 
-static void emit_common_statics(FILE *fp)
+static void emit_common_statics(StrBuf *sb)
 {
     int nb_syms, i;
     if (!symtab_section)
@@ -1501,28 +1502,163 @@ static void emit_common_statics(FILE *fp)
             char name[256];
             long long sz = esym->st_size > 0 ? (long long)esym->st_size : 1;
             get_elf_sym_pcc_name(i, name, sizeof(name));
-            fprintf(fp, "%s:\t.=.+%lld\n", name, sz);
+            sb_printf(sb, "%s:\t.=.+%lld\n", name, sz);
         }
     }
 }
 
-ST_FUNC int pccir_output_file(TCCState *s1, const char *filename)
+/* PIR\x01 record tags */
+enum {
+    PIR_NODE_BIN   = 0x01, /* op(u8), ty(u8) -> "\" op ty 0" */
+    PIR_NODE_UN    = 0x02, /* op(u8), ty(u8) -> "\" op ty 0 0" */
+    PIR_NODE_VAL   = 0x03, /* op(u8), ty(u8), val(sleb) -> "\" op ty 0 val" */
+    PIR_NODE_VAL2  = 0x04, /* op(u8), ty(u8), rval(sleb) -> "\" op ty 0 0 rval" */
+    PIR_NODE_TAIL  = 0x05, /* op(u8), ty(u8), val(sleb), str(uleb) -> "\" op ty 0 val str" */
+    PIR_LABEL      = 0x06, /* lbl(uleb) -> "^ lbl" */
+    PIR_PROLOG     = 0x07, /* str(uleb) -> "! str" */
+    PIR_EPILOG     = 0x08, /* str(uleb) -> "% str" */
+    PIR_PRAGMA     = 0x09, /* str(uleb) -> "$ str" */
+    PIR_DATA_BYTES = 0x0a, /* count(uleb), raw bytes -> ".byte ..." */
+    PIR_RAW_LINE   = 0x0b  /* str(uleb) -> verbatim line */
+};
+
+static void pccir_encode_line(BinBuf *recs, BinStrTab *st, const char *line, int len)
 {
-    FILE *fp;
-    int close_fp = 0;
+    const char *p = line;
+    const char *end = line + len;
+    if (len <= 0)
+        return;
+
+    if (line[0] == '"' && len > 2 && line[1] == ' ') {
+        long long op, ty, flg, v1, v2;
+        char buf[1024];
+        const char *q;
+        if (len < (int)sizeof(buf)) {
+            memcpy(buf, line, len);
+            buf[len] = 0;
+            q = buf + 2;
+            if (ir_parse_ll(&q, &op) && ir_parse_ll(&q, &ty) && ir_parse_ll(&q, &flg) && flg == 0) {
+                while (*q == ' ') q++;
+                if (*q == 0) {
+                    bb_u8(recs, PIR_NODE_BIN);
+                    bb_u8(recs, (unsigned int)op);
+                    bb_u8(recs, (unsigned int)ty);
+                    return;
+                }
+                if (ir_parse_ll(&q, &v1)) {
+                    while (*q == ' ') q++;
+                    if (*q == 0) {
+                        if (v1 == 0) {
+                            bb_u8(recs, PIR_NODE_UN);
+                            bb_u8(recs, (unsigned int)op);
+                            bb_u8(recs, (unsigned int)ty);
+                        } else {
+                            bb_u8(recs, PIR_NODE_VAL);
+                            bb_u8(recs, (unsigned int)op);
+                            bb_u8(recs, (unsigned int)ty);
+                            bb_sleb(recs, v1);
+                        }
+                        return;
+                    }
+                    if (v1 == 0) {
+                        const char *q2 = q;
+                        if (ir_parse_ll(&q2, &v2)) {
+                            while (*q2 == ' ') q2++;
+                            if (*q2 == 0) {
+                                bb_u8(recs, PIR_NODE_VAL2);
+                                bb_u8(recs, (unsigned int)op);
+                                bb_u8(recs, (unsigned int)ty);
+                                bb_sleb(recs, v2);
+                                return;
+                            }
+                        }
+                    }
+                    bb_u8(recs, PIR_NODE_TAIL);
+                    bb_u8(recs, (unsigned int)op);
+                    bb_u8(recs, (unsigned int)ty);
+                    bb_sleb(recs, v1);
+                    bb_uleb(recs, (unsigned long long)bst_intern(st, q));
+                    return;
+                }
+            }
+        }
+    } else if (line[0] == '^' && len > 2 && line[1] == ' ') {
+        char buf[64];
+        long long lbl;
+        const char *q;
+        if (len < (int)sizeof(buf)) {
+            memcpy(buf, line, len);
+            buf[len] = 0;
+            q = buf + 2;
+            if (ir_parse_ll(&q, &lbl) && *q == 0 && lbl >= 0) {
+                bb_u8(recs, PIR_LABEL);
+                bb_uleb(recs, (unsigned long long)lbl);
+                return;
+            }
+        }
+    } else if (line[0] == '!' && len > 2 && line[1] == ' ') {
+        bb_u8(recs, PIR_PROLOG);
+        bb_uleb(recs, (unsigned long long)bst_intern_n(st, line + 2, len - 2));
+        return;
+    } else if (line[0] == '%' && len > 2 && line[1] == ' ') {
+        bb_u8(recs, PIR_EPILOG);
+        bb_uleb(recs, (unsigned long long)bst_intern_n(st, line + 2, len - 2));
+        return;
+    } else if (line[0] == '$' && len > 2 && line[1] == ' ') {
+        bb_u8(recs, PIR_PRAGMA);
+        bb_uleb(recs, (unsigned long long)bst_intern_n(st, line + 2, len - 2));
+        return;
+    } else if (len > 6 && memcmp(line, ".byte ", 6) == 0) {
+        unsigned char raw[64];
+        int n = 0;
+        p = line + 6;
+        while (p < end && n < (int)sizeof(raw)) {
+            unsigned int val = 0;
+            int has_d = 0;
+            while (p < end && *p >= '0' && *p <= '7') {
+                val = (val << 3) | (unsigned int)(*p - '0');
+                p++;
+                has_d = 1;
+            }
+            if (!has_d)
+                break;
+            raw[n++] = (unsigned char)(val & 0xff);
+            if (p < end && *p == ',')
+                p++;
+        }
+        if (p == end && n > 0) {
+            bb_u8(recs, PIR_DATA_BYTES);
+            bb_uleb(recs, (unsigned long long)n);
+            bb_bytes(recs, raw, n);
+            return;
+        }
+    }
+
+    bb_u8(recs, PIR_RAW_LINE);
+    bb_uleb(recs, (unsigned long long)bst_intern_n(st, line, len));
+}
+
+ST_FUNC void pccir_emit_elf_section(TCCState *s1)
+{
+    StrBuf full;
+    BinStrTab st;
+    BinBuf recs;
+    Section *existing;
     TCCState *saved_state = tcc_state;
+    const char *p, *nl;
+
     tcc_state = s1;
 
-    if (!filename || strcmp(filename, "-") == 0) {
-        fp = stdout;
-    } else {
-        fp = fopen(filename, "w");
-        if (!fp) {
-            tcc_error_noabort("could not write '%s'", filename);
-            return -1;
-        }
-        close_fp = 1;
+    /* If linking pre-compiled .o files without compiling new C code, keep merged .pccir intact */
+    existing = find_section(s1, ".pccir");
+    if (func_ir_out.len == 0 && existing && existing->data_offset > 0) {
+        tcc_state = saved_state;
+        return;
     }
+
+    memset(&full, 0, sizeof(full));
+    memset(&st, 0, sizeof(st));
+    memset(&recs, 0, sizeof(recs));
 
     /* Emit standard stdio stream pointers if referenced as extern */
     if (symtab_section) {
@@ -1533,29 +1669,42 @@ ST_FUNC int pccir_output_file(TCCState *s1, const char *filename)
             if (esym->st_shndx == SHN_UNDEF) {
                 const char *raw = (const char *)symtab_section->link->data + esym->st_name;
                 if (strcmp(raw, "stdin") == 0)
-                    fprintf(fp, "_stdin:\n*\t.quad 1\n");
+                    sb_printf(&full, "_stdin:\n*\t.quad 1\n");
                 else if (strcmp(raw, "stdout") == 0)
-                    fprintf(fp, "_stdout:\n*\t.quad 2\n");
+                    sb_printf(&full, "_stdout:\n*\t.quad 2\n");
                 else if (strcmp(raw, "stderr") == 0)
-                    fprintf(fp, "_stderr:\n*\t.quad 3\n");
+                    sb_printf(&full, "_stderr:\n*\t.quad 3\n");
             }
         }
     }
 
-    /* Emit static data sections */
-    emit_section_statics(fp, data_section, 0);
-    emit_section_statics(fp, rodata_section, 0);
-    emit_section_statics(fp, bss_section, 1);
-    emit_common_statics(fp);
+    emit_section_statics(&full, data_section, 0);
+    emit_section_statics(&full, rodata_section, 0);
+    emit_section_statics(&full, bss_section, 1);
+    emit_common_statics(&full);
 
-    /* Emit functions */
     if (func_ir_out.data && func_ir_out.len > 0)
-        fwrite(func_ir_out.data, 1, func_ir_out.len, fp);
+        sb_append(&full, func_ir_out.data, func_ir_out.len);
 
-    if (close_fp)
-        fclose(fp);
+    if (full.len > 0) {
+        p = full.data;
+        while (*p) {
+            nl = strchr(p, '\n');
+            if (nl) {
+                pccir_encode_line(&recs, &st, p, (int)(nl - p));
+                p = nl + 1;
+            } else {
+                pccir_encode_line(&recs, &st, p, (int)strlen(p));
+                break;
+            }
+        }
+        ir_write_elf_chunk(s1, ".pccir", "PIR\x01", &st, &recs);
+    }
+
+    tcc_free(full.data);
+    tcc_free(recs.data);
+    bst_free(&st);
     tcc_state = saved_state;
-    return 0;
 }
 
 #endif /* !TARGET_DEFS_ONLY */

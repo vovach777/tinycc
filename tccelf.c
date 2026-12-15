@@ -1134,10 +1134,15 @@ ST_FUNC void relocate_syms(TCCState *s1, Section *symtab, int do_resolve)
             /* only weak symbols are accepted to be undefined. Their
                value is zero */
             sym_bind = ELFW(ST_BIND)(sym->st_info);
+#if defined(TCC_TARGET_PCCIR) || defined(TCC_TARGET_ASTIR)
+            sym->st_value = 0;
+            (void)sym_bind;
+#else
             if (sym_bind == STB_WEAK)
                 sym->st_value = 0;
             else
                 tcc_error_noabort("unresolved reference to '%s'", name);
+#endif
 
         } else if (sh_num < SHN_LORESERVE) {
             Section *sec = s1->sections[sym->st_shndx];
@@ -1813,6 +1818,10 @@ static void tcc_tcov_add_file(TCCState *s1, const char *filename)
 /* add libc crt1/crti objects */
 ST_FUNC void tccelf_add_crtbegin(TCCState *s1)
 {
+#if defined(TCC_TARGET_PCCIR) || defined(TCC_TARGET_ASTIR)
+    (void)s1;
+    return;
+#endif
 #if TARGETOS_OpenBSD
     if (s1->output_type != TCC_OUTPUT_DLL)
         tcc_add_crt(s1, "crt0.o");
@@ -1848,6 +1857,10 @@ ST_FUNC void tccelf_add_crtbegin(TCCState *s1)
 
 ST_FUNC void tccelf_add_crtend(TCCState *s1)
 {
+#if defined(TCC_TARGET_PCCIR) || defined(TCC_TARGET_ASTIR)
+    (void)s1;
+    return;
+#endif
 #if TARGETOS_OpenBSD
     if (s1->output_type == TCC_OUTPUT_DLL)
         tcc_add_crt(s1, "crtendS.o");
@@ -1874,6 +1887,10 @@ ST_FUNC void tccelf_add_crtend(TCCState *s1)
 /* add tcc runtime libraries */
 ST_FUNC void tcc_add_runtime(TCCState *s1)
 {
+#if defined(TCC_TARGET_PCCIR) || defined(TCC_TARGET_ASTIR)
+    (void)s1;
+    return;
+#endif
     s1->filetype = 0;
 
 #ifdef CONFIG_TCC_BCHECK
@@ -2795,7 +2812,11 @@ static int tcc_output_elf(TCCState *s1, FILE *f, int phnum, ElfW(Phdr) *phdr)
         if (s1->elf_entryname)
             ehdr.e_entry = get_sym_addr(s1, s1->elf_entryname, 1, 0);
         else
+#if defined(TCC_TARGET_PCCIR) || defined(TCC_TARGET_ASTIR)
+            ehdr.e_entry = get_sym_addr(s1, "main", 0, 0);
+#else
             ehdr.e_entry = get_sym_addr(s1, "_start", !!(file_type & TCC_OUTPUT_EXE), 0);
+#endif
         if (ehdr.e_entry == (addr_t)-1)
             ehdr.e_entry = text_section->sh_addr;
         if (s1->nb_errors)
@@ -3290,9 +3311,13 @@ static int elf_output_obj(TCCState *s1, const char *filename)
 LIBTCCAPI int tcc_output_file(TCCState *s, const char *filename)
 {
 #ifdef TCC_TARGET_PCCIR
-    return pccir_output_file(s, filename);
+    pccir_emit_elf_section(s);
+    if (s->output_type != TCC_OUTPUT_OBJ)
+        s->static_link = 1;
 #elif defined(TCC_TARGET_ASTIR)
-    return astir_output_file(s, filename);
+    astir_emit_elf_section(s);
+    if (s->output_type != TCC_OUTPUT_OBJ)
+        s->static_link = 1;
 #endif
     s->nb_errors = 0;
     if (s->test_coverage)

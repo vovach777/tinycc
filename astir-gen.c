@@ -28,6 +28,7 @@
 
 #define USING_GLOBALS
 #include "tcc.h"
+#include "ir_bin.h"
 #include <stdarg.h>
 
 ST_DATA const char * const target_machine_defs =
@@ -665,19 +666,178 @@ ST_FUNC void gen_vla_alloc(CType *type, int align) { (void)type; (void)align; }
 ST_FUNC void gen_clear_cache(void) { }
 ST_FUNC void gen_increment_tcov(SValue *sv) { (void)sv; }
 
-ST_FUNC int astir_output_file(TCCState *s1, const char *filename)
+/* AIR\x01 record tags */
+enum {
+    AIR_FUNC_BEGIN = 0x10, /* name(uleb), ret_ty(uleb), nparams(uleb), [pname, pty]... */
+    AIR_FUNC_END   = 0x11, /* (empty) */
+    AIR_MARK       = 0x12, /* mark_id(u8) [if 0: str(uleb)] */
+    AIR_COND       = 0x13, /* expr(uleb) */
+    AIR_SET        = 0x14, /* name(uleb), ty(uleb), expr(uleb) */
+    AIR_CALL       = 0x15, /* expr(uleb) */
+    AIR_RETURN     = 0x16, /* expr(uleb; 0 = void) */
+    AIR_STORE      = 0x17  /* ty(uleb), addr(uleb), val(uleb) */
+};
+
+static const char *air_mark_names[] = {
+    NULL,
+    "IF_BEGIN", "IF_THEN", "IF_ELSE", "IF_END",
+    "WHILE_BEGIN", "WHILE_BODY", "WHILE_END",
+    "FOR_BEGIN", "FOR_COND", "FOR_STEP", "FOR_BODY", "FOR_END",
+    "DO_BEGIN", "DO_COND", "DO_END",
+    "BREAK", "CONTINUE"
+};
+
+static int air_find_mark_id(const char *tag, int len)
 {
-    FILE *f;
-    (void)s1;
-    f = fopen(filename, "wb");
-    if (!f) {
-        tcc_error_noabort("could not write '%s'", filename);
-        return -1;
+    int i, n = (int)(sizeof(air_mark_names) / sizeof(air_mark_names[0]));
+    for (i = 1; i < n; i++) {
+        if ((int)strlen(air_mark_names[i]) == len && memcmp(air_mark_names[i], tag, len) == 0)
+            return i;
     }
-    if (mod_out.data && mod_out.len > 0)
-        fwrite(mod_out.data, 1, mod_out.len, f);
-    fclose(f);
     return 0;
+}
+
+static void astir_encode_line(BinBuf *recs, BinStrTab *st, const char *line, int len)
+{
+    const char *p = line;
+    const char *end = line + len;
+    while (p < end && (*p == ' ' || *p == '\t'))
+        p++;
+    if (p >= end)
+        return;
+    len = (int)(end - p);
+
+    if (len > 5 && memcmp(p, "FUNC ", 5) == 0) {
+        /* FUNC <name> (<p1>:<t1>, ...) -> <ret_ty> { */
+        const char *ns = p + 5;
+        const char *lp = strchr(ns, '(');
+        const char *rp = lp ? strchr(lp, ')') : NULL;
+        const char *ar = rp ? strstr(rp, "-> ") : NULL;
+        if (lp && rp && ar) {
+            const char *ne = lp;
+            const char *rts = ar + 3;
+            const char *rte = end;
+            int nparams = 0;
+            const char *q;
+            while (ne > ns && ne[-1] == ' ') ne--;
+            while (rte > rts && (rte[-1] == ' ' || rte[-1] == '{')) rte--;
+            /* Count params */
+            q = lp + 1;
+            while (q < rp && *q == ' ') q++;
+            if (q < rp) {
+                nparams = 1;
+                while (q < rp) {
+                    if (*q == ',') nparams++;
+                    q++;
+                }
+            }
+            bb_u8(recs, AIR_FUNC_BEGIN);
+            bb_uleb(recs, (unsigned long long)bst_intern_n(st, ns, (int)(ne - ns)));
+            bb_uleb(recs, (unsigned long long)bst_intern_n(st, rts, (int)(rte - rts)));
+            bb_uleb(recs, (unsigned long long)nparams);
+            if (nparams > 0) {
+                q = lp + 1;
+                while (q < rp) {
+                    const char *cm, *cl;
+                    while (q < rp && (*q == ' ' || *q == ',')) q++;
+                    if (q >= rp) break;
+                    cm = q;
+                    while (cm < rp && *cm != ',') cm++;
+                    cl = q;
+                    while (cl < cm && *cl != ':') cl++;
+                    if (cl < cm) {
+                        bb_uleb(recs, (unsigned long long)bst_intern_n(st, q, (int)(cl - q)));
+                        bb_uleb(recs, (unsigned long long)bst_intern_n(st, cl + 1, (int)(cm - (cl + 1))));
+                    } else {
+                        bb_uleb(recs, (unsigned long long)bst_intern_n(st, q, (int)(cm - q)));
+                        bb_uleb(recs, 0);
+                    }
+                    q = cm;
+                }
+            }
+            return;
+        }
+    } else if (len == 1 && p[0] == '}') {
+        bb_u8(recs, AIR_FUNC_END);
+        return;
+    } else if (p[0] == '@') {
+        int mid = air_find_mark_id(p + 1, len - 1);
+        bb_u8(recs, AIR_MARK);
+        bb_u8(recs, (unsigned int)mid);
+        if (mid == 0)
+            bb_uleb(recs, (unsigned long long)bst_intern_n(st, p + 1, len - 1));
+        return;
+    } else if (len > 5 && memcmp(p, "COND ", 5) == 0) {
+        bb_u8(recs, AIR_COND);
+        bb_uleb(recs, (unsigned long long)bst_intern_n(st, p + 5, len - 5));
+        return;
+    } else if (len > 4 && memcmp(p, "SET ", 4) == 0) {
+        /* SET <name>:<ty> = <expr> */
+        const char *ns = p + 4;
+        const char *cl = memchr(ns, ':', (size_t)(end - ns));
+        const char *eq = cl ? strstr(cl, " = ") : NULL;
+        if (cl && eq && eq < end) {
+            bb_u8(recs, AIR_SET);
+            bb_uleb(recs, (unsigned long long)bst_intern_n(st, ns, (int)(cl - ns)));
+            bb_uleb(recs, (unsigned long long)bst_intern_n(st, cl + 1, (int)(eq - (cl + 1))));
+            bb_uleb(recs, (unsigned long long)bst_intern_n(st, eq + 3, (int)(end - (eq + 3))));
+            return;
+        }
+    } else if (len > 5 && memcmp(p, "CALL ", 5) == 0) {
+        bb_u8(recs, AIR_CALL);
+        bb_uleb(recs, (unsigned long long)bst_intern_n(st, p + 5, len - 5));
+        return;
+    } else if (len >= 6 && memcmp(p, "RETURN", 6) == 0) {
+        bb_u8(recs, AIR_RETURN);
+        if (len > 7 && p[6] == ' ')
+            bb_uleb(recs, (unsigned long long)bst_intern_n(st, p + 7, len - 7));
+        else
+            bb_uleb(recs, 0);
+        return;
+    } else if (len > 6 && memcmp(p, "STORE ", 6) == 0) {
+        /* STORE <ty> [<addr>] = <val> */
+        const char *ts = p + 6;
+        const char *lb = memchr(ts, '[', (size_t)(end - ts));
+        const char *rb = lb ? strstr(lb, "] = ") : NULL;
+        if (lb && rb && rb < end) {
+            const char *te = lb;
+            while (te > ts && te[-1] == ' ') te--;
+            bb_u8(recs, AIR_STORE);
+            bb_uleb(recs, (unsigned long long)bst_intern_n(st, ts, (int)(te - ts)));
+            bb_uleb(recs, (unsigned long long)bst_intern_n(st, lb + 1, (int)(rb - (lb + 1))));
+            bb_uleb(recs, (unsigned long long)bst_intern_n(st, rb + 4, (int)(end - (rb + 4))));
+            return;
+        }
+    }
+}
+
+ST_FUNC void astir_emit_elf_section(TCCState *s1)
+{
+    BinStrTab st;
+    BinBuf recs;
+    const char *p, *nl;
+
+    if (!mod_out.data || mod_out.len == 0)
+        return;
+
+    memset(&st, 0, sizeof(st));
+    memset(&recs, 0, sizeof(recs));
+
+    p = mod_out.data;
+    while (*p) {
+        nl = strchr(p, '\n');
+        if (nl) {
+            astir_encode_line(&recs, &st, p, (int)(nl - p));
+            p = nl + 1;
+        } else {
+            astir_encode_line(&recs, &st, p, (int)strlen(p));
+            break;
+        }
+    }
+
+    ir_write_elf_chunk(s1, ".astir", "AIR\x01", &st, &recs);
+    tcc_free(recs.data);
+    bst_free(&st);
 }
 
 #endif /* !TARGET_DEFS_ONLY */

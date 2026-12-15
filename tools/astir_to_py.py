@@ -152,7 +152,18 @@ def materialize_astir(text: str) -> ast.Module:
 
 
 def main() -> None:
-    src = open(sys.argv[1]).read() if len(sys.argv) > 1 else sys.stdin.read()
+    if len(sys.argv) > 1:
+        raw = open(sys.argv[1], "rb").read()
+        if raw[:4] == b"\x7fELF":
+            import os
+            sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+            from elf_ir import read_elf64_sections, decode_astir_section
+            secs = read_elf64_sections(raw)
+            src = decode_astir_section(secs[".astir"])
+        else:
+            src = raw.decode("utf-8")
+    else:
+        src = sys.stdin.read()
     mod = materialize_astir(src)
     py_src = ast.unparse(mod)
     if len(sys.argv) > 2:
