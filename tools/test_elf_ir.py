@@ -68,6 +68,20 @@ def main() -> None:
         txt_a = decode_astir_section(sec_a)
         print(f"PASS ASTIR ELF: rc={rc_a}, .astir={len(sec_a)} B (text={len(txt_a)} B, {len(sec_a)/len(txt_a):.1%})")
 
+        # 1b. Dynamic .so + DT_NEEDED + in-linker materialized .pycode
+        so_a = os.path.join(d, "libmath.so")
+        dyn_a = os.path.join(d, "app_dyn.elf")
+        subprocess.check_call(["./astir-tcc", "-shared", m_a, "-o", so_a])
+        subprocess.check_call(["./astir-tcc", n_a, so_a, "-o", dyn_a])
+        assert ".pycode" not in read_elf64_sections(open(m_a, "rb").read()), ".o must not contain .pycode"
+        assert ".pycode" in read_elf64_sections(open(so_a, "rb").read()), ".so must contain .pycode"
+        assert ".pycode" in read_elf64_sections(open(dyn_a, "rb").read()), "exe must contain .pycode"
+        rc_dyn = subprocess.call([sys.executable, "tools/elf_run.py", dyn_a])
+        assert rc_dyn == 120, f"ASTIR DYN expected rc=120, got {rc_dyn}"
+        rc_stat = subprocess.call([sys.executable, "tools/elf_run.py", elf_a])
+        assert rc_stat == 120, f"ASTIR STATIC elf_run expected rc=120, got {rc_stat}"
+        print(f"PASS ASTIR .so + DT_NEEDED + .pycode: dyn_rc={rc_dyn}, static_rc={rc_stat}")
+
         # 2. PCCIR separate compile + link -> ELF -> decode -> optional cc2.python.exe -> EXIT=120
         m_p = os.path.join(d, "m_p.o")
         n_p = os.path.join(d, "n_p.o")

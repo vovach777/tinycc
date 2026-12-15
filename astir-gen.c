@@ -811,33 +811,403 @@ static void astir_encode_line(BinBuf *recs, BinStrTab *st, const char *line, int
     }
 }
 
+/* ---------- In-linker AIR\x01 -> Python (.pycode) materializer for .so and exe ---------- */
+
+static unsigned long long air_rd_uleb(const unsigned char *buf, int *pos, int end)
+{
+    unsigned long long val = 0;
+    int shift = 0;
+    while (*pos < end) {
+        unsigned char b = buf[(*pos)++];
+        val |= ((unsigned long long)(b & 0x7f)) << shift;
+        if (!(b & 0x80))
+            break;
+        shift += 7;
+    }
+    return val;
+}
+
+static void py_indent(AStrBuf *out, int depth)
+{
+    int i;
+    for (i = 0; i < depth; i++)
+        asb_append(out, "    ", 4);
+}
+
+/* Translate C logical ops (&&, ||) in an expression to Python (and, or) */
+static void py_append_expr(AStrBuf *out, const char *e)
+{
+    int in_str = 0;
+    char qch = 0;
+    const char *p = e;
+    if (!e)
+        return;
+    while (*p) {
+        if (in_str) {
+            asb_append(out, p, 1);
+            if (*p == '\\' && p[1]) {
+                p++;
+                asb_append(out, p, 1);
+            } else if (*p == qch) {
+                in_str = 0;
+            }
+            p++;
+            continue;
+        }
+        if (*p == '"' || *p == '\'') {
+            in_str = 1;
+            qch = *p;
+            asb_append(out, p, 1);
+            p++;
+            continue;
+        }
+        if (p[0] == '&' && p[1] == '&') {
+            asb_append(out, " and ", 5);
+            p += 2;
+        } else if (p[0] == '|' && p[1] == '|') {
+            asb_append(out, " or ", 4);
+            p += 2;
+        } else {
+            asb_append(out, p, 1);
+            p++;
+        }
+    }
+}
+
+typedef struct {
+    int kind; /* 1=if, 2=while, 3=for, 4=do */
+    int has_body_stmt;
+    char cond[512];
+    AStrBuf step;
+} PyBlockFrame;
+
+static void astir_materialize_to_pycode(TCCState *s1)
+{
+    Section *air_sec = find_section(s1, ".astir");
+    Section *py_sec;
+    AStrBuf py;
+    unsigned char *dst;
+    int pos, total;
+
+    if (!air_sec || !air_sec->data || air_sec->data_offset < 8)
+        return;
+
+    memset(&py, 0, sizeof(py));
+    asb_printf(&py, "# materialized by astir-tcc (.pycode)\n");
+
+    pos = 0;
+    total = (int)air_sec->data_offset;
+    while (pos + 8 <= total) {
+        unsigned int plen;
+        int p, end, scount, i;
+        char **strtab;
+        int depth = 0;
+        PyBlockFrame stk[64];
+        int sp = 0;
+        int in_for_step = 0;
+        int in_func = 0;
+
+        if (memcmp(air_sec->data + pos, "AIR\x01", 4) != 0)
+            break;
+        plen = (unsigned int)air_sec->data[pos + 4]
+             | ((unsigned int)air_sec->data[pos + 5] << 8)
+             | ((unsigned int)air_sec->data[pos + 6] << 16)
+             | ((unsigned int)air_sec->data[pos + 7] << 24);
+        pos += 8;
+        if (pos + (int)plen > total)
+            break;
+
+        p = pos;
+        end = pos + (int)plen;
+        pos = end;
+
+        scount = (int)air_rd_uleb(air_sec->data, &p, end);
+        strtab = tcc_malloc((scount + 1) * sizeof(char *));
+        strtab[0] = tcc_strdup("");
+        for (i = 1; i <= scount; i++) {
+            int slen = (int)air_rd_uleb(air_sec->data, &p, end);
+            strtab[i] = tcc_malloc(slen + 1);
+            if (slen > 0 && p + slen <= end)
+                memcpy(strtab[i], air_sec->data + p, slen);
+            strtab[i][slen] = 0;
+            p += slen;
+        }
+
+        memset(stk, 0, sizeof(stk));
+        while (p < end) {
+            unsigned char tag = air_sec->data[p++];
+            AStrBuf *cur_out = (in_for_step && sp > 0) ? &stk[sp - 1].step : &py;
+
+            if (tag == AIR_FUNC_BEGIN) {
+                int nidx = (int)air_rd_uleb(air_sec->data, &p, end);
+                int ridx = (int)air_rd_uleb(air_sec->data, &p, end);
+                int nparams = (int)air_rd_uleb(air_sec->data, &p, end);
+                (void)ridx;
+                asb_printf(&py, "def %s(", strtab[nidx]);
+                for (i = 0; i < nparams; i++) {
+                    int pn = (int)air_rd_uleb(air_sec->data, &p, end);
+                    int pt = (int)air_rd_uleb(air_sec->data, &p, end);
+                    (void)pt;
+                    if (i > 0) asb_append(&py, ", ", 2);
+                    asb_append(&py, strtab[pn], (int)strlen(strtab[pn]));
+                }
+                asb_printf(&py, "):\n");
+                depth = 1;
+                in_func = 1;
+                sp = 0;
+                in_for_step = 0;
+            } else if (tag == AIR_FUNC_END) {
+                if (in_func) {
+                    asb_printf(&py, "\n");
+                    in_func = 0;
+                    depth = 0;
+                }
+            } else if (tag == AIR_MARK) {
+                int mid = air_sec->data[p++];
+                const char *mname = NULL;
+                if (mid == 0) {
+                    int sidx = (int)air_rd_uleb(air_sec->data, &p, end);
+                    mname = strtab[sidx];
+                } else if (mid < (int)(sizeof(air_mark_names) / sizeof(air_mark_names[0]))) {
+                    mname = air_mark_names[mid];
+                }
+                if (!mname)
+                    continue;
+
+                if (strcmp(mname, "IF_COND") == 0 || strcmp(mname, "IF_BEGIN") == 0) {
+                    if (sp < 64) {
+                        memset(&stk[sp], 0, sizeof(PyBlockFrame));
+                        stk[sp].kind = 1;
+                        snprintf(stk[sp].cond, sizeof(stk[sp].cond), "True");
+                        sp++;
+                    }
+                } else if (strcmp(mname, "IF_THEN") == 0) {
+                    if (sp > 0) {
+                        py_indent(&py, depth);
+                        asb_append(&py, "if ", 3);
+                        py_append_expr(&py, stk[sp - 1].cond);
+                        asb_append(&py, ":\n", 2);
+                        depth++;
+                        stk[sp - 1].has_body_stmt = 0;
+                    }
+                } else if (strcmp(mname, "IF_ELSE") == 0) {
+                    if (sp > 0) {
+                        if (!stk[sp - 1].has_body_stmt) {
+                            py_indent(&py, depth);
+                            asb_printf(&py, "pass\n");
+                        }
+                        depth--;
+                        py_indent(&py, depth);
+                        asb_printf(&py, "else:\n");
+                        depth++;
+                        stk[sp - 1].has_body_stmt = 0;
+                    }
+                } else if (strcmp(mname, "IF_END") == 0) {
+                    if (sp > 0) {
+                        if (!stk[sp - 1].has_body_stmt) {
+                            py_indent(&py, depth);
+                            asb_printf(&py, "pass\n");
+                        }
+                        depth--;
+                        sp--;
+                    }
+                } else if (strcmp(mname, "WHILE_COND") == 0 || strcmp(mname, "WHILE_BEGIN") == 0) {
+                    if (sp < 64) {
+                        memset(&stk[sp], 0, sizeof(PyBlockFrame));
+                        stk[sp].kind = 2;
+                        snprintf(stk[sp].cond, sizeof(stk[sp].cond), "True");
+                        sp++;
+                    }
+                } else if (strcmp(mname, "WHILE_BODY") == 0) {
+                    if (sp > 0) {
+                        py_indent(&py, depth);
+                        asb_append(&py, "while ", 6);
+                        py_append_expr(&py, stk[sp - 1].cond);
+                        asb_append(&py, ":\n", 2);
+                        depth++;
+                        stk[sp - 1].has_body_stmt = 0;
+                    }
+                } else if (strcmp(mname, "WHILE_END") == 0) {
+                    if (sp > 0) {
+                        if (!stk[sp - 1].has_body_stmt) {
+                            py_indent(&py, depth);
+                            asb_printf(&py, "pass\n");
+                        }
+                        depth--;
+                        sp--;
+                    }
+                } else if (strcmp(mname, "FOR_COND") == 0 || strcmp(mname, "FOR_BEGIN") == 0) {
+                    in_for_step = 0;
+                    if (sp < 64) {
+                        memset(&stk[sp], 0, sizeof(PyBlockFrame));
+                        stk[sp].kind = 3;
+                        snprintf(stk[sp].cond, sizeof(stk[sp].cond), "True");
+                        sp++;
+                    }
+                } else if (strcmp(mname, "FOR_STEP") == 0) {
+                    in_for_step = 1;
+                } else if (strcmp(mname, "FOR_BODY") == 0) {
+                    in_for_step = 0;
+                    if (sp > 0) {
+                        py_indent(&py, depth);
+                        asb_append(&py, "while ", 6);
+                        py_append_expr(&py, stk[sp - 1].cond);
+                        asb_append(&py, ":\n", 2);
+                        depth++;
+                        stk[sp - 1].has_body_stmt = 0;
+                    }
+                } else if (strcmp(mname, "FOR_END") == 0) {
+                    in_for_step = 0;
+                    if (sp > 0) {
+                        if (stk[sp - 1].step.data && stk[sp - 1].step.len > 0) {
+                            /* Emit step lines at current loop body indent */
+                            const char *sp_p = stk[sp - 1].step.data;
+                            while (*sp_p) {
+                                const char *nl = strchr(sp_p, '\n');
+                                int sl = nl ? (int)(nl - sp_p) : (int)strlen(sp_p);
+                                if (sl > 0) {
+                                    py_indent(&py, depth);
+                                    asb_append(&py, sp_p, sl);
+                                    asb_append(&py, "\n", 1);
+                                    stk[sp - 1].has_body_stmt = 1;
+                                }
+                                if (!nl) break;
+                                sp_p = nl + 1;
+                            }
+                        }
+                        if (!stk[sp - 1].has_body_stmt) {
+                            py_indent(&py, depth);
+                            asb_printf(&py, "pass\n");
+                        }
+                        tcc_free(stk[sp - 1].step.data);
+                        depth--;
+                        sp--;
+                    }
+                } else if (strcmp(mname, "BREAK") == 0) {
+                    py_indent(&py, depth);
+                    asb_printf(&py, "break\n");
+                    if (sp > 0) stk[sp - 1].has_body_stmt = 1;
+                } else if (strcmp(mname, "CONTINUE") == 0) {
+                    /* If inside a FOR loop, emit step before continue */
+                    int fi;
+                    for (fi = sp - 1; fi >= 0; fi--) {
+                        if (stk[fi].kind == 2 || stk[fi].kind == 3) {
+                            if (stk[fi].kind == 3 && stk[fi].step.data && stk[fi].step.len > 0) {
+                                const char *sp_p = stk[fi].step.data;
+                                while (*sp_p) {
+                                    const char *nl = strchr(sp_p, '\n');
+                                    int sl = nl ? (int)(nl - sp_p) : (int)strlen(sp_p);
+                                    if (sl > 0) {
+                                        py_indent(&py, depth);
+                                        asb_append(&py, sp_p, sl);
+                                        asb_append(&py, "\n", 1);
+                                    }
+                                    if (!nl) break;
+                                    sp_p = nl + 1;
+                                }
+                            }
+                            break;
+                        }
+                    }
+                    py_indent(&py, depth);
+                    asb_printf(&py, "continue\n");
+                    if (sp > 0) stk[sp - 1].has_body_stmt = 1;
+                }
+            } else if (tag == AIR_COND) {
+                int eidx = (int)air_rd_uleb(air_sec->data, &p, end);
+                if (sp > 0)
+                    snprintf(stk[sp - 1].cond, sizeof(stk[sp - 1].cond), "%s", strtab[eidx]);
+            } else if (tag == AIR_SET) {
+                int nidx = (int)air_rd_uleb(air_sec->data, &p, end);
+                int tidx = (int)air_rd_uleb(air_sec->data, &p, end);
+                int eidx = (int)air_rd_uleb(air_sec->data, &p, end);
+                (void)tidx;
+                if (!in_for_step)
+                    py_indent(cur_out, depth);
+                asb_printf(cur_out, "%s = ", strtab[nidx]);
+                py_append_expr(cur_out, strtab[eidx]);
+                asb_append(cur_out, "\n", 1);
+                if (!in_for_step && sp > 0) stk[sp - 1].has_body_stmt = 1;
+            } else if (tag == AIR_CALL) {
+                int eidx = (int)air_rd_uleb(air_sec->data, &p, end);
+                if (!in_for_step)
+                    py_indent(cur_out, depth);
+                py_append_expr(cur_out, strtab[eidx]);
+                asb_append(cur_out, "\n", 1);
+                if (!in_for_step && sp > 0) stk[sp - 1].has_body_stmt = 1;
+            } else if (tag == AIR_RETURN) {
+                int eidx = (int)air_rd_uleb(air_sec->data, &p, end);
+                py_indent(&py, depth);
+                if (eidx) {
+                    asb_append(&py, "return ", 7);
+                    py_append_expr(&py, strtab[eidx]);
+                    asb_append(&py, "\n", 1);
+                } else {
+                    asb_printf(&py, "return\n");
+                }
+                if (sp > 0) stk[sp - 1].has_body_stmt = 1;
+            } else if (tag == AIR_STORE) {
+                int tidx = (int)air_rd_uleb(air_sec->data, &p, end);
+                int aidx = (int)air_rd_uleb(air_sec->data, &p, end);
+                int vidx = (int)air_rd_uleb(air_sec->data, &p, end);
+                (void)tidx;
+                py_indent(cur_out, depth);
+                asb_append(cur_out, "_store(", 7);
+                py_append_expr(cur_out, strtab[aidx]);
+                asb_append(cur_out, ", ", 2);
+                py_append_expr(cur_out, strtab[vidx]);
+                asb_append(cur_out, ")\n", 2);
+                if (sp > 0) stk[sp - 1].has_body_stmt = 1;
+            }
+        }
+
+        for (i = 0; i <= scount; i++)
+            tcc_free(strtab[i]);
+        tcc_free(strtab);
+    }
+
+    if (py.len > 0) {
+        py_sec = find_section(s1, ".pycode");
+        py_sec->sh_type = SHT_PROGBITS;
+        py_sec->sh_flags = SHF_ALLOC | SHF_EXECINSTR;
+        py_sec->sh_addralign = 1;
+        dst = section_ptr_add(py_sec, py.len);
+        memcpy(dst, py.data, py.len);
+    }
+    tcc_free(py.data);
+}
+
 ST_FUNC void astir_emit_elf_section(TCCState *s1)
 {
     BinStrTab st;
     BinBuf recs;
     const char *p, *nl;
 
-    if (!mod_out.data || mod_out.len == 0)
-        return;
+    if (mod_out.data && mod_out.len > 0) {
+        memset(&st, 0, sizeof(st));
+        memset(&recs, 0, sizeof(recs));
 
-    memset(&st, 0, sizeof(st));
-    memset(&recs, 0, sizeof(recs));
-
-    p = mod_out.data;
-    while (*p) {
-        nl = strchr(p, '\n');
-        if (nl) {
-            astir_encode_line(&recs, &st, p, (int)(nl - p));
-            p = nl + 1;
-        } else {
-            astir_encode_line(&recs, &st, p, (int)strlen(p));
-            break;
+        p = mod_out.data;
+        while (*p) {
+            nl = strchr(p, '\n');
+            if (nl) {
+                astir_encode_line(&recs, &st, p, (int)(nl - p));
+                p = nl + 1;
+            } else {
+                astir_encode_line(&recs, &st, p, (int)strlen(p));
+                break;
+            }
         }
+
+        ir_write_elf_chunk(s1, ".astir", "AIR\x01", &st, &recs);
+        tcc_free(recs.data);
+        bst_free(&st);
     }
 
-    ir_write_elf_chunk(s1, ".astir", "AIR\x01", &st, &recs);
-    tcc_free(recs.data);
-    bst_free(&st);
+    /* Materialize merged .astir -> .pycode ONLY inside final .so (ET_DYN) and exe (ET_EXEC) */
+    if (s1->output_type != TCC_OUTPUT_OBJ) {
+        astir_materialize_to_pycode(s1);
+    }
 }
 
 #endif /* !TARGET_DEFS_ONLY */

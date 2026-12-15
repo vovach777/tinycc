@@ -3312,11 +3312,11 @@ LIBTCCAPI int tcc_output_file(TCCState *s, const char *filename)
 {
 #ifdef TCC_TARGET_PCCIR
     pccir_emit_elf_section(s);
-    if (s->output_type != TCC_OUTPUT_OBJ)
+    if (s->output_type == TCC_OUTPUT_EXE && s->nb_loaded_dlls == 0)
         s->static_link = 1;
 #elif defined(TCC_TARGET_ASTIR)
     astir_emit_elf_section(s);
-    if (s->output_type != TCC_OUTPUT_OBJ)
+    if (s->output_type == TCC_OUTPUT_EXE && s->nb_loaded_dlls == 0)
         s->static_link = 1;
 #endif
     s->nb_errors = 0;
