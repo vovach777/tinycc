@@ -1509,11 +1509,12 @@ ST_FUNC int get_reg(int rc)
     for(p=vstack;p<=vtop;p++) {
         /* look at second register (if long long) */
         r = p->r2;
-        if (r < VT_CONST && (reg_classes[r] & rc))
-            goto save_found;
+        if (r < VT_CONST && (reg_classes[r] & rc)) {
+            save_reg(r);
+            return r;
+        }
         r = p->r & VT_VALMASK;
         if (r < VT_CONST && (reg_classes[r] & rc)) {
-        save_found:
             save_reg(r);
             return r;
         }
@@ -1546,7 +1547,6 @@ static int get_temp_local_var(int size,int align, int *r2)
 	if(!(used & 1<<i)
 	 && temp_var->size>=size
 	 && temp_var->align>=align) {
-ret_tmp:
 	    *r2 = (VT_CONST + 1) + i;
 	    return temp_var->location;
 	}
@@ -1558,7 +1558,8 @@ ret_tmp:
 	temp_var->size=size;
 	temp_var->align=align;
 	nb_temp_local_vars++;
-	goto ret_tmp;
+	*r2 = (VT_CONST + 1) + i;
+	return temp_var->location;
     }
     *r2 = VT_CONST;
     return loc;
@@ -6641,13 +6642,13 @@ static int precedence(int tok)
 	case '^': return 4;
 	case '&': return 5;
 	case TOK_EQ: case TOK_NE: return 6;
- relat: case TOK_ULT: case TOK_UGE: return 7;
+	case TOK_ULT: case TOK_UGE: return 7;
 	case TOK_SHL: case TOK_SAR: return 8;
 	case '+': case '-': return 9;
 	case '*': case '/': case '%': return 10;
 	default:
 	    if (tok >= TOK_ULE && tok <= TOK_GT)
-	        goto relat;
+	        return 7;
 	    return 0;
     }
 }
@@ -7169,12 +7170,14 @@ static void block_cleanup(struct scope *o)
             gsym(pcl->jnext);
             try_call_scope_cleanup(o->cl.s);
             pcl->jnext = gjmp(0);
-            if (!o->cl.n)
-                goto remove_pending;
+            if (!o->cl.n) {
+                *pg = g->prev;
+                sym_free(g);
+                continue;
+            }
             g->c = o->cl.n;
             pg = &g->prev;
         } else {
-    remove_pending:
             *pg = g->prev;
             sym_free(g);
         }

@@ -352,10 +352,10 @@ ST_INLN char *unicode_to_utf8 (char *b, uint32_t Uc)
 {
     if (Uc<0x80) *b++=Uc;
     else if (Uc<0x800) *b++=192+Uc/64, *b++=128+Uc%64;
-    else if (Uc-0xd800u<0x800) goto error;
+    else if (Uc-0xd800u<0x800) tcc_error("0x%x is not a valid universal character", Uc);
     else if (Uc<0x10000) *b++=224+Uc/4096, *b++=128+Uc/64%64, *b++=128+Uc%64;
     else if (Uc<0x110000) *b++=240+Uc/262144, *b++=128+Uc/4096%64, *b++=128+Uc/64%64, *b++=128+Uc%64;
-    else error: tcc_error("0x%x is not a valid universal character", Uc);
+    else tcc_error("0x%x is not a valid universal character", Uc);
     return b;
 }
 
@@ -684,13 +684,14 @@ static int handle_stray_noerror(int err)
     while ((ch = next_c()) == '\\') {
         ch = next_c();
         if (ch == '\n') {
-    newl:
             file->line_num++;
         } else {
             if (ch == '\r') {
                 ch = next_c();
-                if (ch == '\n')
-                    goto newl;
+                if (ch == '\n') {
+                    file->line_num++;
+                    continue;
+                }
                 *--file->buf_ptr = '\r';
             }
             if (err)
@@ -746,24 +747,17 @@ static int skip_spaces(void)
 /* single line C++ comments */
 static uint8_t *parse_line_comment(uint8_t *p)
 {
-    int c;
-    for(;;) {
-        for (;;) {
+    int c = *++p;
+    for (;;) {
+        while (c != '\n' && c != '\\')
             c = *++p;
-    redo:
-            if (c == '\n' || c == '\\')
-                break;
-            c = *++p;
-            if (c == '\n' || c == '\\')
-                break;
-        }
         if (c == '\n')
             break;
         c = handle_bs(&p);
         if (c == CH_EOF)
             break;
-        if (c != '\\')
-            goto redo;
+        if (c == '\\')
+            c = *++p;
     }
     return p;
 }
@@ -1203,10 +1197,12 @@ static inline void tok_get(int *t, const int **pp, CValue *cv)
     case TOK_CULONG:
 #endif
         n = 2;
-        goto copy;
+        do
+            *tab++ = *p++;
+        while (--n);
+        break;
     case TOK_CLDOUBLE:
         n = LDOUBLE_WORDS;
-    copy:
         do
             *tab++ = *p++;
         while (--n);
@@ -3175,7 +3171,8 @@ static int peek_file (TokenString *ws_str)
                 p = parse_line_comment(p);
             else {
                 c = *--p = '/';
-                goto leave;
+                file->buf_ptr = p;
+                return c;
             }
             --p, c = ' ';
             break;
@@ -3186,7 +3183,7 @@ static int peek_file (TokenString *ws_str)
         case '\n':
             file->line_num++, tok_flags |= TOK_FLAG_BOL;
             break;
-        default: leave:
+        default:
             file->buf_ptr = p;
             return c;
         }
