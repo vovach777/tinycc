@@ -1,0 +1,98 @@
+#!/usr/bin/env python3
+"""End-to-end separate-compilation ELF test for astir-tcc (.astir / AIR\\x01) and pccir-tcc (.pccir / PIR\\x01)."""
+
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from elf_ir import decode_astir_section, decode_pccir_section, read_elf64_sections
+
+MATH_C = """\
+int fib(int n) {
+    if (n <= 1) return n;
+    return fib(n - 1) + fib(n - 2);
+}
+
+int sum_odd(int n) {
+    int s = 0;
+    int i;
+    for (i = 0; i < n; i++) {
+        if (i % 2 == 0) continue;
+        s = s + i;
+    }
+    return s;
+}
+
+double avg_pair(int a, int b) {
+    return (a + b) / 2.0;
+}
+"""
+
+MAIN_C = """\
+int fib(int n);
+int sum_odd(int n);
+double avg_pair(int a, int b);
+
+int main(void) {
+    int a = fib(10);
+    int b = sum_odd(10);
+    double c = avg_pair(a, b);
+    return a + b + (int)c;
+}
+"""
+
+
+def main() -> None:
+    d = tempfile.mkdtemp(prefix="tcc_ast2ast_test_")
+    try:
+        math_c = os.path.join(d, "part_math.c")
+        main_c = os.path.join(d, "part_main.c")
+        open(math_c, "w").write(MATH_C)
+        open(main_c, "w").write(MAIN_C)
+
+        # 1. ASTIR separate compile + link -> ELF -> Python -> EXIT=120
+        m_a = os.path.join(d, "m_a.o")
+        n_a = os.path.join(d, "n_a.o")
+        elf_a = os.path.join(d, "app_astir.elf")
+        py_a = os.path.join(d, "app_astir.py")
+        subprocess.check_call(["./astir-tcc", "-c", math_c, "-o", m_a])
+        subprocess.check_call(["./astir-tcc", "-c", main_c, "-o", n_a])
+        subprocess.check_call(["./astir-tcc", m_a, n_a, "-o", elf_a])
+        subprocess.check_call([sys.executable, "tools/astir_to_py.py", elf_a, py_a])
+        rc_a = subprocess.call([sys.executable, py_a])
+        assert rc_a == 120, f"ASTIR expected rc=120, got {rc_a}"
+        sec_a = read_elf64_sections(open(elf_a, "rb").read())[".astir"]
+        txt_a = decode_astir_section(sec_a)
+        print(f"PASS ASTIR ELF: rc={rc_a}, .astir={len(sec_a)} B (text={len(txt_a)} B, {len(sec_a)/len(txt_a):.1%})")
+
+        # 2. PCCIR separate compile + link -> ELF -> decode -> optional cc2.python.exe -> EXIT=120
+        m_p = os.path.join(d, "m_p.o")
+        n_p = os.path.join(d, "n_p.o")
+        elf_p = os.path.join(d, "app_pccir.elf")
+        subprocess.check_call(["./pccir-tcc", "-c", math_c, "-o", m_p])
+        subprocess.check_call(["./pccir-tcc", "-c", main_c, "-o", n_p])
+        subprocess.check_call(["./pccir-tcc", m_p, n_p, "-o", elf_p])
+        sec_p = read_elf64_sections(open(elf_p, "rb").read())[".pccir"]
+        txt_p = decode_pccir_section(sec_p)
+        assert "_fib" in txt_p and "_main" in txt_p, "Decoded PCCIR missing symbols"
+        print(f"PASS PCCIR ELF: .pccir={len(sec_p)} B (text={len(txt_p)} B, {len(sec_p)/len(txt_p):.1%})")
+
+        for cc2 in ("../pcc/cc2.python.exe", "../pcc/cc2.python"):
+            if os.path.exists(cc2):
+                ir_p = os.path.join(d, "app_pccir.ir")
+                py_p = os.path.join(d, "app_pccir.py")
+                open(ir_p, "w").write(txt_p)
+                open(py_p, "wb").write(subprocess.check_output([cc2, ir_p]))
+                rc_p = subprocess.call([sys.executable, py_p])
+                assert rc_p == 120, f"PCCIR expected rc=120, got {rc_p}"
+                print(f"PASS PCCIR -> {cc2}: rc={rc_p}")
+                break
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    main()
