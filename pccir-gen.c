@@ -40,7 +40,7 @@
 ST_DATA const char * const target_machine_defs =
     "__PCCIR__\0"
     "__LP64__\0"
-    "__x86_64__\0"
+    ""
     ;
 
 ST_DATA const int reg_classes[NB_REGS] = {
