@@ -112,6 +112,11 @@ MUST_FAIL = [
     ("multilevel_aligned_to_unaligned_pp", "void f(int **pp) { int __unaligned **q = pp; (void)q; }"),
     ("ralign_merge_1_and_2_to_2", "void f(__unaligned int_a2 *m) { int_a2 *p = m; (void)p; }"),
     ("typeof_preserves_ralign", "void f(struct P1 *s) { __typeof__(s->b) *p = &s->b; int *q = p; (void)q; }"),
+    ("cross_pack1_int_to_short_ptr", "void f(struct P1 *s) { short *p = &s->b; (void)p; }"),
+    ("cross_pack2_ll_to_int_ptr", "void f(struct P2 *s) { int *p = &s->c; (void)p; }"),
+    ("explicit_cast_to_a2_still_fails_int", "void f(struct P1 *s) { int *q = (int_a2 *)&s->b; (void)q; }"),
+    ("cast_strip_const_keeps_unaligned", "void f(const int __unaligned *cu) { int *q = (int __unaligned *)cu; (void)q; }"),
+    ("cast_raw_to_unaligned_struct_field_fail", "void f(unsigned char *raw) { int *p = &((struct Inner __unaligned *)(raw + 1))->y; (void)p; }"),
 ]
 
 MUST_PASS = [
@@ -207,6 +212,40 @@ MUST_PASS = [
         _Static_assert(__alignof__(g_p2.c) == 2, "p2.c");
         _Static_assert(__alignof__(*g_u) == 1, "*g_u");
     """),
+    ("cross_pack2_int_to_short_and_pack4_ll_to_int_implicit", """
+        void f(struct P2 *s2, struct P4 *s4) {
+            short *ps = &s2->b;
+            int *pi = &s4->b;
+            (void)ps; (void)pi;
+        }
+    """),
+    ("explicit_cast_to_a2_assign_a2_ok", """
+        void f(struct P1 *s) {
+            int_a2 *q = (int_a2 *)&s->b;
+            (void)q;
+        }
+    """),
+    ("cast_void_char_intptr_roundtrip", """
+        void f(struct P1 *s, long addr) {
+            void *vp = &s->b;
+            int __unaligned *u1 = vp;
+            unsigned char *ucp = (unsigned char *)&s->b;
+            long a = (long)&s->b;
+            int __unaligned *u2 = (int __unaligned *)addr;
+            (void)u1; (void)ucp; (void)a; (void)u2;
+        }
+    """),
+    ("cast_strip_const_to_unaligned_ok", """
+        void f(const int __unaligned *cu) {
+            int __unaligned *u = (int __unaligned *)cu;
+            (void)u;
+        }
+    """),
+    ("cast_raw_to_unaligned_struct_ok", """
+        int f(unsigned char *raw) {
+            return ((struct Inner __unaligned *)(raw + 1))->y;
+        }
+    """),
 ]
 
 IR_CHECKS = [
@@ -224,6 +263,21 @@ IR_CHECKS = [
         "ir_pack4_ll_vs_int",
         "long long rd_ll(struct P4 *s) { return s->b; }\nvoid wr_ll(struct P4 *s, long long v) { s->b = v; }",
         "int rd_i(struct P4 *s) { return s->a; }\nvoid wr_i(struct P4 *s, int v) { s->a = v; }",
+    ),
+    (
+        "ir_explicit_cast_add_vs_strip_via_var",
+        "int rd_cu(int *p) { return *(int __unaligned *)p; }\nvoid wr_cu(int *p, int v) { *(int __unaligned *)p = v; }",
+        "int rd_ca(int __unaligned *u) { int *q = (int *)u; return *q; }\nvoid wr_ca(int __unaligned *u, int v) { int *q = (int *)u; *q = v; }",
+    ),
+    (
+        "ir_immediate_cast_deref_stays_safe",
+        "int rd_imm(int __unaligned *u) { return *(int *)u; }\nvoid wr_imm(int __unaligned *u, int v) { *(int *)u = v; }",
+        "int rd_ok(int *p) { return *p; }\nvoid wr_ok(int *p, int v) { *p = v; }",
+    ),
+    (
+        "ir_raw_cast_unaligned_struct",
+        "int rd_s(unsigned char *raw) { return ((struct Inner __unaligned *)(raw + 1))->y; }\nvoid wr_s(unsigned char *raw, int v) { ((struct Inner __unaligned *)(raw + 1))->y = v; }",
+        "int rd_sa(struct Inner *p) { return p->y; }\nvoid wr_sa(struct Inner *p, int v) { p->y = v; }",
     ),
 ]
 

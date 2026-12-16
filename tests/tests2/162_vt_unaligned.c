@@ -158,9 +158,20 @@ int main(void)
         copy.y = 222;
         *pin = copy;
         *(int __unaligned *)(raw + 1) = 0x04030201;
-        printf("kw: %d %d %d %d %d %d %x\n",
-               *u, *t1, *t2, *merged, pin->x, pin->y,
-               (unsigned)*(int __unaligned *)(raw + 1));
+        ((struct Inner __unaligned *)(raw + 5))->x = 333;
+        ((struct Inner __unaligned *)(raw + 5))->y = 444;
+        {
+            const int __unaligned *cu = u;
+            int __unaligned *nc = (int __unaligned *)cu;
+            void *vp2 = nc;
+            int __unaligned *from_vp = vp2;
+            printf("kw: %d %d %d %d %d %d %x %d %d %d\n",
+                   *u, *t1, *t2, *merged, pin->x, pin->y,
+                   (unsigned)*(int __unaligned *)(raw + 1),
+                   ((struct Inner __unaligned *)(raw + 5))->x,
+                   ((struct Inner __unaligned *)(raw + 5))->y,
+                   *from_vp);
+        }
     }
 #else
     {
@@ -173,9 +184,12 @@ int main(void)
         copy.y = 222;
         o.in = copy;
         *(int_u *)(raw + 1) = 0x04030201;
-        printf("kw: %d %d %d %d %d %d %x\n",
+        *(int_u *)(raw + 5) = 333;
+        *(int_u *)(raw + 9) = 444;
+        printf("kw: %d %d %d %d %d %d %x %d %d %d\n",
                *u, *t1, *t2, *u, o.in.x, o.in.y,
-               (unsigned)*(int_u *)(raw + 1));
+               (unsigned)*(int_u *)(raw + 1),
+               *(int_u *)(raw + 5), *(int_u *)(raw + 9), *u);
     }
 #endif
 
