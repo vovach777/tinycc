@@ -523,7 +523,7 @@ ST_FUNC void load(int r, SValue *sv)
     int v = fr & VT_VALMASK;
     int ty = tcc_type_to_pcc(&sv->type);
     int sz = pcc_objbytes(ty);
-    int unal = (fr & VT_UNALIGNED) && sz > 1;
+    int unal = ((fr & VT_UNALIGNED) || VT_RALIGN_CODE(sv->type.t)) && sz > 1;
     int dst_t = reg_to_temp(r);
     StrBuf sb = {0};
 
@@ -726,7 +726,7 @@ ST_FUNC void store(int r, SValue *sv)
     int v = fr & VT_VALMASK;
     int ty = tcc_type_to_pcc(&sv->type);
     int sz = pcc_objbytes(ty);
-    int unal = (fr & VT_UNALIGNED) && sz > 1;
+    int unal = ((fr & VT_UNALIGNED) || VT_RALIGN_CODE(sv->type.t)) && sz > 1;
     int src_ty = (!pcc_is_pointer(ty) && sz < 4) ? PCC_INT : ty;
     int src_t = reg_to_temp(r);
     StrBuf sb = {0};

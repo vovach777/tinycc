@@ -2876,8 +2876,8 @@ static int compare_types(CType *type1, CType *type2, int unqualified)
     t2 = type2->t & VT_TYPE;
     if (unqualified) {
         /* strip qualifiers before comparing */
-        t1 &= ~VT_QUAL;
-        t2 &= ~VT_QUAL;
+        t1 &= ~(VT_QUAL | VT_RALIGN_MASK);
+        t2 &= ~(VT_QUAL | VT_RALIGN_MASK);
     }
 
     /* Default Vs explicit signedness only matters for char */
@@ -3554,21 +3554,48 @@ done:
     }
 #endif
     vtop->type = *type;
-    vtop->type.t &= ~ ( VT_QUAL | VT_ARRAY | VT_TLS );
+    vtop->type.t &= ~ ( VT_QUAL | VT_RALIGN_MASK | VT_ARRAY | VT_TLS );
 }
 
 /* return type size as known at compile time. Put alignment at 'a' */
+static int ralign_encode(int eff_align, int nat_align)
+{
+    if (eff_align <= 0 || eff_align >= nat_align)
+        return 0;
+    if (eff_align == 1)
+        return VT_RALIGN_1;
+    if (eff_align == 2)
+        return VT_RALIGN_2;
+    if (eff_align == 4)
+        return VT_RALIGN_4;
+    return 0;
+}
+
+static int ralign_merge(int t1, int t2)
+{
+    int c1 = VT_RALIGN_CODE(t1);
+    int c2 = VT_RALIGN_CODE(t2);
+    int c;
+    if (!c1)
+        c = c2;
+    else if (!c2)
+        c = c1;
+    else
+        c = (c1 < c2) ? c1 : c2;
+    return c << VT_RALIGN_SHIFT;
+}
+
 ST_FUNC int type_size(CType *type, int *a)
 {
     Sym *s;
-    int bt;
+    int bt, sz;
 
     bt = type->t & VT_BTYPE;
     if (bt == VT_STRUCT) {
         /* struct/union */
         s = type->ref;
         *a = s->r;
-        return s->c;
+        sz = s->c;
     } else if (bt == VT_PTR) {
         if (type->t & VT_ARRAY) {
             int ts;
@@ -3579,14 +3606,14 @@ ST_FUNC int type_size(CType *type, int *a)
             return ts * s->c;
         } else {
             *a = PTR_SIZE;
-            return PTR_SIZE;
+            sz = PTR_SIZE;
         }
     } else if (IS_ENUM(type->t) && type->ref->c < 0) {
         *a = 0;
         return -1; /* incomplete enum */
     } else if (bt == VT_LDOUBLE) {
         *a = LDOUBLE_ALIGN;
-        return LDOUBLE_SIZE;
+        sz = LDOUBLE_SIZE;
     } else if (bt == VT_DOUBLE || bt == VT_LLONG) {
 #if (defined TCC_TARGET_I386 && !defined TCC_TARGET_PE) \
  || (defined TCC_TARGET_ARM && !defined TCC_ARM_EABI)
@@ -3594,21 +3621,27 @@ ST_FUNC int type_size(CType *type, int *a)
 #else
         *a = 8;
 #endif
-        return 8;
+        sz = 8;
     } else if (bt == VT_INT || bt == VT_FLOAT) {
         *a = 4;
-        return 4;
+        sz = 4;
     } else if (bt == VT_SHORT) {
         *a = 2;
-        return 2;
+        sz = 2;
     } else if (bt == VT_QLONG || bt == VT_QFLOAT) {
         *a = 8;
-        return 16;
+        sz = 16;
     } else {
         /* char, void, function, _Bool */
         *a = 1;
-        return 1;
+        sz = 1;
     }
+    if (VT_RALIGN_CODE(type->t)) {
+        int ra = VT_RALIGN_BYTES(type->t);
+        if (ra < *a)
+            *a = ra;
+    }
+    return sz;
 }
 
 /* push type size as known at runtime time on top of value stack. Put
@@ -3733,6 +3766,13 @@ static void verify_assign_cast(CType *dt)
             goto error;
         if (is_compatible_types(type1, type2))
             break;
+        if (VT_RALIGN_CODE(type2->t) && (type1->t & VT_BTYPE) != VT_VOID) {
+            int da = 1, sa = 1;
+            type_size(type1, &da);
+            type_size(type2, &sa);
+            if (sa < da)
+                tcc_error("assignment discards alignment (%d < %d) from pointer target type", sa, da);
+        }
         for (qualwarn = lvl = 0;; ++lvl) {
             if ((type2->t & ~type1->t) & VT_QUAL)
                 qualwarn = 1;
@@ -4828,6 +4868,12 @@ static void parse_btype_qualify(CType *type, int qualifiers)
     type->t |= qualifiers;
 }
 
+static void set_type_ralign(CType *type, int ralign_bits)
+{
+    CType *et = copy_type_refs(type);
+    et->t = (et->t & ~VT_RALIGN_MASK) | (ralign_bits & VT_RALIGN_MASK);
+}
+
 /* return 0 if no type declaration. otherwise, return the basic type
    and skip it. 
  */
@@ -4868,8 +4914,10 @@ static int parse_btype(CType *type, AttributeDef *ad, int ignore_label)
                     goto tmbt;
                 bt = u;
             }
-            if (u != VT_INT)
-                t = (t & ~(VT_BTYPE|VT_LONG)) | u;
+            if (u != VT_INT) {
+                int ra = ralign_merge(t, u);
+                t = ((t & ~(VT_BTYPE|VT_LONG|VT_RALIGN_MASK)) | (u & ~VT_RALIGN_MASK)) | ra;
+            }
             typespec_found = 1;
             break;
         case TOK_VOID:
@@ -4974,6 +5022,12 @@ static int parse_btype(CType *type, AttributeDef *ad, int ignore_label)
             t = type->t;
             next();
             break;
+        case TOK___unaligned:
+            type->t = t;
+            set_type_ralign(type, VT_RALIGN_1);
+            t = type->t;
+            next();
+            break;
         case TOK_SIGNED1:
         case TOK_SIGNED2:
         case TOK_SIGNED3:
@@ -5075,13 +5129,18 @@ static int parse_btype(CType *type, AttributeDef *ad, int ignore_label)
                 goto the_end;
             }
 
-            t &= ~(VT_BTYPE|VT_LONG);
-            u = t & ~VT_QUAL, t ^= u;
-            type->t = (s->type.t & ~VT_TYPEDEF) | u;
-            type->ref = s->type.ref;
-            if (t)
-                parse_btype_qualify(type, t);
-            t = type->t;
+            {
+                int ra = t & VT_RALIGN_MASK;
+                t &= ~(VT_BTYPE|VT_LONG|VT_RALIGN_MASK);
+                u = t & ~VT_QUAL, t ^= u;
+                type->t = (s->type.t & ~VT_TYPEDEF) | u;
+                type->ref = s->type.ref;
+                if (t)
+                    parse_btype_qualify(type, t);
+                if (ra)
+                    set_type_ralign(type, ralign_merge(type->t, ra));
+                t = type->t;
+            }
             if (t & VT_ARRAY)
                 t |= VT_BT_ARRAY;
             /* get attributes from typedef */
@@ -5262,6 +5321,10 @@ static int post_type(CType *type, AttributeDef *ad, int storage, int td)
 		array_qualifiers |= VT_VOLATILE;
 		next();
 		continue;
+	    case TOK___unaligned:
+		array_qualifiers |= VT_RALIGN_1;
+		next();
+		continue;
 	    case TOK_RESTRICT1: case TOK_RESTRICT2: case TOK_RESTRICT3:
 	    case TOK_STATIC:
 	    case '*':
@@ -5395,6 +5458,9 @@ static CType *type_decl(CType *type, AttributeDef *ad, int *v, int td)
         case TOK_VOLATILE3:
             qualifiers |= VT_VOLATILE;
             goto redo;
+        case TOK___unaligned:
+            qualifiers |= VT_RALIGN_1;
+            goto redo;
         case TOK_RESTRICT1:
         case TOK_RESTRICT2:
         case TOK_RESTRICT3:
@@ -5457,6 +5523,8 @@ ST_FUNC void indir(void)
     if (!(vtop->type.t & (VT_ARRAY | VT_VLA))
         && (vtop->type.t & VT_BTYPE) != VT_FUNC) {
         vtop->r |= VT_LVAL;
+        if (VT_RALIGN_CODE(vtop->type.t))
+            vtop->r |= VT_UNALIGNED;
         /* if bound checking, the referenced pointer must be checked */
 #ifdef CONFIG_TCC_BCHECK
         if (tcc_state->do_bounds_check)
@@ -6297,21 +6365,59 @@ special_math_val:
             inc(1, tok);
             next();
         } else if (tok == '.' || tok == TOK_ARROW) {
-            int qualifiers, cumofs, salign, falign, is_unal;
+            int qualifiers, cumofs, salign, falign, nat_align, eff_align, ralign_bits, is_unal;
+            CType nat_type;
             /* field */ 
             if (tok == TOK_ARROW) 
                 indir();
             qualifiers = vtop->type.t & VT_QUAL;
             test_lvalue();
             salign = vtop->type.ref ? vtop->type.ref->r : 1;
+            if (VT_RALIGN_CODE(vtop->type.t)) {
+                int ra = VT_RALIGN_BYTES(vtop->type.t);
+                if (ra < salign)
+                    salign = ra;
+            } else if (vtop->r & VT_UNALIGNED) {
+                salign = 1;
+            }
             /* expect pointer on structure */
             next();
 	    s = find_field(&vtop->type, tok, &cumofs);
             falign = 1;
             type_size(&s->type, &falign);
-            is_unal = (falign > 1) &&
-                ((vtop->r & VT_UNALIGNED) || salign < falign || (cumofs % falign) != 0 ||
-                 s->a.packed || (s->a.aligned && (1 << (s->a.aligned - 1)) < falign));
+            nat_type = s->type;
+            {
+                CType *nt = &nat_type;
+                while (nt->t & VT_ARRAY_MASK)
+                    nt = pointed_type(nt);
+                /* compute natural alignment without VT_RALIGN_MASK */
+                if (VT_RALIGN_CODE(nt->t)) {
+                    CType tmp = *nt;
+                    tmp.t &= ~VT_RALIGN_MASK;
+                    nat_align = 1;
+                    type_size(&tmp, &nat_align);
+                } else {
+                    nat_align = falign;
+                }
+            }
+            eff_align = salign;
+            if (cumofs != 0) {
+                int ofs_align = cumofs & -cumofs;
+                if (ofs_align < eff_align)
+                    eff_align = ofs_align;
+            }
+            if (falign < eff_align)
+                eff_align = falign;
+            if (s->a.aligned) {
+                int fa = 1 << (s->a.aligned - 1);
+                if (fa < eff_align)
+                    eff_align = fa;
+            } else if (s->a.packed && 1 < eff_align) {
+                eff_align = 1;
+            }
+            ralign_bits = (nat_align > 1 && eff_align < nat_align)
+                ? ralign_encode(eff_align, nat_align) : 0;
+            is_unal = (ralign_bits != 0);
             /* add field offset to pointer */
             gaddrof();
             vtop->type = char_pointer_type; /* change type to 'char *' */
@@ -6321,6 +6427,8 @@ special_math_val:
             vtop->type = s->type;
             if (qualifiers)
                 parse_btype_qualify(&vtop->type, qualifiers);
+            if (ralign_bits)
+                set_type_ralign(&vtop->type, ralign_bits);
             /* an array is never an lvalue */
             if (!(vtop->type.t & VT_ARRAY)) {
                 vtop->r |= VT_LVAL;
@@ -9109,6 +9217,18 @@ static int decl(int l)
 		    convert_parameter_type(&type);
 		    sym->type = type;
 		} else if (type.t & VT_TYPEDEF) {
+                    /* encode reduced alignment (e.g. typedef int aligned(1/2/4)) into CType.t */
+                    if (ad.a.packed || ad.a.aligned) {
+                        int nat_a = 1;
+                        CType tmp_t = type;
+                        tmp_t.t &= ~(VT_TYPEDEF | VT_RALIGN_MASK);
+                        if (type_size(&tmp_t, &nat_a) > 0 && nat_a > 1) {
+                            int eff_a = ad.a.aligned ? (1 << (ad.a.aligned - 1)) : 1;
+                            int rb = ralign_encode(eff_a, nat_a);
+                            if (rb)
+                                set_type_ralign(&type, rb);
+                        }
+                    }
                     /* save typedefed type  */
                     /* XXX: test storage specifiers ? */
                     sym = sym_find(v);
