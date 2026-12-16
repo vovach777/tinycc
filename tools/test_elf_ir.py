@@ -117,6 +117,32 @@ def main() -> None:
         assert rc_mix == 80, f"MIX expected rc=80, got {rc_mix}"
         print(f"PASS MIXED PY+C .so + FlatMemoryFabric: rc={rc_mix}")
 
+        # 1c2. __asm__(python): top-level, basic, extended (%0/%[name]/%%), static inline & header macros
+        asm_c = os.path.join(d, "test_asm.c")
+        asm_o = os.path.join(d, "test_asm.o")
+        asm_elf = os.path.join(d, "test_asm.elf")
+        open(asm_c, "w").write(
+            '#include "libpy_asm.h"\n'
+            'static inline int py_mod_abs(int a, int m) {\n'
+            '  int r;\n'
+            '  __asm__("    if %[x] < 0:\\n        %[out] = (-%[x]) %% %[m]\\n    else:\\n        %[out] = %[x] %% %[m]\\n"\n'
+            '          : [out] "=r"(r) : [x] "r"(a), [m] "r"(m) : "cc");\n'
+            '  return r;\n'
+            '}\n'
+            'int main(void) {\n'
+            '  long p = py_malloc(16); py_store_i32(p, 40); int v = py_load_i32(p); py_free(p);\n'
+            '  int h = (int)PY_FLOOR(py_hypot(3.0, 4.0) + 0.5);\n'
+            '  int md = py_mod_abs(-17, 5);\n'
+            '  int s = 0; __asm__("s = v + h + md");\n'
+            '  return s;\n'
+            '}\n'
+        )
+        subprocess.check_call(["./astir-tcc", "-Iinclude", "-c", asm_c, "-o", asm_o])
+        subprocess.check_call(["./astir-tcc", asm_o, "-o", asm_elf])
+        rc_asm = subprocess.call([sys.executable, "tools/elf_run.py", asm_elf])
+        assert rc_asm == 47, f"ASM expected rc=47, got {rc_asm}"
+        print(f"PASS ASTIR __asm__(python) + include/libpy_asm.h: rc={rc_asm}")
+
         # 1d. Full ELF64 libpy.so (ET_DYN) + C libmath.so linked via DT_NEEDED
         libpy_repo = os.path.abspath(os.path.join("..", "libpy_repo"))
         if os.path.exists(os.path.join(libpy_repo, "libpy", "process.py")):
@@ -145,6 +171,35 @@ def main() -> None:
             assert p_lp.returncode == 21, f"LIBPY expected rc=21, got {p_lp.returncode} stderr={p_lp.stderr!r}"
             assert p_lp.stdout == "OK\n", f"LIBPY expected stdout='OK\\n', got {p_lp.stdout!r}"
             print(f"PASS ELF64 libpy.so + libmath.so (DT_NEEDED): rc={p_lp.returncode} stdout={p_lp.stdout.strip()!r}")
+
+            # 1e. Pure-C port of LibPy via __asm__(python) -> astir-tcc -shared -> libpy_c.so (no py2o.py!)
+            libpy_c_so = os.path.join(d, "libpy_c.so")
+            subprocess.check_call([sys.executable, "tools/gen_libpy_c.py", libpy_repo, libpy_c_so, "./astir-tcc"])
+            lpc_c = os.path.join(d, "app_libpy_c.c")
+            lpc_o = os.path.join(d, "app_libpy_c.o")
+            lpc_elf = os.path.join(d, "app_libpy_c.elf")
+            open(lpc_c, "w").write(
+                '#include "libpy_asm.h"\n'
+                'long malloc(long); void free(long); long memset(long, int, long);\n'
+                'long memcpy(long, long, long); int memcmp(long, long, long); long strlen(long);\n'
+                'int putchar(int); double pow(double, double); double sqrt(double);\n'
+                'int main(void) {\n'
+                '  long p1 = malloc(32); long p2 = malloc(32);\n'
+                '  memset(p1, 65, 8); py_store_u8(p1 + 8, 0); memcpy(p2, p1, 9);\n'
+                '  int eq = 0; if (memcmp(p1, p2, 8) == 0) { if (strlen(p2) == 8) { eq = 1; } }\n'
+                '  py_store_i32(p1, 42); int v = py_load_i32(p1); free(p1); free(p2);\n'
+                '  int m1 = (int)PY_FLOOR(pow(2.0, 3.0) + sqrt(16.0));\n'
+                '  int m2 = (int)PY_FLOOR(py_hypot(3.0, 4.0));\n'
+                '  if (eq) { putchar(79); putchar(75); putchar(10); }\n'
+                '  return v + m1 + m2 + eq;\n'
+                '}\n'
+            )
+            subprocess.check_call(["./astir-tcc", "-Iinclude", "-c", lpc_c, "-o", lpc_o])
+            subprocess.check_call(["./astir-tcc", lpc_o, libpy_c_so, "-o", lpc_elf])
+            p_lpc = subprocess.run([sys.executable, "tools/elf_run.py", lpc_elf], capture_output=True, text=True)
+            assert p_lpc.returncode == 60, f"LIBPY_C expected rc=60, got {p_lpc.returncode} stderr={p_lpc.stderr!r}"
+            assert p_lpc.stdout == "OK\n", f"LIBPY_C expected stdout='OK\\n', got {p_lpc.stdout!r}"
+            print(f"PASS ELF64 libpy_c.so (pure C __asm__ port, no py2o.py): rc={p_lpc.returncode} stdout={p_lpc.stdout.strip()!r}")
 
         # 2. PCCIR separate compile + link -> ELF -> decode -> optional cc2.python.exe -> EXIT=120
         m_p = os.path.join(d, "m_p.o")

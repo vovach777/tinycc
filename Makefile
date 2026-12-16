@@ -42,8 +42,11 @@ LIBPY_DIR ?= ../libpy_repo
 libpy.so: astir-tcc tools/build_libpy_so.py tools/py2o.py
 	$(PYTHON) tools/build_libpy_so.py $(LIBPY_DIR) $@ ./astir-tcc
 
+libpy_c.so: astir-tcc tools/gen_libpy_c.py
+	$(PYTHON) tools/gen_libpy_c.py $(LIBPY_DIR) $@ ./astir-tcc
+
 test: pccir-tcc astir-tcc
 	$(PYTHON) tools/test_elf_ir.py
 
 clean:
-	rm -f pccir-tcc astir-tcc libpy.so config.h tccdefs_.h
+	rm -f pccir-tcc astir-tcc libpy.so libpy_c.so config.h tccdefs_.h

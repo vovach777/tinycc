@@ -629,6 +629,8 @@ ST_FUNC void gfunc_call(int nb_args)
     int i;
     SValue *fn_sv = vtop - nb_args;
     const char *ret_ty = astir_ty(&fn_sv->type.ref->type);
+    if ((fn_sv->r & VT_SYM) && fn_sv->sym && !fn_sv->sym->c)
+        put_extern_sym(fn_sv->sym, NULL, 0, 0);
     int is_void = (strcmp(ret_ty, "void") == 0);
     char fn_ty[16];
     char *fn_expr = sv_to_expr(fn_sv, fn_ty, sizeof(fn_ty));
@@ -867,6 +869,209 @@ ST_FUNC void gfunc_epilog(void)
     clear_regs();
 }
 
+
+/* ---------- __asm__(python) support (top-level, basic, and GCC extended) ---------- */
+
+static void astir_emit_py_lines(AStrBuf *dst, const char *prefix, const char *code)
+{
+    int min_ind = -1;
+    const char *p = code;
+    /* Compute minimum leading spaces across non-empty lines (dedent) */
+    while (*p) {
+        const char *nl = strchr(p, '\n');
+        int len = nl ? (int)(nl - p) : (int)strlen(p);
+        int ind = 0;
+        while (ind < len && p[ind] == ' ')
+            ind++;
+        if (ind < len && p[ind] != '\r') {
+            if (min_ind < 0 || ind < min_ind)
+                min_ind = ind;
+        }
+        if (!nl) break;
+        p = nl + 1;
+    }
+    if (min_ind < 0)
+        min_ind = 0;
+
+    p = code;
+    while (*p) {
+        const char *nl = strchr(p, '\n');
+        int len = nl ? (int)(nl - p) : (int)strlen(p);
+        if (len > 0 && p[len - 1] == '\r')
+            len--;
+        if (len > 0) {
+            int skip = 0;
+            while (skip < min_ind && skip < len && p[skip] == ' ')
+                skip++;
+            asb_append(dst, prefix, (int)strlen(prefix));
+            asb_append(dst, p + skip, len - skip);
+            asb_append(dst, "\n", 1);
+        }
+        if (!nl) break;
+        p = nl + 1;
+    }
+}
+
+typedef struct {
+    char name[64];
+    char *expr;
+} AstirAsmOp;
+
+static void astir_parse_asm_operands(AstirAsmOp *ops, int *nops, int max_ops)
+{
+    while (tok != ':' && tok != ')' && tok != TOK_EOF) {
+        char sym_name[64];
+        sym_name[0] = '\0';
+        if (tok == '[') {
+            next();
+            snprintf(sym_name, sizeof(sym_name), "%s", get_tok_str(tok, NULL));
+            next();
+            skip(']');
+        }
+        /* Constraint string (e.g. "=r", "+r", "r", "i", "m") */
+        parse_mult_str("asm constraint");
+        skip('(');
+        gexpr();
+        if (*nops < max_ops) {
+            char ty[16];
+            snprintf(ops[*nops].name, sizeof(ops[*nops].name), "%s", sym_name);
+            ops[*nops].expr = sv_to_expr(vtop, ty, sizeof(ty));
+            (*nops)++;
+        }
+        vpop();
+        skip(')');
+        if (tok == ',')
+            next();
+        else
+            break;
+    }
+}
+
+static char *astir_expand_asm_template(const char *tmpl, AstirAsmOp *ops, int nops)
+{
+    AStrBuf out = {0};
+    const char *p = tmpl;
+    while (*p) {
+        if (*p == '%') {
+            if (p[1] == '%') {
+                asb_append(&out, "%", 1);
+                p += 2;
+                continue;
+            }
+            if (p[1] >= '0' && p[1] <= '9') {
+                int idx = 0;
+                p++;
+                while (*p >= '0' && *p <= '9') {
+                    idx = idx * 10 + (*p - '0');
+                    p++;
+                }
+                if (idx >= 0 && idx < nops && ops[idx].expr)
+                    asb_append(&out, ops[idx].expr, (int)strlen(ops[idx].expr));
+                else
+                    tcc_error("astir __asm__: operand index %%%d out of range", idx);
+                continue;
+            }
+            if (p[1] == '[') {
+                const char *rb = strchr(p + 2, ']');
+                if (rb) {
+                    int nlen = (int)(rb - (p + 2));
+                    int i, found = 0;
+                    for (i = 0; i < nops; i++) {
+                        if ((int)strlen(ops[i].name) == nlen &&
+                            memcmp(ops[i].name, p + 2, nlen) == 0) {
+                            asb_append(&out, ops[i].expr, (int)strlen(ops[i].expr));
+                            found = 1;
+                            break;
+                        }
+                    }
+                    if (!found)
+                        tcc_error("astir __asm__: unknown named operand");
+                    p = rb + 1;
+                    continue;
+                }
+            }
+        }
+        asb_append(&out, p, 1);
+        p++;
+    }
+    if (!out.data)
+        asb_append(&out, "", 0);
+    return out.data;
+}
+
+ST_FUNC void asm_global_instr(void)
+{
+    CString *astr;
+    char *code;
+    next(); /* consume asm / __asm / __asm__ */
+    skip('(');
+    astr = parse_mult_str("string constant");
+    code = tcc_malloc(astr->size + 1);
+    memcpy(code, astr->data, astr->size);
+    code[astr->size] = '\0';
+    skip(')');
+    if (tok == ';')
+        next();
+    astir_emit_py_lines(&mod_out, "PYTOP ", code);
+    tcc_free(code);
+}
+
+ST_FUNC void asm_instr(void)
+{
+    CString *astr;
+    char *tmpl;
+    AstirAsmOp ops[32];
+    int nops = 0, i, is_extended = 0;
+
+    while (tok == TOK_VOLATILE1 || tok == TOK_VOLATILE2 || tok == TOK_VOLATILE3 ||
+           tok == TOK_INLINE1   || tok == TOK_INLINE2   || tok == TOK_INLINE3)
+        next();
+
+    skip('(');
+    astr = parse_mult_str("string constant");
+    tmpl = tcc_malloc(astr->size + 1);
+    memcpy(tmpl, astr->data, astr->size);
+    tmpl[astr->size] = '\0';
+
+    if (tok == ':') {
+        is_extended = 1;
+        next(); /* outputs */
+        astir_parse_asm_operands(ops, &nops, 32);
+        if (tok == ':') {
+            next(); /* inputs */
+            astir_parse_asm_operands(ops, &nops, 32);
+        }
+        if (tok == ':') {
+            next(); /* clobbers (ignored in ASTIR) */
+            while (tok != ')' && tok != TOK_EOF) {
+                parse_mult_str("asm clobber");
+                if (tok == ',')
+                    next();
+                else
+                    break;
+            }
+        }
+    }
+    skip(')');
+    if (tok == ';')
+        next();
+
+    if (!nocode_wanted) {
+        flush_pending_calls_except(-1);
+        if (is_extended) {
+            char *expanded = astir_expand_asm_template(tmpl, ops, nops);
+            astir_emit_py_lines(&func_body, "  PYSTMT ", expanded);
+            tcc_free(expanded);
+        } else {
+            astir_emit_py_lines(&func_body, "  PYSTMT ", tmpl);
+        }
+    }
+
+    for (i = 0; i < nops; i++)
+        tcc_free(ops[i].expr);
+    tcc_free(tmpl);
+}
+
 ST_FUNC void gen_va_start(void) { }
 ST_FUNC void gen_fill_nops(int bytes) { (void)bytes; }
 ST_FUNC void gen_vla_sp_save(int addr) { (void)addr; }
@@ -888,7 +1093,9 @@ enum {
     AIR_TRY_BEGIN  = 0x18, /* (empty) -> try: */
     AIR_EXCEPT     = 0x19, /* exc_name(uleb) -> except <name>: */
     AIR_TRY_END    = 0x1a, /* (empty) */
-    AIR_RAISE      = 0x1b  /* exc_name(uleb) -> raise <name>() */
+    AIR_RAISE      = 0x1b, /* exc_name(uleb) -> raise <name>() */
+    AIR_PY_TOP     = 0x1c, /* raw_py_line(uleb) -> top-level Python */
+    AIR_PY_STMT    = 0x1d  /* raw_py_line(uleb) -> indented Python stmt */
 };
 
 static const char *air_mark_names[] = {
@@ -986,6 +1193,14 @@ static void astir_encode_line(BinBuf *recs, BinStrTab *st, const char *line, int
     } else if (len > 6 && memcmp(p, "RAISE ", 6) == 0) {
         bb_u8(recs, AIR_RAISE);
         bb_uleb(recs, (unsigned long long)bst_intern_n(st, p + 6, len - 6));
+        return;
+    } else if (len >= 6 && memcmp(p, "PYTOP ", 6) == 0) {
+        bb_u8(recs, AIR_PY_TOP);
+        bb_uleb(recs, (unsigned long long)bst_intern_n(st, p + 6, len - 6));
+        return;
+    } else if (len >= 7 && memcmp(p, "PYSTMT ", 7) == 0) {
+        bb_u8(recs, AIR_PY_STMT);
+        bb_uleb(recs, (unsigned long long)bst_intern_n(st, p + 7, len - 7));
         return;
     } else if (p[0] == '@') {
         int mid = air_find_mark_id(p + 1, len - 1);
@@ -1424,6 +1639,17 @@ static void astir_materialize_to_pycode(TCCState *s1)
                 py_indent(&py, depth);
                 asb_printf(&py, "raise %s()\n", strtab[eidx]);
                 if (sp > 0) stk[sp - 1].has_body_stmt = 1;
+            } else if (tag == AIR_PY_TOP) {
+                int sidx = (int)air_rd_uleb(air_sec->data, &p, end);
+                asb_append(&py, strtab[sidx], (int)strlen(strtab[sidx]));
+                asb_append(&py, "\n", 1);
+            } else if (tag == AIR_PY_STMT) {
+                int sidx = (int)air_rd_uleb(air_sec->data, &p, end);
+                if (!in_for_step)
+                    py_indent(cur_out, depth);
+                asb_append(cur_out, strtab[sidx], (int)strlen(strtab[sidx]));
+                asb_append(cur_out, "\n", 1);
+                if (!in_for_step && sp > 0) stk[sp - 1].has_body_stmt = 1;
             }
         }
 

@@ -51,8 +51,7 @@ ST_FUNC void relocate(TCCState *s1, ElfW_Rel *rel, int type, unsigned char *ptr,
 
 
 /* No-op stubs for removed subsystems (tccasm, tccdbg, tcctools) */
-ST_FUNC void asm_instr(void) { /* inline asm unsupported */ }
-ST_FUNC void asm_global_instr(void) { /* global asm unsupported */ }
+/* asm_instr / asm_global_instr implemented in astir-gen.c for __asm__(python) */
 ST_FUNC int tcc_assemble(TCCState *s1, int do_preprocess) { (void)s1; (void)do_preprocess; tcc_error_noabort("asm not supported in pccir"); return -1; }
 ST_FUNC int asm_parse_regvar(int t) { (void)t; return -1; }
 
