@@ -262,6 +262,17 @@ static const char *get_reg_expr(int r)
     return "0";
 }
 
+static int get_reg_has_call(int r)
+{
+    return (r >= 0 && r < NB_REGS) ? reg_has_call[r] : 0;
+}
+
+static void clear_reg_has_call(int r)
+{
+    if (r >= 0 && r < NB_REGS)
+        reg_has_call[r] = 0;
+}
+
 static void clear_regs(void)
 {
     int i;
@@ -314,7 +325,7 @@ static char *sv_to_expr(SValue *sv, char *ty_out, int ty_sz)
         snprintf(ty_out, ty_sz, "%s", ty);
 
     if (v < VT_CONST && !(fr & VT_LVAL)) {
-        reg_has_call[v] = 0;
+        clear_reg_has_call(v);
         return astr_fmt("%s", get_reg_expr(v));
     }
     if (v == VT_CONST && !(fr & VT_LVAL)) {
@@ -364,7 +375,7 @@ static char *sv_to_expr(SValue *sv, char *ty_out, int ty_sz)
         return astr_fmt("%s", get_tok_str(sv->sym->v, NULL));
     }
     if (v < VT_CONST && (fr & VT_LVAL)) {
-        reg_has_call[v] = 0;
+        clear_reg_has_call(v);
         return astr_fmt("load_%s(%s)", ty, get_reg_expr(v));
     }
     if (v == VT_CMP) {
@@ -381,7 +392,7 @@ ST_FUNC void astir_mark(const char *tag)
         return;
     if (strcmp(tag, "RETURN_VAL") == 0) {
         int r = astir_is_float_ty(cur_func_ret_ty) ? REG_FRET : REG_IRET;
-        reg_has_call[r] = 0;
+        clear_reg_has_call(r);
         flush_pending_calls_except(r);
         asb_printf(&func_body, "  RETURN %s\n", get_reg_expr(r));
         return;
@@ -478,7 +489,7 @@ ST_FUNC void store(int r, SValue *sv)
     int v = fr & VT_VALMASK;
     const char *ty = astir_ty(&sv->type);
     const char *val = get_reg_expr(r);
-    reg_has_call[r] = 0;
+    clear_reg_has_call(r);
     flush_pending_calls_except(r);
 
     if (v == VT_LOCAL) {
@@ -508,13 +519,15 @@ static void gen_binop_common(int op, int is_fp)
     }
     r1 = vtop[-1].r & VT_VALMASK;
     e1 = astr_fmt("%s", get_reg_expr(r1));
-    has_call |= reg_has_call[r1];
-    reg_has_call[r1] = 0;
+    has_call |= get_reg_has_call(r1);
+    clear_reg_has_call(r1);
     snprintf(ty1, sizeof(ty1), "%s", reg_ty[r1][0] ? reg_ty[r1] : res_ty);
 
     e2 = sv_to_expr(vtop, ty2, sizeof(ty2));
-    if ((vtop->r & VT_VALMASK) < VT_CONST)
-        has_call |= reg_has_call[vtop->r & VT_VALMASK];
+    if ((vtop->r & VT_VALMASK) < VT_CONST) {
+        has_call |= get_reg_has_call(vtop->r & VT_VALMASK);
+        clear_reg_has_call(vtop->r & VT_VALMASK);
+    }
 
     vtop--;
 
@@ -567,18 +580,18 @@ ST_FUNC void gen_cvt_csti(int t)
     int r = gv(RC_INT);
     CType ct = { t, NULL };
     const char *ty = astir_ty(&ct);
-    int hc = reg_has_call[r];
+    int hc = get_reg_has_call(r);
     char *e = astr_fmt("%s(%s)", ty, get_reg_expr(r));
-    reg_has_call[r] = 0;
+    clear_reg_has_call(r);
     set_reg(r, e, ty, hc);
 }
 
 ST_FUNC void gen_cvt_sxtw(void)
 {
     int r = gv(RC_INT);
-    int hc = reg_has_call[r];
+    int hc = get_reg_has_call(r);
     char *e = astr_fmt("i64(%s)", get_reg_expr(r));
-    reg_has_call[r] = 0;
+    clear_reg_has_call(r);
     set_reg(r, e, "i64", hc);
 }
 
@@ -586,7 +599,8 @@ ST_FUNC void gen_cvt_itof(int t)
 {
     int r_src = gv(RC_INT);
     char *src = astr_fmt("%s", get_reg_expr(r_src));
-    int hc = reg_has_call[r_src];
+    int hc = get_reg_has_call(r_src);
+    clear_reg_has_call(r_src);
     int r_dst = get_reg(RC_FLOAT);
     CType ct = { t, NULL };
     const char *ty = astir_ty(&ct);
@@ -599,7 +613,8 @@ ST_FUNC void gen_cvt_ftoi(int t)
 {
     int r_src = gv(RC_FLOAT);
     char *src = astr_fmt("%s", get_reg_expr(r_src));
-    int hc = reg_has_call[r_src];
+    int hc = get_reg_has_call(r_src);
+    clear_reg_has_call(r_src);
     int r_dst = get_reg(RC_INT);
     CType ct = { t, NULL };
     const char *ty = astir_ty(&ct);
@@ -613,13 +628,14 @@ ST_FUNC void gen_cvt_ftof(int t)
     int r = gv(RC_FLOAT);
     CType ct = { t, NULL };
     const char *ty = astir_ty(&ct);
-    { int hc = reg_has_call[r]; char *ce = astr_fmt("%s(%s)", ty, get_reg_expr(r)); reg_has_call[r] = 0; set_reg(r, ce, ty, hc); }
+    { int hc = get_reg_has_call(r); char *ce = astr_fmt("%s(%s)", ty, get_reg_expr(r)); clear_reg_has_call(r); set_reg(r, ce, ty, hc); }
 }
 
 ST_FUNC void ggoto(void) { }
 ST_FUNC int gfunc_sret(CType *vt, int variadic, CType *ret, int *align, int *regsize)
 {
-    (void)vt; (void)variadic; (void)ret; (void)align; (void)regsize;
+    (void)vt; (void)variadic; (void)ret; (void)regsize;
+    *align = 1;
     return 0;
 }
 
