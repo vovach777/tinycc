@@ -685,6 +685,7 @@ typedef struct AttributeDef {
     int asm_label; /* associated asm label */
     char attr_mode; /* __attribute__((__mode__(...))) */
     char new_section; /* section is new */
+    unsigned short typedef_aligned; /* alignment from typedef'd element type */
 } AttributeDef;
 
 /* inline functions */

@@ -18,6 +18,8 @@ PREAMBLE = """
 typedef int __attribute__((aligned(1))) int_u;
 typedef int __attribute__((aligned(2))) int_a2;
 typedef long long __attribute__((aligned(4))) ll_a4;
+typedef int __attribute__((aligned(8))) int_a8;
+typedef int __attribute__((aligned(16))) int_a16;
 
 #pragma pack(push, 1)
 struct P1 {
@@ -263,6 +265,16 @@ MUST_PASS = [
             (void)p0; (void)p0b; (void)p4; (void)p2; (void)p8; (void)p8_4;
         }
     """),
+    ("overaligned_array_valid_cases_ok", """
+        struct S8 { _Alignas(8) int x; };
+        _Alignas(8) int ok_alignas_arr[4];
+        int __attribute__((aligned(8))) ok_attr_arr[4];
+        struct S8 ok_s8_arr[4];
+        int_a2 ok_a2_arr[4];
+        int_u ok_u_arr[4];
+        int_a16 *ok_ptr_arr[4];
+        int_a8 ok_single_var;
+    """),
     ("int_cast_to_unaligned_void_char_ok", """
         void f(long addr) {
             int __unaligned *u1 = (int *)addr;
@@ -372,7 +384,20 @@ def main() -> int:
             else:
                 passed += 1
 
-    total = len(MUST_FAIL) + len(MUST_PASS) + len(IR_CHECKS)
+        overaligned_array_fail = [
+            ("overaligned_typedef_array_fail", "int_a8 bad_arr[4];"),
+            ("overaligned_typedef_array_2d_fail", "int_a8 bad_2d[2][4];"),
+            ("overaligned_typedef_ptr_to_array_fail", "int_a8 (*bad_p)[4];"),
+            ("overaligned_typedef_array_typedef_fail", "typedef int_a8 bad_arr_t[4];"),
+        ]
+        for name, body in overaligned_array_fail:
+            r, _ = compile_snippet(work, name, body)
+            if r.returncode == 0 or "alignment of array elements is greater than element size" not in r.stderr:
+                failed.append((name, f"expected array align>size error, got rc={r.returncode} stderr={r.stderr.strip()!r}"))
+            else:
+                passed += 1
+
+    total = len(MUST_FAIL) + len(MUST_PASS) + len(IR_CHECKS) + 4
     print(f"test_vt_unaligned: {passed}/{total} PASS")
     for name, msg in failed:
         print(f"  FAIL {name}: {msg}")

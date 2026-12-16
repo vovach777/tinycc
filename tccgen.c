@@ -5194,6 +5194,8 @@ static int parse_btype(CType *type, AttributeDef *ad, int ignore_label)
                 t |= VT_BT_ARRAY;
             /* get attributes from typedef */
             sym_to_attr(ad, s);
+            if (s->a.aligned)
+                ad->typedef_aligned = s->a.aligned;
             typespec_found = 1;
             st = bt = -2;
             break;
@@ -5427,9 +5429,16 @@ check:
 
         if ((type->t & VT_BTYPE) == VT_FUNC)
             tcc_error("declaration of an array of functions");
-        if ((type->t & VT_BTYPE) == VT_VOID
-            || type_size(type, &align) < 0)
-            tcc_error("declaration of an array of incomplete type elements");
+        {
+            int elem_sz = type_size(type, &align);
+            if ((type->t & VT_BTYPE) == VT_VOID || elem_sz < 0)
+                tcc_error("declaration of an array of incomplete type elements");
+            if (ad->typedef_aligned && !(type->t & VT_ARRAY_MASK) && (type->t & VT_BTYPE) != VT_PTR) {
+                int ta = 1 << (ad->typedef_aligned - 1);
+                if (elem_sz > 0 && ta > elem_sz)
+                    tcc_error("alignment of array elements is greater than element size");
+            }
+        }
 
         t1 |= type->t & VT_VLA;
 
