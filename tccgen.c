@@ -2955,6 +2955,42 @@ static CType *composite_array_bounds(CType *ret, CType *a, CType *b)
 
 /* Check if OP1 and OP2 can be "combined" with operation OP, the combined
    type is stored in DEST if non-null (except for pointer plus/minus) . */
+static int ralign_encode(int eff_align, int nat_align)
+{
+    if (eff_align <= 0 || eff_align >= nat_align)
+        return 0;
+    if (eff_align == 1)
+        return VT_RALIGN_1;
+    if (eff_align == 2)
+        return VT_RALIGN_2;
+    if (eff_align == 4)
+        return VT_RALIGN_4;
+    return 0;
+}
+
+static int ralign_merge(int t1, int t2)
+{
+    int c1 = VT_RALIGN_CODE(t1);
+    int c2 = VT_RALIGN_CODE(t2);
+    int c;
+    if (!c1)
+        c = c2;
+    else if (!c2)
+        c = c1;
+    else
+        c = (c1 < c2) ? c1 : c2;
+    return c << VT_RALIGN_SHIFT;
+}
+
+static int type_ralign(CType *type)
+{
+    while (type->t & VT_ARRAY_MASK)
+        type = pointed_type(type);
+    return type->t & VT_RALIGN_MASK;
+}
+
+static void set_type_ralign(CType *type, int ralign_bits);
+
 static int combine_types(CType *dest, SValue *op1, SValue *op2, int op)
 {
     CType *type1, *type2, type;
@@ -3013,9 +3049,10 @@ static int combine_types(CType *dest, SValue *op1, SValue *op2, int op)
                      : "pointer type mismatch in comparison('%s' and '%s')");
             }
             if (op == '?') {
-                CType *pt, ct; int quals;
+                CType *pt, ct; int quals, ra;
 
                 quals = type_qualifiers(pt1) | type_qualifiers(pt2);
+                ra = ralign_merge(type_ralign(pt1), type_ralign(pt2));
                 type = *((pbt1 == VT_VOID) ? type1 : type2);
 
                 if (compatible)
@@ -3026,6 +3063,8 @@ static int combine_types(CType *dest, SValue *op1, SValue *op2, int op)
                 }
                 if (quals & ~type_qualifiers(pt))
                     parse_btype_qualify(pt, quals);
+                if (ra && ra != type_ralign(pt))
+                    set_type_ralign(pt, ra);
 
                 if (pt->t != type.ref->type.t
                  || pt->ref != type.ref->type.ref)
@@ -3558,32 +3597,6 @@ done:
 }
 
 /* return type size as known at compile time. Put alignment at 'a' */
-static int ralign_encode(int eff_align, int nat_align)
-{
-    if (eff_align <= 0 || eff_align >= nat_align)
-        return 0;
-    if (eff_align == 1)
-        return VT_RALIGN_1;
-    if (eff_align == 2)
-        return VT_RALIGN_2;
-    if (eff_align == 4)
-        return VT_RALIGN_4;
-    return 0;
-}
-
-static int ralign_merge(int t1, int t2)
-{
-    int c1 = VT_RALIGN_CODE(t1);
-    int c2 = VT_RALIGN_CODE(t2);
-    int c;
-    if (!c1)
-        c = c2;
-    else if (!c2)
-        c = c1;
-    else
-        c = (c1 < c2) ? c1 : c2;
-    return c << VT_RALIGN_SHIFT;
-}
 
 ST_FUNC int type_size(CType *type, int *a)
 {
@@ -3776,6 +3789,8 @@ static void verify_assign_cast(CType *dt)
         for (qualwarn = lvl = 0;; ++lvl) {
             if ((type2->t & ~type1->t) & VT_QUAL)
                 qualwarn = 1;
+            if (lvl > 0 && VT_RALIGN_CODE(type1->t) != VT_RALIGN_CODE(type2->t))
+                tcc_error("assignment discards alignment from nested pointer target type");
             dbt = type1->t & (VT_BTYPE|VT_LONG);
             sbt = type2->t & (VT_BTYPE|VT_LONG);
             if (dbt != VT_PTR || sbt != VT_PTR)

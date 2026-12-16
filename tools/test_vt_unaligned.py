@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
-"""Compile-time alignment-check and PCCIR codegen tests for VT_RALIGN_* / __unaligned."""
+"""Compile-time alignment-check, _Alignof, and PCCIR codegen tests for VT_RALIGN_* / __unaligned."""
 
-import os
 import subprocess
 import sys
 import tempfile
@@ -14,20 +13,51 @@ import elf_ir  # noqa: E402
 PCCIR_TCC = ROOT / "pccir-tcc"
 
 PREAMBLE = """
+#include <stdalign.h>
+
 typedef int __attribute__((aligned(1))) int_u;
 typedef int __attribute__((aligned(2))) int_a2;
 typedef long long __attribute__((aligned(4))) ll_a4;
 
 #pragma pack(push, 1)
-struct P1 { char a; int b; long long c; int arr[3]; };
+struct P1 {
+    char a;
+    int b;
+    long long c;
+    double d;
+    float f;
+    void *ptr;
+    int arr[3];
+};
 #pragma pack(pop)
 
 #pragma pack(push, 2)
-struct P2 { char a; int b; long long c; };
+struct P2 {
+    char a;
+    unsigned short u16;
+    int b;
+    long long c;
+};
+struct P2Z {
+    int a;
+    char b;
+};
+union U2 {
+    char c[6];
+    int i;
+};
 #pragma pack(pop)
 
 #pragma pack(push, 4)
-struct P4 { int a; long long b; };
+struct P4 {
+    int a;
+    float f;
+    long long b;
+};
+struct P4Z {
+    long long a;
+    int b;
+};
 #pragma pack(pop)
 
 struct __attribute__((packed)) AttrP {
@@ -35,27 +65,81 @@ struct __attribute__((packed)) AttrP {
     int __attribute__((aligned(4))) b;
 };
 
+struct NormFP {
+    char a;
+    int __attribute__((packed)) b;
+    int c;
+};
+
 struct Inner { int x; int y; };
 #pragma pack(push, 1)
 struct Outer { char c; struct Inner in; };
 #pragma pack(pop)
+
+struct P1 g_p1;
+struct P2 g_p2;
+int g_norm;
+int __unaligned *g_u;
 """
 
 MUST_FAIL = [
     ("pack1_to_int_ptr", "void f(struct P1 *s) { int *p = &s->b; (void)p; }"),
     ("pack1_to_int_a2_ptr", "void f(struct P1 *s) { int_a2 *p = &s->b; (void)p; }"),
     ("pack2_to_int_ptr", "void f(struct P2 *s) { int *p = &s->b; (void)p; }"),
+    ("pack2_zero_offset_int_ptr", "void f(struct P2Z *s) { int *p = &s->a; (void)p; }"),
+    ("pack2_ll_to_ll_a4_ptr", "void f(struct P2 *s) { ll_a4 *p = &s->c; (void)p; }"),
     ("pack4_to_ll_ptr", "void f(struct P4 *s) { long long *p = &s->b; (void)p; }"),
+    ("pack4_zero_offset_ll_ptr", "void f(struct P4Z *s) { long long *p = &s->a; (void)p; }"),
+    ("pack1_double_to_double_ptr", "void f(struct P1 *s) { double *p = &s->d; (void)p; }"),
+    ("pack1_float_to_float_ptr", "void f(struct P1 *s) { float *p = &s->f; (void)p; }"),
+    ("pack1_ptr_field_to_pp", "void f(struct P1 *s) { void **pp = &s->ptr; (void)pp; }"),
+    ("pack2_union_int_ptr", "void f(union U2 *u) { int *p = &u->i; (void)p; }"),
+    ("normal_struct_field_packed", "void f(struct NormFP *s) { int *p = &s->b; (void)p; }"),
     ("kw_unaligned_to_int_ptr", "void f(int __unaligned *u) { int *p = u; (void)p; }"),
     ("typedef_u_to_int_ptr", "void f(int_u *u) { int *p = u; (void)p; }"),
+    ("const_does_not_mask_ralign", "void f(struct P1 *s) { const int *p = &s->b; (void)p; }"),
+    ("volatile_does_not_mask_ralign", "void f(struct P1 *s) { volatile int *p = &s->b; (void)p; }"),
     ("pack1_array_decay_to_int_ptr", "void f(struct P1 *s) { int *p = s->arr; (void)p; }"),
     ("pack1_nested_struct_to_ptr", "void f(struct Outer *o) { struct Inner *p = &o->in; (void)p; }"),
+    ("pack1_nested_dot_field_to_ptr", "void f(struct Outer *o) { int *p = &o->in.x; (void)p; }"),
+    ("unaligned_struct_arrow_field_to_ptr", "void f(struct Inner __unaligned *pin) { int *p = &pin->x; (void)p; }"),
     ("pack1_arg_to_int_ptr", "void g(int *p); void f(struct P1 *s) { g(&s->b); }"),
     ("pack1_return_int_ptr", "int *f(struct P1 *s) { return &s->b; }"),
+    ("static_init_to_int_ptr", "static int *gp = &g_p1.b;"),
+    ("ternary_norm_then_pack1_to_int_ptr", "int *f(int c) { return c ? &g_norm : &g_p1.b; }"),
+    ("ternary_pack1_then_norm_to_int_ptr", "int *f(int c) { return c ? &g_p1.b : &g_norm; }"),
+    ("multilevel_unaligned_to_aligned_pp", "void f(int __unaligned **pp) { int **q = pp; (void)q; }"),
+    ("multilevel_aligned_to_unaligned_pp", "void f(int **pp) { int __unaligned **q = pp; (void)q; }"),
     ("ralign_merge_1_and_2_to_2", "void f(__unaligned int_a2 *m) { int_a2 *p = m; (void)p; }"),
+    ("typeof_preserves_ralign", "void f(struct P1 *s) { __typeof__(s->b) *p = &s->b; int *q = p; (void)q; }"),
 ]
 
 MUST_PASS = [
+    ("pack2_uint16_not_tainted", """
+        void f(struct P2 *s) {
+            unsigned short *ps = &s->u16;
+            (void)ps;
+        }
+    """),
+    ("pack4_int_and_float_not_tainted", """
+        void f(struct P4 *s) {
+            int *pi = &s->a;
+            float *pf = &s->f;
+            (void)pi; (void)pf;
+        }
+    """),
+    ("pack1_char_not_tainted", """
+        void f(struct P1 *s) {
+            char *pc = &s->a;
+            (void)pc;
+        }
+    """),
+    ("normal_struct_nonpacked_field_ok", """
+        void f(struct NormFP *s) {
+            int *pc = &s->c;
+            (void)pc;
+        }
+    """),
     ("pack2_to_int_a2_and_u_and_void", """
         void f(struct P2 *s) {
             int_a2 *p1 = &s->b;
@@ -79,6 +163,23 @@ MUST_PASS = [
             (void)p;
         }
     """),
+    ("const_volatile_unaligned_ok", """
+        void f(struct P1 *s) {
+            const int __unaligned *p1 = &s->b;
+            volatile int __unaligned *p2 = &s->b;
+            (void)p1; (void)p2;
+        }
+    """),
+    ("pack1_ptr_field_unaligned_pp_ok", """
+        void f(struct P1 *s) {
+            void * __unaligned *pp = &s->ptr;
+            (void)pp;
+        }
+    """),
+    ("ternary_to_unaligned_both_orders", """
+        int __unaligned *f1(int c) { return c ? &g_norm : &g_p1.b; }
+        int __unaligned *f2(int c) { return c ? &g_p1.b : &g_norm; }
+    """),
     ("normal_to_unaligned_and_explicit_cast", """
         void f(int *n, struct P1 *s) {
             int __unaligned *u1 = n;
@@ -91,6 +192,39 @@ MUST_PASS = [
     ("unaligned_ptr_qualifier_after_star", """
         void f(int * __unaligned p) { (void)p; }
     """),
+    ("alignof_static_asserts", """
+        _Static_assert(_Alignof(int) == 4, "_Alignof int");
+        _Static_assert(alignof(int) == 4, "alignof int");
+        _Static_assert(_Alignof(int_u) == 1, "int_u");
+        _Static_assert(_Alignof(int_a2) == 2, "int_a2");
+        _Static_assert(_Alignof(ll_a4) == 4, "ll_a4");
+        _Static_assert(_Alignof(int __unaligned) == 1, "kw");
+        _Static_assert(_Alignof(struct P1) == 1, "P1");
+        _Static_assert(_Alignof(struct P2) == 2, "P2");
+        _Static_assert(_Alignof(struct P4) == 4, "P4");
+        _Static_assert(__alignof__(g_p2.u16) == 2, "p2.u16");
+        _Static_assert(__alignof__(g_p2.b) == 2, "p2.b");
+        _Static_assert(__alignof__(g_p2.c) == 2, "p2.c");
+        _Static_assert(__alignof__(*g_u) == 1, "*g_u");
+    """),
+]
+
+IR_CHECKS = [
+    (
+        "ir_kw_unaligned_vs_aligned",
+        "int rd_u(int __unaligned *p) { return *p; }\nvoid wr_u(int __unaligned *p, int v) { *p = v; }",
+        "int rd_a(int *p) { return *p; }\nvoid wr_a(int *p, int v) { *p = v; }",
+    ),
+    (
+        "ir_pack2_int_vs_u16",
+        "int rd_b(struct P2 *s) { return s->b; }\nvoid wr_b(struct P2 *s, int v) { s->b = v; }",
+        "unsigned short rd_u16(struct P2 *s) { return s->u16; }\nvoid wr_u16(struct P2 *s, unsigned short v) { s->u16 = v; }",
+    ),
+    (
+        "ir_pack4_ll_vs_int",
+        "long long rd_ll(struct P4 *s) { return s->b; }\nvoid wr_ll(struct P4 *s, long long v) { s->b = v; }",
+        "int rd_i(struct P4 *s) { return s->a; }\nvoid wr_i(struct P4 *s, int v) { s->a = v; }",
+    ),
 ]
 
 
@@ -103,6 +237,11 @@ def compile_snippet(work: Path, name: str, body: str):
         capture_output=True, text=True, timeout=10,
     )
     return r, obj
+
+
+def count_stasg(obj: Path) -> int:
+    _, ir = elf_ir.decode_elf_file(str(obj))
+    return sum(1 for ln in ir.splitlines() if ln.startswith('" 50 '))
 
 
 def main() -> int:
@@ -128,28 +267,20 @@ def main() -> int:
             else:
                 passed += 1
 
-        # Verify unaligned PCCIR load/store uses OP_STASG (opcode 50) while aligned does not
-        r, obj = compile_snippet(work, "ir_check_u", """
-            int rd_u(int __unaligned *p) { return *p; }
-            void wr_u(int __unaligned *p, int v) { *p = v; }
-        """)
-        r2, obj2 = compile_snippet(work, "ir_check_a", """
-            int rd_a(int *p) { return *p; }
-            void wr_a(int *p, int v) { *p = v; }
-        """)
-        if r.returncode != 0 or r2.returncode != 0:
-            failed.append(("ir_check", f"compile failed: {r.stderr.strip()} {r2.stderr.strip()}"))
-        else:
-            _, ir_u = elf_ir.decode_elf_file(str(obj))
-            _, ir_a = elf_ir.decode_elf_file(str(obj2))
-            u_cnt = sum(1 for ln in ir_u.splitlines() if ln.startswith('" 50 '))
-            a_cnt = sum(1 for ln in ir_a.splitlines() if ln.startswith('" 50 '))
+        for name, unal_src, al_src in IR_CHECKS:
+            r1, obj1 = compile_snippet(work, f"{name}_u", unal_src)
+            r2, obj2 = compile_snippet(work, f"{name}_a", al_src)
+            if r1.returncode != 0 or r2.returncode != 0:
+                failed.append((name, f"compile failed: {r1.stderr.strip()} {r2.stderr.strip()}"))
+                continue
+            u_cnt = count_stasg(obj1)
+            a_cnt = count_stasg(obj2)
             if u_cnt < 2 or a_cnt != 0:
-                failed.append(("ir_check", f"expected >=2 OP_STASG(50) for unaligned and 0 for aligned, got u={u_cnt} a={a_cnt}"))
+                failed.append((name, f"expected >=2 OP_STASG(50) for unaligned and 0 for aligned, got u={u_cnt} a={a_cnt}"))
             else:
                 passed += 1
 
-    total = len(MUST_FAIL) + len(MUST_PASS) + 1
+    total = len(MUST_FAIL) + len(MUST_PASS) + len(IR_CHECKS)
     print(f"test_vt_unaligned: {passed}/{total} PASS")
     for name, msg in failed:
         print(f"  FAIL {name}: {msg}")
