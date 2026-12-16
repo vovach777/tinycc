@@ -48,5 +48,8 @@ libpy_c.so: astir-tcc tools/gen_libpy_c.py
 test: pccir-tcc astir-tcc
 	$(PYTHON) tools/test_elf_ir.py
 
+test-tests2: pccir-tcc
+	$(PYTHON) tools/test_tests2.py
+
 clean:
 	rm -f pccir-tcc astir-tcc libpy.so libpy_c.so config.h tccdefs_.h

@@ -1,0 +1,13 @@
+PackBasic: sz=30 a=0 b=1 c=5 d=6 e=14 p=22
+PackFieldAlign: sz=25 a=0 b=1 c=5 d=6 e=14 f=15 g=23
+Pack2Mixed: sz=18 a=0 b=2 c=6 d=8 e=16
+AttrPackedWithFieldAlign: sz=32 a=0 b=4 c=8 d=16 e=24
+NormalWithFieldPacked: sz=32 a=0 b=1 c=5 d=6 e=14 f=16
+OuterNormal: sz=32 head=0 in=1 tail=16
+OuterPacked: sz=31 head=0 in=1 pfa=6
+pb: A -42 Z 1122334455667788 -12.25 1
+hp: X 999999 Y -1234567890123 Z 6.75 -321
+g_pfa: G 123456 H -9876543210 I 3.50 777
+s1: a 111 b 22222222222 c
+s2: x -333 y -44444444444 z 555
+op: 1 2 12345678 Q 555 8888888888 1.25
