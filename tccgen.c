@@ -3333,9 +3333,8 @@ static void gen_cast(CType *type)
 {
     int sbt, dbt, sf, df, c;
     int dbt_bt, sbt_bt, ds, ss, bits, trunc;
-#ifdef TCC_TARGET_PCCIR
     CType orig_src_type = vtop->type;
-#endif
+    int orig_is_null = is_null_pointer(vtop);
 
     /* special delayed cast for char/short */
     if (vtop->r & VT_MUSTCAST)
@@ -3594,6 +3593,19 @@ done:
 #endif
     vtop->type = *type;
     vtop->type.t &= ~ ( VT_QUAL | VT_RALIGN_MASK | VT_ARRAY | VT_TLS );
+    if (!orig_is_null && (type->t & VT_BTYPE) == VT_PTR
+        && is_integer_btype(orig_src_type.t & VT_BTYPE)) {
+        CType *dpt = pointed_type(&vtop->type);
+        int dpt_bt = dpt->t & VT_BTYPE;
+        if (dpt_bt != VT_VOID && dpt_bt != VT_FUNC) {
+            int da = 1;
+            if (type_size(dpt, &da) >= 0 && da > 1) {
+                CType npt = *dpt;
+                set_type_ralign(&npt, VT_RALIGN_1);
+                vtop->type.ref = sym_push(SYM_FIELD, &npt, 0, vtop->type.ref->c);
+            }
+        }
+    }
 }
 
 /* return type size as known at compile time. Put alignment at 'a' */

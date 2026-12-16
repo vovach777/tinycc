@@ -117,6 +117,10 @@ MUST_FAIL = [
     ("explicit_cast_to_a2_still_fails_int", "void f(struct P1 *s) { int *q = (int_a2 *)&s->b; (void)q; }"),
     ("cast_strip_const_keeps_unaligned", "void f(const int __unaligned *cu) { int *q = (int __unaligned *)cu; (void)q; }"),
     ("cast_raw_to_unaligned_struct_field_fail", "void f(unsigned char *raw) { int *p = &((struct Inner __unaligned *)(raw + 1))->y; (void)p; }"),
+    ("int_cast_to_int_ptr_fail", "void f(long addr) { int *p = (int *)addr; (void)p; }"),
+    ("int32_cast_to_int_ptr_fail", "void f(int addr) { int *p = (int *)addr; (void)p; }"),
+    ("int_cast_to_a2_ptr_fail", "void f(long addr) { int_a2 *p = (int_a2 *)addr; (void)p; }"),
+    ("int_const_nonzero_cast_to_int_ptr_fail", "void f(void) { int *p = (int *)0x1004; (void)p; }"),
 ]
 
 MUST_PASS = [
@@ -246,6 +250,24 @@ MUST_PASS = [
             return ((struct Inner __unaligned *)(raw + 1))->y;
         }
     """),
+    ("int_cast_null_to_int_ptr_ok", """
+        void f(void) {
+            int *p1 = (int *)0;
+            int *p2 = 0;
+            (void)p1; (void)p2;
+        }
+    """),
+    ("int_cast_to_unaligned_void_char_ok", """
+        void f(long addr) {
+            int __unaligned *u1 = (int *)addr;
+            int __unaligned *u2 = (int __unaligned *)addr;
+            int_u *u3 = (int *)addr;
+            void *vp = (void *)addr;
+            char *cp = (char *)addr;
+            int *via_void = (int *)(void *)addr;
+            (void)u1; (void)u2; (void)u3; (void)vp; (void)cp; (void)via_void;
+        }
+    """),
 ]
 
 IR_CHECKS = [
@@ -278,6 +300,11 @@ IR_CHECKS = [
         "ir_raw_cast_unaligned_struct",
         "int rd_s(unsigned char *raw) { return ((struct Inner __unaligned *)(raw + 1))->y; }\nvoid wr_s(unsigned char *raw, int v) { ((struct Inner __unaligned *)(raw + 1))->y = v; }",
         "int rd_sa(struct Inner *p) { return p->y; }\nvoid wr_sa(struct Inner *p, int v) { p->y = v; }",
+    ),
+    (
+        "ir_int_cast_to_unaligned_ptr",
+        "int rd_i(long a) { int __unaligned *p = (int *)a; return *p; }\nvoid wr_i(long a, int v) { int __unaligned *p = (int *)a; *p = v; }",
+        "int rd_a(int *p) { return *p; }\nvoid wr_a(int *p, int v) { *p = v; }",
     ),
 ]
 
