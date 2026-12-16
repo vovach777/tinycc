@@ -3334,7 +3334,8 @@ static void gen_cast(CType *type)
     int sbt, dbt, sf, df, c;
     int dbt_bt, sbt_bt, ds, ss, bits, trunc;
     CType orig_src_type = vtop->type;
-    int orig_is_null = is_null_pointer(vtop);
+    int orig_is_const = ((vtop->r & (VT_VALMASK | VT_LVAL | VT_SYM)) == VT_CONST);
+    uint64_t orig_const_val = orig_is_const ? (uint64_t)vtop->c.i : 0;
 
     /* special delayed cast for char/short */
     if (vtop->r & VT_MUSTCAST)
@@ -3581,6 +3582,13 @@ done:
                         if (type_size(spt, &salign) < 0)
                             salign = 1;
                     }
+                } else if (orig_is_const && is_integer_btype(orig_src_type.t & VT_BTYPE)) {
+                    if (orig_const_val == 0)
+                        salign = dalign;
+                    else {
+                        uint64_t lsb = orig_const_val & (0ULL - orig_const_val);
+                        salign = (lsb >= (uint64_t)dalign) ? dalign : (int)lsb;
+                    }
                 }
                 if (salign < dalign) {
                     if (vtop->r & VT_LVAL)
@@ -3593,16 +3601,30 @@ done:
 #endif
     vtop->type = *type;
     vtop->type.t &= ~ ( VT_QUAL | VT_RALIGN_MASK | VT_ARRAY | VT_TLS );
-    if (!orig_is_null && (type->t & VT_BTYPE) == VT_PTR
+    if ((type->t & VT_BTYPE) == VT_PTR
         && is_integer_btype(orig_src_type.t & VT_BTYPE)) {
         CType *dpt = pointed_type(&vtop->type);
         int dpt_bt = dpt->t & VT_BTYPE;
         if (dpt_bt != VT_VOID && dpt_bt != VT_FUNC) {
             int da = 1;
             if (type_size(dpt, &da) >= 0 && da > 1) {
-                CType npt = *dpt;
-                set_type_ralign(&npt, VT_RALIGN_1);
-                vtop->type.ref = sym_push(SYM_FIELD, &npt, 0, vtop->type.ref->c);
+                int eff_a = 1;
+                if (orig_is_const) {
+                    if (orig_const_val == 0)
+                        eff_a = da;
+                    else {
+                        uint64_t lsb = orig_const_val & (0ULL - orig_const_val);
+                        eff_a = (lsb >= (uint64_t)da) ? da : (int)lsb;
+                    }
+                }
+                if (eff_a < da) {
+                    int rb = ralign_encode(eff_a, da);
+                    if (rb) {
+                        CType npt = *dpt;
+                        set_type_ralign(&npt, rb);
+                        vtop->type.ref = sym_push(SYM_FIELD, &npt, 0, vtop->type.ref->c);
+                    }
+                }
             }
         }
     }

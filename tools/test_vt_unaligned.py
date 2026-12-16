@@ -120,7 +120,9 @@ MUST_FAIL = [
     ("int_cast_to_int_ptr_fail", "void f(long addr) { int *p = (int *)addr; (void)p; }"),
     ("int32_cast_to_int_ptr_fail", "void f(int addr) { int *p = (int *)addr; (void)p; }"),
     ("int_cast_to_a2_ptr_fail", "void f(long addr) { int_a2 *p = (int_a2 *)addr; (void)p; }"),
-    ("int_const_nonzero_cast_to_int_ptr_fail", "void f(void) { int *p = (int *)0x1004; (void)p; }"),
+    ("int_const_1001_cast_to_int_ptr_fail", "void f(void) { int *p = (int *)0x1001; (void)p; }"),
+    ("int_const_1002_cast_to_int_ptr_fail", "void f(void) { int *p = (int *)0x1002; (void)p; }"),
+    ("int_const_1004_cast_to_ll_ptr_fail", "void f(void) { long long *p = (long long *)0x1004; (void)p; }"),
 ]
 
 MUST_PASS = [
@@ -250,11 +252,15 @@ MUST_PASS = [
             return ((struct Inner __unaligned *)(raw + 1))->y;
         }
     """),
-    ("int_cast_null_to_int_ptr_ok", """
+    ("int_cast_const_aligned_multiples_ok", """
         void f(void) {
-            int *p1 = (int *)0;
-            int *p2 = 0;
-            (void)p1; (void)p2;
+            int *p0 = (int *)0;
+            int *p0b = 0;
+            int *p4 = (int *)0x1004;
+            int_a2 *p2 = (int *)0x1002;
+            long long *p8 = (long long *)0x1008;
+            ll_a4 *p8_4 = (long long *)0x1004;
+            (void)p0; (void)p0b; (void)p4; (void)p2; (void)p8; (void)p8_4;
         }
     """),
     ("int_cast_to_unaligned_void_char_ok", """
@@ -305,6 +311,11 @@ IR_CHECKS = [
         "ir_int_cast_to_unaligned_ptr",
         "int rd_i(long a) { int __unaligned *p = (int *)a; return *p; }\nvoid wr_i(long a, int v) { int __unaligned *p = (int *)a; *p = v; }",
         "int rd_a(int *p) { return *p; }\nvoid wr_a(int *p, int v) { *p = v; }",
+    ),
+    (
+        "ir_const_mmio_unaligned_vs_aligned",
+        "int rd_u(void) { return *(int *)0x1002; }\nvoid wr_u(int v) { *(int *)0x1002 = v; }",
+        "int rd_a(void) { return *(int *)0x1004; }\nvoid wr_a(int v) { *(int *)0x1004 = v; }",
     ),
 ]
 
