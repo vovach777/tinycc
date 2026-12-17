@@ -158,6 +158,8 @@ static int cur_func_ret_ty;
 static int cur_func_is_void;
 static StrBuf cur_func_stargs;
 static int func_va_off;
+static char pccir_last_dbg_file[1024];
+static int pccir_last_dbg_line = -1;
 
 /* Special cmp_r sentinel for comparing against constant 0 */
 #define CMP_REG_ZERO 31
@@ -1235,6 +1237,13 @@ ST_FUNC void gfunc_prolog(Sym *func_sym)
     func_start_ind = ind;
     next_extra_temp = 64;
     sb_reset(&cur_func_stargs);
+    pccir_last_dbg_file[0] = '\0';
+    pccir_last_dbg_line = -1;
+    if (tcc_state && tcc_state->do_debug && file && file->filename[0] && file->line_num > 0) {
+        sb_printf(&cur_func_stargs, "$ @fline %d %s\n", file->line_num, file->filename);
+        snprintf(pccir_last_dbg_file, sizeof(pccir_last_dbg_file), "%s", file->filename);
+        pccir_last_dbg_line = file->line_num;
+    }
 
     /* Assign parameter offsets matching cc2.python.c layout and emit touch loads
      * so cc2.python.c sees all parameters (including unused ones). */
@@ -1275,6 +1284,23 @@ ST_FUNC void gfunc_prolog(Sym *func_sym)
     } else {
         func_va_off = 0;
     }
+    tcc_free(sb.data);
+}
+
+ST_FUNC void tcc_debug_line(TCCState *s1)
+{
+    StrBuf sb = {0};
+    if (!s1 || !s1->do_debug || nocode_wanted || !cur_func_name[0])
+        return;
+    if (!file || !file->filename[0] || file->line_num <= 0)
+        return;
+    if (file->line_num == pccir_last_dbg_line &&
+        strcmp(file->filename, pccir_last_dbg_file) == 0)
+        return;
+    pccir_last_dbg_line = file->line_num;
+    snprintf(pccir_last_dbg_file, sizeof(pccir_last_dbg_file), "%s", file->filename);
+    sb_printf(&sb, "$ @line %d %s\n", file->line_num, file->filename);
+    ir_emit_raw(sb.data);
     tcc_free(sb.data);
 }
 
@@ -1336,6 +1362,9 @@ ST_FUNC void gfunc_epilog(void)
     sb_printf(&func_ir_out, "%% %d %d %d %d %s\n",
               autos, ret_lbl, next_extra_temp, next_pcc_label, cur_func_name);
 
+    cur_func_name[0] = '\0';
+    pccir_last_dbg_file[0] = '\0';
+    pccir_last_dbg_line = -1;
     /* Advance ind by 1 so next function starts on a fresh slot */
     ind++;
 }

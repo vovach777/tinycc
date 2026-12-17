@@ -62,7 +62,7 @@ ST_FUNC void tcc_debug_end(TCCState *s1) { (void)s1; }
 ST_FUNC void tcc_debug_bincl(TCCState *s1) { (void)s1; }
 ST_FUNC void tcc_debug_eincl(TCCState *s1) { (void)s1; }
 ST_FUNC void tcc_debug_newfile(TCCState *s1) { (void)s1; }
-ST_FUNC void tcc_debug_line(TCCState *s1) { (void)s1; }
+/* tcc_debug_line implemented in pccir-gen.c */
 ST_FUNC void tcc_add_debug_info(TCCState *s1, Sym *s, Sym *e) { (void)s1; (void)s; (void)e; }
 ST_FUNC void tcc_debug_funcstart(TCCState *s1, Sym *sym) { (void)s1; (void)sym; }
 ST_FUNC void tcc_debug_prolog_epilog(TCCState *s1, int value) { (void)s1; (void)value; }

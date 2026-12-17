@@ -228,7 +228,7 @@ class ElfLoader:
 
         mod_ns: Dict[str, Any] = dict(self.ns)
         before_keys = set(mod_ns.keys())
-        code_obj = compile(pycode.decode("utf-8"), real, "exec")
+        code_obj = crt0.compile_c_py(pycode.decode("utf-8"), real)
         exec(code_obj, mod_ns)
 
         # Run optional module constructor

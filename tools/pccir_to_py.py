@@ -575,6 +575,8 @@ class FuncIR:
     laddrs: List[Tuple[int, int]] = field(default_factory=list)
     has_vararg: bool = False
     va_off: int = 0
+    src_file: Optional[str] = None
+    src_line: int = 0
 
 
 # ---------- Parsers ----------
@@ -881,6 +883,15 @@ class PccirMaterializer:
                         cur_fn.va_off = int(toks[2])
                     elif toks and toks[0] == "@laddr" and len(toks) >= 4 and toks[1] == cur_fn.name:
                         cur_fn.laddrs.append((int(toks[2]), int(toks[3])))
+                    elif toks and toks[0] == "@fline":
+                        parts = ln[2:].strip().split(None, 2)
+                        if len(parts) == 3:
+                            cur_fn.src_line = int(parts[1])
+                            cur_fn.src_file = parts[2]
+                    elif toks and toks[0] == "@line":
+                        parts = ln[2:].strip().split(None, 2)
+                        if len(parts) == 3:
+                            cur_fn.items.append(("line", (parts[2], int(parts[1]))))
                 parser.pos += 1
                 continue
 
@@ -1592,7 +1603,11 @@ class PccirMaterializer:
         sig_params = [f"p{off}=0" for off in self.poff]
         if fn.has_vararg:
             sig_params.append("*_va")
-        out.append(f"\ndef {fn.name}({', '.join(sig_params)}):")
+        if fn.src_file:
+            out.append(f"\n#@line {fn.src_file}:{fn.src_line}")
+            out.append(f"def {fn.name}({', '.join(sig_params)}):")
+        else:
+            out.append(f"\ndef {fn.name}({', '.join(sig_params)}):")
 
         has_sj = any(kind == "stmt" and match_setjmp_stmt(obj) is not None for kind, obj in fn.items)
         if (hasframe and not heapframe) or has_sj:
@@ -1658,13 +1673,15 @@ class PccirMaterializer:
         has_branch = any(kind == "stmt" and obj.op in (OP_GOTO, OP_CBRANCH) for kind, obj in fn.items)
         if not (has_branch or has_sj):
             for kind, obj in fn.items:
-                if kind == "stmt":
+                if kind == "line":
+                    out.append(f"{fp}#@line {obj[0]}:{obj[1]}")
+                elif kind == "stmt":
                     self._emit_stmt(obj, fp, out)
             out.append(f"{fp}return a0")
         else:
-            blocks: List[Tuple[int, List[Node]]] = []
+            blocks: List[Tuple[int, List[Tuple[str, object]]]] = []
             cur_lbl = fn.entry_lbl
-            cur_stmts: List[Node] = []
+            cur_stmts: List[Tuple[str, object]] = []
             started = False
             sj_id = 0
             sj_lhs_list: List[Tuple[int, Optional[Node]]] = []
@@ -1678,25 +1695,25 @@ class PccirMaterializer:
                     started = True
                 else:
                     started = True
-                    cur_stmts.append(obj)
+                    cur_stmts.append((kind, obj))
             if started:
                 blocks.append((cur_lbl, cur_stmts))
 
             if has_sj:
-                new_blocks: List[Tuple[int, List[Node]]] = []
+                new_blocks: List[Tuple[int, List[Tuple[str, object]]]] = []
                 next_synth = 900000
                 for lbl, stmts in blocks:
-                    part: List[Node] = []
+                    part: List[Tuple[str, object]] = []
                     cur_b_lbl = lbl
-                    for st in stmts:
-                        if match_setjmp_stmt(st) is not None:
-                            part.append(st)
+                    for st_kind, st in stmts:
+                        if st_kind == "stmt" and match_setjmp_stmt(st) is not None:
+                            part.append((st_kind, st))
                             new_blocks.append((cur_b_lbl, part))
                             next_synth += 1
                             cur_b_lbl = next_synth
                             part = []
                         else:
-                            part.append(st)
+                            part.append((st_kind, st))
                     new_blocks.append((cur_b_lbl, part))
                 blocks = new_blocks
 
@@ -1718,11 +1735,18 @@ class PccirMaterializer:
                 next_lbl = blocks[bi + 1][0] if bi + 1 < len(blocks) else None
                 terminated = False
 
-                if lbl == fn.ret_lbl and not stmts:
+                has_block_stmt = any(k == "stmt" for k, _ in stmts)
+                if lbl == fn.ret_lbl and not has_block_stmt:
+                    for st_kind, st in stmts:
+                        if st_kind == "line":
+                            out.append(f"{sp}#@line {st[0]}:{st[1]}")
                     out.append(f"{sp}return a0")
                     terminated = True
                 else:
-                    for st in stmts:
+                    for st_kind, st in stmts:
+                        if st_kind == "line":
+                            out.append(f"{sp}#@line {st[0]}:{st[1]}")
+                            continue
                         m = match_setjmp_stmt(st) if has_sj else None
                         if m is not None:
                             lhs, buf_node = m
@@ -1852,6 +1876,25 @@ def materialize_file(path: str, abi: Optional[AbiSpec] = None) -> str:
     if raw[:4] == b"\x7fELF":
         return materialize_elf(raw, abi=abi)
     return materialize_pccir(raw.decode("utf-8"), abi=abi)
+
+
+def exec_module(
+    py_src: str,
+    default_filename: str = "<pccir>",
+    ns: Optional[Dict[str, object]] = None,
+) -> Dict[str, object]:
+    """Compile and execute materialized Python with C `#@line` debug info."""
+    tools_dir = os.path.dirname(os.path.abspath(__file__))
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+    import crt0
+
+    mod_ns: Dict[str, object] = {"__name__": "__pccir_mod__"}
+    if ns:
+        mod_ns.update(ns)
+    code_obj = crt0.compile_c_py(py_src, default_filename)
+    exec(code_obj, mod_ns)
+    return mod_ns
 
 
 def main() -> None:

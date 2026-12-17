@@ -17,9 +17,11 @@ wraps/converts values to the target C type range at the store site.
 """
 from __future__ import annotations
 
+import ast as _ast
 import os as _os
 import re as _re
 import struct as _struct
+import types as _types
 from math import copysign as _copysign, inf as _inf, nan as _nan
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -760,6 +762,82 @@ def mem_mkargv(v: List[str]) -> Tuple[int, int]:
         M.wr_u_u64(arr + i * 8, p)
     M.wr_u_u64(arr + len(ps) * 8, 0)
     return len(ps), arr
+
+
+# ---------- C Debug Line Compilation (0 ns runtime overhead) ----------
+
+
+def compile_c_py(src: str, default_filename: str = "<c>") -> _types.CodeType:
+    """Compile materialized Python source honoring `#@line <file>:<line>` markers.
+
+    Fast path: if no `#@line ` marker is present, delegates directly to `compile()`.
+    When markers are present:
+      1. Sets every AST node's `lineno` / `end_lineno` to the active C line number.
+      2. Compiles the AST into a Python code object (populating `co_linetable`).
+      3. Recursively updates each function's `CodeType.co_filename` via `.replace()`
+         so functions from included headers report `<header.h>:<line>` while functions
+         from `.c` files report `<file.c>:<line>`.
+    """
+    if "#@line " not in src:
+        return compile(src, default_filename, "exec")
+
+    line_map: Dict[int, Tuple[str, int]] = {}
+    cur_file = default_filename
+    cur_line = 1
+    for py_lineno, raw_line in enumerate(src.splitlines(), 1):
+        stripped = raw_line.strip()
+        if stripped.startswith("#@line "):
+            payload = stripped[7:].strip()
+            if ":" in payload:
+                f_part, l_part = payload.rsplit(":", 1)
+                try:
+                    cur_line = int(l_part)
+                    if f_part:
+                        cur_file = f_part
+                except ValueError:
+                    pass
+        line_map[py_lineno] = (cur_file, cur_line)
+
+    tree = _ast.parse(src, filename=default_filename, mode="exec")
+    func_files: Dict[Tuple[str, int], str] = {}
+    func_files_by_name: Dict[str, str] = {}
+
+    for node in _ast.walk(tree):
+        orig_ln = getattr(node, "lineno", None)
+        if orig_ln is not None:
+            mapped_file, mapped_line = line_map.get(orig_ln, (default_filename, orig_ln))
+            if isinstance(node, (_ast.FunctionDef, _ast.AsyncFunctionDef)):
+                func_files[(node.name, mapped_line)] = mapped_file
+                func_files_by_name[node.name] = mapped_file
+            node.lineno = mapped_line
+            node.end_lineno = mapped_line
+
+    _ast.fix_missing_locations(tree)
+    code = compile(tree, default_filename, "exec")
+
+    def _patch_code(c: _types.CodeType, parent_file: str) -> _types.CodeType:
+        if c.co_name == "<module>":
+            fn_file = parent_file
+        else:
+            fn_file = func_files.get(
+                (c.co_name, c.co_firstlineno),
+                func_files_by_name.get(c.co_name, parent_file),
+            )
+        new_consts = []
+        changed = False
+        for item in c.co_consts:
+            if isinstance(item, _types.CodeType):
+                patched = _patch_code(item, fn_file)
+                if patched is not item:
+                    changed = True
+                new_consts.append(patched)
+            else:
+                new_consts.append(item)
+        if fn_file != c.co_filename or changed:
+            return c.replace(co_filename=fn_file, co_consts=tuple(new_consts))
+        return c
+
+    return _patch_code(code, default_filename)
 
 
 # ---------- Convenience alias for self-referencing inline templates ----------

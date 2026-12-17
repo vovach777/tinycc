@@ -241,6 +241,8 @@ static char *cmp_expr = NULL;
 static int cur_func_is_void = 0;
 static char cur_func_ret_ty[16];
 static char cur_func_name[256];
+static char astir_last_dbg_file[1024];
+static int astir_last_dbg_line = -1;
 static int tmp_seq = 0;
 
 static AStrBuf mod_out;
@@ -800,6 +802,14 @@ ST_FUNC void gfunc_prolog(Sym *func_sym)
     if (ind < 1)
         ind = 1;
 
+    astir_last_dbg_file[0] = '\0';
+    astir_last_dbg_line = -1;
+    if (tcc_state && tcc_state->do_debug && file && file->filename[0] && file->line_num > 0) {
+        asb_printf(&mod_out, "LINE %s:%d\n", file->filename, file->line_num);
+        snprintf(astir_last_dbg_file, sizeof(astir_last_dbg_file), "%s", file->filename);
+        astir_last_dbg_line = file->line_num;
+    }
+
     asb_printf(&mod_out, "FUNC %s (", cur_func_name);
     int first = 1;
     while ((sym = sym->next) != NULL) {
@@ -982,12 +992,29 @@ static void astir_lower_gotos(const char *body, int body_len, AStrBuf *out)
     tcc_free(lens);
 }
 
+ST_FUNC void tcc_debug_line(TCCState *s1)
+{
+    if (!s1 || !s1->do_debug || nocode_wanted || !cur_func_name[0])
+        return;
+    if (!file || !file->filename[0] || file->line_num <= 0)
+        return;
+    if (file->line_num == astir_last_dbg_line &&
+        strcmp(file->filename, astir_last_dbg_file) == 0)
+        return;
+    astir_last_dbg_line = file->line_num;
+    snprintf(astir_last_dbg_file, sizeof(astir_last_dbg_file), "%s", file->filename);
+    asb_printf(&func_body, "  LINE %s:%d\n", file->filename, file->line_num);
+}
+
 ST_FUNC void gfunc_epilog(void)
 {
     flush_pending_calls_except(-1);
     if (func_body.data && func_body.len > 0)
         astir_lower_gotos(func_body.data, func_body.len, &mod_out);
     asb_printf(&mod_out, "}\n\n");
+    cur_func_name[0] = '\0';
+    astir_last_dbg_file[0] = '\0';
+    astir_last_dbg_line = -1;
     clear_regs();
 }
 
@@ -1233,7 +1260,8 @@ enum {
     AIR_TRY_END    = 0x1a, /* (empty) */
     AIR_RAISE      = 0x1b, /* exc_name(uleb) -> raise <name>() */
     AIR_PY_TOP     = 0x1c, /* raw_py_line(uleb) -> top-level Python */
-    AIR_PY_STMT    = 0x1d  /* raw_py_line(uleb) -> indented Python stmt */
+    AIR_PY_STMT    = 0x1d, /* raw_py_line(uleb) -> indented Python stmt */
+    AIR_LINE       = 0x1e  /* file(uleb), line(uleb) -> #@line file:line */
 };
 
 static const char *air_mark_names[] = {
@@ -1340,6 +1368,18 @@ static void astir_encode_line(BinBuf *recs, BinStrTab *st, const char *line, int
         bb_u8(recs, AIR_PY_STMT);
         bb_uleb(recs, (unsigned long long)bst_intern_n(st, p + 7, len - 7));
         return;
+    } else if (len > 5 && memcmp(p, "LINE ", 5) == 0) {
+        const char *fs = p + 5;
+        const char *cl = end - 1;
+        while (cl > fs && *cl != ':')
+            cl--;
+        if (cl > fs && *cl == ':') {
+            unsigned long long lnum = (unsigned long long)strtoull(cl + 1, NULL, 10);
+            bb_u8(recs, AIR_LINE);
+            bb_uleb(recs, (unsigned long long)bst_intern_n(st, fs, (int)(cl - fs)));
+            bb_uleb(recs, lnum);
+            return;
+        }
     } else if (p[0] == '@') {
         int mid = air_find_mark_id(p + 1, len - 1);
         bb_u8(recs, AIR_MARK);
@@ -1790,6 +1830,14 @@ static void astir_materialize_to_pycode(TCCState *s1)
                 asb_append(cur_out, strtab[sidx], (int)strlen(strtab[sidx]));
                 asb_append(cur_out, "\n", 1);
                 if (!in_for_step && sp > 0) stk[sp - 1].has_body_stmt = 1;
+            } else if (tag == AIR_LINE) {
+                int fidx = (int)air_rd_uleb(air_sec->data, &p, end);
+                unsigned long long lnum = air_rd_uleb(air_sec->data, &p, end);
+                if (!in_for_step) {
+                    if (in_func)
+                        py_indent(cur_out, depth);
+                    asb_printf(cur_out, "#@line %s:%llu\n", strtab[fidx], lnum);
+                }
             }
         }
 
