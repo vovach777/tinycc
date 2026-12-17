@@ -130,7 +130,7 @@ def main() -> None:
         subprocess.check_call(["./astir-tcc", mix_o, mix_so, "-o", mix_elf])
         rc_mix = subprocess.call([sys.executable, "tools/elf_run.py", mix_elf])
         assert rc_mix == 80, f"MIX expected rc=80, got {rc_mix}"
-        print(f"PASS MIXED PY+C .so + FlatMemoryFabric: rc={rc_mix}")
+        print(f"PASS MIXED PY+C .so + LibPy FlatMemory: rc={rc_mix}")
 
         # 1c2. __asm__(python): top-level, basic, extended (%0/%[name]/%%), static inline & header macros
         asm_c = os.path.join(d, "test_asm.c")

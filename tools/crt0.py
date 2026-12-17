@@ -165,6 +165,21 @@ class _FallbackHeap:
     def free(self, ptr: int) -> None:
         self.blocks.pop(int(ptr), None)
 
+    def realloc(self, ptr: int, new_size: int) -> int:
+        ptr = int(ptr)
+        if ptr == 0:
+            return self.malloc(new_size)
+        if new_size <= 0:
+            self.free(ptr)
+            return 0
+        old_sz = self.blocks.get(ptr, 0)
+        if new_size <= old_sz:
+            return ptr
+        new_ptr = self.malloc(new_size)
+        self.mem.buf[new_ptr : new_ptr + old_sz] = self.mem.buf[ptr : ptr + old_sz]
+        self.free(ptr)
+        return new_ptr
+
 
 class _FallbackIO:
     def close_files(self) -> None:
@@ -183,7 +198,23 @@ _lrt = None
 _lc = None
 _lm = None
 try:
-    import libpy as _libpy  # type: ignore
+    try:
+        import libpy as _libpy  # type: ignore
+    except ImportError:
+        import sys as _sys
+        _here = _os.path.dirname(_os.path.abspath(__file__))
+        _cands = []
+        if _os.environ.get("LIBPY_ROOT"):
+            _cands.append(_os.path.abspath(_os.environ["LIBPY_ROOT"]))
+        _cands.extend([
+            _os.path.abspath(_os.path.join(_here, "..", "..", "libpy_repo")),
+            _os.path.abspath(_os.path.join(_here, "..", "..", "libpy")),
+        ])
+        for _c in _cands:
+            if _os.path.isdir(_os.path.join(_c, "libpy")) and _c not in _sys.path:
+                _sys.path.insert(0, _c)
+                break
+        import libpy as _libpy  # type: ignore
 
     _lrt = _libpy.get_runtime(
         line_buffered=True if _os.environ.get("PCC_LINE_BUFFERED") else None

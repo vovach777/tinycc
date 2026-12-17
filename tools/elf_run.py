@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Pure-Python ELF64 dynamic loader & runner with a single flat memory fabric
-(builtin_malloc / builtin_free / builtin_realloc / builtin_mem) and dlopen/dlsym/dlclose."""
+"""Pure-Python ELF64 dynamic loader & runner backed by the single process-wide
+LibPy FlatMemory and crt0.py intrinsics, with dlopen/dlsym/dlclose."""
 
 import os
 import struct
@@ -13,106 +13,6 @@ from elf_ir import read_elf64_sections
 
 DT_NULL = 0
 DT_NEEDED = 1
-
-
-class FlatMemoryFabric:
-    """Process-wide single flat linear memory backing builtin_malloc / builtin_free.
-    Local allocators (e.g. TLSFHeap in libpy.so) and static segments build on top of this fabric."""
-
-    def __init__(self, initial_size: int = 1 << 20) -> None:
-        self.mem = bytearray(initial_size)
-        self.buf = self.mem
-        self.brk = 64  # reserve [0..63] so NULL (0) is never returned
-        self.blocks: Dict[int, int] = {}  # ptr -> allocated size (aligned to 16)
-        self.free_list: List[Tuple[int, int]] = []  # (ptr, size)
-
-    def reserve(self, n: int) -> None:
-        self._ensure(n)
-
-    def set_brk(self, n: int) -> None:
-        self.brk = max(self.brk, int(n))
-
-    def rd_i8(self, a: int) -> int: return struct.unpack_from("<b", self.mem, a)[0]
-    def rd_u8(self, a: int) -> int: return self.mem[a]
-    def rd_i16(self, a: int) -> int: return struct.unpack_from("<h", self.mem, a)[0]
-    def rd_u16(self, a: int) -> int: return struct.unpack_from("<H", self.mem, a)[0]
-    def rd_i32(self, a: int) -> int: return struct.unpack_from("<i", self.mem, a)[0]
-    def rd_u32(self, a: int) -> int: return struct.unpack_from("<I", self.mem, a)[0]
-    def rd_i64(self, a: int) -> int: return struct.unpack_from("<q", self.mem, a)[0]
-    def rd_u64(self, a: int) -> int: return struct.unpack_from("<Q", self.mem, a)[0]
-    def rd_f32(self, a: int) -> float: return struct.unpack_from("<f", self.mem, a)[0]
-    def rd_f64(self, a: int) -> float: return struct.unpack_from("<d", self.mem, a)[0]
-
-    def wr_i8(self, a: int, v: int) -> None: struct.pack_into("<b", self.mem, a, v)
-    def wr_u8(self, a: int, v: int) -> None: self.mem[a] = v
-    def wr_i16(self, a: int, v: int) -> None: struct.pack_into("<h", self.mem, a, v)
-    def wr_u16(self, a: int, v: int) -> None: struct.pack_into("<H", self.mem, a, v)
-    def wr_i32(self, a: int, v: int) -> None: struct.pack_into("<i", self.mem, a, v)
-    def wr_u32(self, a: int, v: int) -> None: struct.pack_into("<I", self.mem, a, v)
-    def wr_i64(self, a: int, v: int) -> None: struct.pack_into("<q", self.mem, a, v)
-    def wr_u64(self, a: int, v: int) -> None: struct.pack_into("<Q", self.mem, a, v)
-    def wr_f32(self, a: int, v: float) -> None: struct.pack_into("<f", self.mem, a, v)
-    def wr_f64(self, a: int, v: float) -> None: struct.pack_into("<d", self.mem, a, v)
-
-    def _ensure(self, end: int) -> None:
-        if end > len(self.mem):
-            new_len = len(self.mem)
-            while new_len < end:
-                new_len *= 2
-            self.mem.extend(b"\x00" * (new_len - len(self.mem)))
-
-    def malloc(self, size: int) -> int:
-        n = max(16, (int(size) + 15) & ~15)
-        for i, (ptr, fsz) in enumerate(self.free_list):
-            if fsz >= n:
-                self.free_list.pop(i)
-                if fsz - n >= 16:
-                    self.free_list.append((ptr + n, fsz - n))
-                self.blocks[ptr] = n
-                return ptr
-        ptr = (self.brk + 15) & ~15
-        self._ensure(ptr + n)
-        self.brk = ptr + n
-        self.blocks[ptr] = n
-        return ptr
-
-    def free(self, ptr: int) -> None:
-        ptr = int(ptr)
-        if ptr == 0:
-            return
-        sz = self.blocks.pop(ptr, None)
-        if sz is None:
-            return
-        self.free_list.append((ptr, sz))
-        self._coalesce()
-
-    def realloc(self, ptr: int, new_size: int) -> int:
-        ptr = int(ptr)
-        if ptr == 0:
-            return self.malloc(new_size)
-        if new_size <= 0:
-            self.free(ptr)
-            return 0
-        old_sz = self.blocks.get(ptr, 0)
-        if new_size <= old_sz:
-            return ptr
-        new_ptr = self.malloc(new_size)
-        self.mem[new_ptr : new_ptr + old_sz] = self.mem[ptr : ptr + old_sz]
-        self.free(ptr)
-        return new_ptr
-
-    def _coalesce(self) -> None:
-        if len(self.free_list) < 2:
-            return
-        self.free_list.sort()
-        merged: List[Tuple[int, int]] = [self.free_list[0]]
-        for ptr, sz in self.free_list[1:]:
-            p0, s0 = merged[-1]
-            if p0 + s0 == ptr:
-                merged[-1] = (p0, s0 + sz)
-            else:
-                merged.append((ptr, sz))
-        self.free_list = merged
 
 
 def read_dt_needed(secs: Dict[str, bytes]) -> List[str]:
@@ -145,7 +45,6 @@ def find_so(name: str, search_dirs: List[str]) -> str:
 class ElfLoader:
     def __init__(self, search_dirs: List[str]) -> None:
         self.search_dirs = search_dirs
-        self.fabric = FlatMemoryFabric()
         self.loaded: Dict[str, int] = {}  # realpath -> handle
         # handle -> (realpath, mod_exports, fini_fn, refcnt, mod_ns)
         self.handles: Dict[int, Tuple[str, Dict[str, Any], Optional[Callable[[], Any]], int, Dict[str, Any]]] = {}
@@ -170,11 +69,13 @@ class ElfLoader:
             "u64": lambda v: int(v) & 0xFFFFFFFFFFFFFFFF,
             "f32": float,
             "f64": float,
-            # Single flat memory fabric
-            "builtin_mem": self.fabric.mem,
-            "builtin_malloc": self.fabric.malloc,
-            "builtin_free": self.fabric.free,
-            "builtin_realloc": self.fabric.realloc,
+            # Single process-wide LibPy FlatMemory & TLSFHeap via crt0
+            "M": crt0.M,
+            "_heap": crt0._heap,
+            "builtin_mem": crt0.M.buf,
+            "builtin_malloc": crt0._heap.malloc,
+            "builtin_free": crt0._heap.free,
+            "builtin_realloc": crt0._heap.realloc,
             # Dynamic linker API
             "dlopen": self.dlopen,
             "dlsym": self.dlsym,
@@ -188,39 +89,59 @@ class ElfLoader:
             "_addr_to_fn": crt0.addr_to_fn,
             "_fn_call": crt0.fn_call,
             "_fn_eq": crt0.fn_eq,
-            "ld_i8": self.fabric.rd_i8,
-            "ld_u8": self.fabric.rd_u8,
-            "ld_i16": self.fabric.rd_i16,
-            "ld_u16": self.fabric.rd_u16,
-            "ld_i32": self.fabric.rd_i32,
-            "ld_u32": self.fabric.rd_u32,
-            "ld_i64": self.fabric.rd_i64,
-            "ld_u64": self.fabric.rd_u64,
-            "ld_ptr": self.fabric.rd_u64,
-            "ld_f32": self.fabric.rd_f32,
-            "ld_f64": self.fabric.rd_f64,
-            "st_i8": self.fabric.wr_i8,
-            "st_u8": self.fabric.wr_u8,
-            "st_i16": self.fabric.wr_i16,
-            "st_u16": self.fabric.wr_u16,
-            "st_i32": self.fabric.wr_i32,
-            "st_u32": self.fabric.wr_u32,
-            "st_i64": self.fabric.wr_i64,
-            "st_u64": self.fabric.wr_u64,
-            "st_ptr": self.fabric.wr_u64,
-            "st_f32": self.fabric.wr_f32,
-            "st_f64": self.fabric.wr_f64,
-            "load_i8": self.fabric.rd_i8,
-            "load_u8": self.fabric.rd_u8,
-            "load_i16": self.fabric.rd_i16,
-            "load_u16": self.fabric.rd_u16,
-            "load_i32": self.fabric.rd_i32,
-            "load_u32": self.fabric.rd_u32,
-            "load_i64": self.fabric.rd_i64,
-            "load_u64": self.fabric.rd_u64,
-            "load_ptr": self.fabric.rd_u64,
-            "load_f32": self.fabric.rd_f32,
-            "load_f64": self.fabric.rd_f64,
+            "ld_i8": crt0.ld_i8,
+            "ld_u8": crt0.ld_u8,
+            "ld_i16": crt0.ld_i16,
+            "ld_u16": crt0.ld_u16,
+            "ld_i32": crt0.ld_i32,
+            "ld_u32": crt0.ld_u32,
+            "ld_i64": crt0.ld_i64,
+            "ld_u64": crt0.ld_u64,
+            "ld_ptr": crt0.ld_u64,
+            "ld_f32": crt0.ld_f32,
+            "ld_f64": crt0.ld_f64,
+            "st_i8": crt0.st_i8,
+            "st_u8": crt0.st_u8,
+            "st_i16": crt0.st_i16,
+            "st_u16": crt0.st_u16,
+            "st_i32": crt0.st_i32,
+            "st_u32": crt0.st_u32,
+            "st_i64": crt0.st_i64,
+            "st_u64": crt0.st_u64,
+            "st_ptr": crt0.st_u64,
+            "st_f32": crt0.st_f32,
+            "st_f64": crt0.st_f64,
+            "ldu_i8": crt0.ldu_i8,
+            "ldu_u8": crt0.ldu_u8,
+            "ldu_i16": crt0.ldu_i16,
+            "ldu_u16": crt0.ldu_u16,
+            "ldu_i32": crt0.ldu_i32,
+            "ldu_u32": crt0.ldu_u32,
+            "ldu_i64": crt0.ldu_i64,
+            "ldu_u64": crt0.ldu_u64,
+            "ldu_f32": crt0.ldu_f32,
+            "ldu_f64": crt0.ldu_f64,
+            "stu_i8": crt0.stu_i8,
+            "stu_u8": crt0.stu_u8,
+            "stu_i16": crt0.stu_i16,
+            "stu_u16": crt0.stu_u16,
+            "stu_i32": crt0.stu_i32,
+            "stu_u32": crt0.stu_u32,
+            "stu_i64": crt0.stu_i64,
+            "stu_u64": crt0.stu_u64,
+            "stu_f32": crt0.stu_f32,
+            "stu_f64": crt0.stu_f64,
+            "load_i8": crt0.ld_i8,
+            "load_u8": crt0.ld_u8,
+            "load_i16": crt0.ld_i16,
+            "load_u16": crt0.ld_u16,
+            "load_i32": crt0.ld_i32,
+            "load_u32": crt0.ld_u32,
+            "load_i64": crt0.ld_i64,
+            "load_u64": crt0.ld_u64,
+            "load_ptr": crt0.ld_u64,
+            "load_f32": crt0.ld_f32,
+            "load_f64": crt0.ld_f64,
         }
 
     def dlopen(self, path: str, flags: int = 0) -> int:

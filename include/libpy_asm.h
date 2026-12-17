@@ -11,7 +11,7 @@ __asm__(
     "import sys as _py_sys\n"
 );
 
-/* --- Direct FlatMemoryFabric (builtin_mem / builtin_malloc / builtin_free) --- */
+/* --- Direct LibPy FlatMemory (builtin_mem / builtin_malloc / builtin_free) --- */
 
 static inline long py_malloc(long n) {
     long p;

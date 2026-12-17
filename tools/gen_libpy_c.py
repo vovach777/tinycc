@@ -8,7 +8,7 @@ How it works:
      dict via top-level `__asm__(...)` so internal Python builtins (`open`, `format`,
      `pow`, `round`) never collide with exported C symbols.
   2. Mounts `ProcessRuntime` + `TLSFHeap` on top of the loader's single
-     `FlatMemoryFabric` (`builtin_mem` / `builtin_malloc` / `builtin_free`).
+     single process-wide LibPy `FlatMemory` (`crt0.M` / `crt0._heap`).
   3. Emits typed C wrapper functions (`malloc`, `free`, `calloc`, `realloc`, `putchar`,
      `puts`, `memcpy`, `memset`, `strlen`, `strcmp`, `sqrt`, `sin`, `cos`, `pow`,
      `floor`, `ceil`, `fabs`, `round`, `open`, `close`, ...) whose bodies are
@@ -44,7 +44,7 @@ def strip_package_imports(src: str) -> str:
 # Typed C ABI wrappers compiled directly by astir-tcc using __asm__(python).
 # Every function becomes a real STT_FUNC / STB_GLOBAL entry in ELF64 .dynsym.
 C_WRAPPERS = r"""
-/* --- Allocator (TLSFHeap inside FlatMemoryFabric) --- */
+/* --- Allocator (TLSFHeap on LibPy FlatMemory) --- */
 long malloc(long n) {
     long r;
     __asm__("%0 = _libpy_rt.heap.malloc(%1)" : "=r"(r) : "r"(n));
@@ -122,13 +122,13 @@ int memcmp(long a, long b, long n) {
 }
 long strlen(long s) {
     long r;
-    __asm__("%0 = builtin_mem.find(0, %1) - %1" : "=r"(r) : "r"(s));
+    __asm__("%0 = builtin_mem.find(b'\\x00', %1) - %1" : "=r"(r) : "r"(s));
     return r;
 }
 int strcmp(long a, long b) {
     int r;
     __asm__(
-        "_ea = builtin_mem.find(0, %1); _eb = builtin_mem.find(0, %2)\n"
+        "_ea = builtin_mem.find(b'\\x00', %1); _eb = builtin_mem.find(b'\\x00', %2)\n"
         "_sa = bytes(builtin_mem[%1:_ea]); _sb = bytes(builtin_mem[%2:_eb])\n"
         "%0 = (0 if _sa == _sb else (-1 if _sa < _sb else 1))"
         : "=r"(r) : "r"(a), "r"(b)
@@ -142,7 +142,7 @@ long strcpy(long dst, long src) {
 }
 int atoi(long s) {
     int r;
-    __asm__("_e = builtin_mem.find(0, %1); %0 = int(bytes(builtin_mem[%1:_e]).strip().split()[0])" : "=r"(r) : "r"(s));
+    __asm__("_e = builtin_mem.find(b'\\x00', %1); %0 = int(bytes(builtin_mem[%1:_e]).strip().split()[0])" : "=r"(r) : "r"(s));
     return r;
 }
 int abs(int x) {
@@ -217,26 +217,14 @@ __asm__(
     ")\\n"
     "_libpy_ns = {{}}\\n"
     "exec(_zlib.decompress(_b64.b64decode(_LIBPY_Z)).decode('utf-8'), _libpy_ns)\\n"
-    "class _FabricFlatMemory(_libpy_ns['FlatMemory']):\\n"
-    "    def __init__(self, backing_mem):\\n"
-    "        self.buf = backing_mem\\n"
-    "        self._on_before_grow = []\\n"
-    "        self._on_after_grow = []\\n"
-    "    def reserve(self, need):\\n"
-    "        if need <= len(self.buf):\\n"
-    "            return True\\n"
-    "        nl = max(need, len(self.buf) * 3 // 2)\\n"
-    "        for fn in self._on_before_grow: fn()\\n"
-    "        self.buf.extend(bytes(nl - len(self.buf)))\\n"
-    "        for fn in self._on_after_grow: fn()\\n"
-    "        return True\\n"
     "_libpy_rt = None\\n"
     "def __elf_init__():\\n"
     "    global _libpy_rt\\n"
     "    if _libpy_rt is not None: return\\n"
-    "    arena_base = builtin_malloc(262144)\\n"
-    "    fmem = _FabricFlatMemory(builtin_mem)\\n"
-    "    _libpy_rt = _libpy_ns['ProcessRuntime'](mem=fmem, brk=arena_base)\\n"
+    "    if getattr(_crt0, '_lrt', None) is not None:\\n"
+    "        _libpy_rt = _crt0._lrt\\n"
+    "    else:\\n"
+    "        _libpy_rt = _libpy_ns['ProcessRuntime'](mem=M)\\n"
     "def __elf_fini__():\\n"
     "    if _libpy_rt is not None:\\n"
     "        _libpy_rt.stdio.flush_out()\\n"

@@ -5,8 +5,7 @@ using `tools/py2o.py` (Python -> ELF64 .o) and `./astir-tcc -shared` (tccelf.c l
 The resulting `libpy.so`:
   - exports all public C runtime symbols (malloc, free, printf, putchar, sqrt, sin, memcpy, ...)
     as real STT_FUNC / STB_GLOBAL entries in `.dynsym`;
-  - runs `ProcessRuntime` on top of the loader's single `FlatMemoryFabric` (`builtin_mem` /
-    `builtin_malloc` / `builtin_free`);
+  - runs on top of the single process-wide LibPy `FlatMemory` (`crt0.M` / `crt0._heap`);
   - calls `__elf_init__()` on load and `__elf_fini__()` (`flush_out`) on unload.
 """
 
@@ -54,27 +53,8 @@ def discover_c_exports(libpy_root: Path) -> list[str]:
 
 
 EXPORTS_GLUE = """\
-# LibPy ELF64 runtime glue: mounts ProcessRuntime on top of the loader's FlatMemoryFabric
-# (builtin_mem / builtin_malloc / builtin_free) and publishes flat C symbols via __elf_exports__.
-
-class _FabricFlatMemory(FlatMemory):
-    def __init__(self, backing_mem):
-        self.buf = backing_mem
-        self._on_before_grow = []
-        self._on_after_grow = []
-
-    def reserve(self, need):
-        if need <= len(self.buf):
-            return True
-        nl = len(self.buf) * 3 // 2
-        if nl < need:
-            nl = need
-        for fn in self._on_before_grow:
-            fn()
-        self.buf.extend(bytes(nl - len(self.buf)))
-        for fn in self._on_after_grow:
-            fn()
-        return True
+# LibPy ELF64 runtime glue: binds directly to the single process-wide crt0/LibPy
+# ProcessRuntime (M = LibPy FlatMemory) and publishes flat C symbols via __elf_exports__.
 
 _libpy_rt = None
 __elf_exports__ = {}
@@ -83,10 +63,10 @@ def __elf_init__():
     global _libpy_rt
     if _libpy_rt is not None:
         return
-    # Reserve a dedicated arena inside the single process-wide FlatMemoryFabric
-    arena_base = builtin_malloc(262144)
-    fmem = _FabricFlatMemory(builtin_mem)
-    _libpy_rt = ProcessRuntime(mem=fmem, brk=arena_base)
+    if getattr(_crt0, "_lrt", None) is not None:
+        _libpy_rt = _crt0._lrt
+    else:
+        _libpy_rt = ProcessRuntime(mem=M)
     for _obj in (_libpy_rt.heap, _libpy_rt.stdio, _libpy_rt.libc, _libpy_rt.libm):
         for _k in dir(_obj):
             if not _k.startswith("_") and callable(getattr(_obj, _k)):
