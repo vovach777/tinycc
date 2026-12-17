@@ -213,16 +213,18 @@ def main() -> None:
         assert "_fib" in txt_p and "_main" in txt_p, "Decoded PCCIR missing symbols"
         print(f"PASS PCCIR ELF: .pccir={len(sec_p)} B (text={len(txt_p)} B, {len(sec_p)/len(txt_p):.1%})")
 
-        for cc2 in ("../pcc/cc2.python.exe", "../pcc/cc2.python"):
-            if os.path.exists(cc2):
-                ir_p = os.path.join(d, "app_pccir.ir")
-                py_p = os.path.join(d, "app_pccir.py")
-                open(ir_p, "w").write(txt_p)
-                open(py_p, "wb").write(subprocess.check_output([cc2, ir_p]))
-                rc_p = subprocess.call([sys.executable, py_p])
-                assert rc_p == 120, f"PCCIR expected rc=120, got {rc_p}"
-                print(f"PASS PCCIR -> {cc2}: rc={rc_p}")
+        pccir_dir = os.path.join(d, "pccir_run")
+        os.makedirs(pccir_dir, exist_ok=True)
+        py_p = os.path.join(pccir_dir, "app_pccir.py")
+        subprocess.check_call([sys.executable, "tools/pccir_to_py.py", elf_p, py_p])
+        env_p = os.environ.copy()
+        for cand in ("../libpy_repo", "../libpy"):
+            if os.path.isdir(os.path.join(cand, "libpy")):
+                env_p["PYTHONPATH"] = os.path.abspath(cand)
                 break
+        rc_p = subprocess.call([sys.executable, py_p], env=env_p)
+        assert rc_p == 120, f"PCCIR expected rc=120, got {rc_p}"
+        print(f"PASS PCCIR -> tools/pccir_to_py.py: rc={rc_p}")
     finally:
         shutil.rmtree(d, ignore_errors=True)
 
