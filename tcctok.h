@@ -27,6 +27,7 @@
      DEF(TOK_VOLATILE2, "__volatile") /* gcc keyword */
      DEF(TOK_VOLATILE3, "__volatile__") /* gcc keyword */
      DEF(TOK___unaligned, "__unaligned") /* reduced-alignment qualifier */
+     DEF(TOK_NULLPTR, "nullptr") /* C23 null pointer constant */
      DEF(TOK_REGISTER, "register")
      DEF(TOK_SIGNED1, "signed")
      DEF(TOK_SIGNED2, "__signed") /* gcc keyword */

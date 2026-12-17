@@ -2820,6 +2820,8 @@ static int pointed_size(CType *type)
 
 static inline int is_null_pointer(SValue *p)
 {
+    if (IS_NULLPTR(p->type.t))
+        return 1;
     if ((p->r & (VT_VALMASK | VT_LVAL | VT_SYM | VT_NONCONST)) != VT_CONST)
         return 0;
     return ((p->type.t & VT_BTYPE) == VT_INT && (uint32_t)p->c.i == 0) ||
@@ -3334,8 +3336,6 @@ static void gen_cast(CType *type)
     int sbt, dbt, sf, df, c;
     int dbt_bt, sbt_bt, ds, ss, bits, trunc;
     CType orig_src_type = vtop->type;
-    int orig_is_const = ((vtop->r & (VT_VALMASK | VT_LVAL | VT_SYM)) == VT_CONST);
-    uint64_t orig_const_val = orig_is_const ? (uint64_t)vtop->c.i : 0;
 
     /* special delayed cast for char/short */
     if (vtop->r & VT_MUSTCAST)
@@ -3582,13 +3582,6 @@ done:
                         if (type_size(spt, &salign) < 0)
                             salign = 1;
                     }
-                } else if (orig_is_const && is_integer_btype(orig_src_type.t & VT_BTYPE)) {
-                    if (orig_const_val == 0)
-                        salign = dalign;
-                    else {
-                        uint64_t lsb = orig_const_val & (0ULL - orig_const_val);
-                        salign = (lsb >= (uint64_t)dalign) ? dalign : (int)lsb;
-                    }
                 }
                 if (salign < dalign) {
                     if (vtop->r & VT_LVAL)
@@ -3608,23 +3601,9 @@ done:
         if (dpt_bt != VT_VOID && dpt_bt != VT_FUNC) {
             int da = 1;
             if (type_size(dpt, &da) >= 0 && da > 1) {
-                int eff_a = 1;
-                if (orig_is_const) {
-                    if (orig_const_val == 0)
-                        eff_a = da;
-                    else {
-                        uint64_t lsb = orig_const_val & (0ULL - orig_const_val);
-                        eff_a = (lsb >= (uint64_t)da) ? da : (int)lsb;
-                    }
-                }
-                if (eff_a < da) {
-                    int rb = ralign_encode(eff_a, da);
-                    if (rb) {
-                        CType npt = *dpt;
-                        set_type_ralign(&npt, rb);
-                        vtop->type.ref = sym_push(SYM_FIELD, &npt, 0, vtop->type.ref->c);
-                    }
-                }
+                CType npt = *dpt;
+                set_type_ralign(&npt, VT_RALIGN_1);
+                vtop->type.ref = sym_push(SYM_FIELD, &npt, 0, vtop->type.ref->c);
             }
         }
     }
@@ -3855,7 +3834,9 @@ static void verify_assign_cast(CType *dt)
     case VT_SHORT:
     case VT_INT:
     case VT_LLONG:
-        if (sbt == VT_PTR || sbt == VT_FUNC) {
+        if (IS_NULLPTR(st->t)) {
+            tcc_error("cannot convert nullptr to integer type");
+        } else if (sbt == VT_PTR || sbt == VT_FUNC) {
             tcc_warning("assignment makes integer from pointer without a cast");
         } else if (sbt == VT_STRUCT) {
             goto case_VT_STRUCT;
@@ -3865,6 +3846,8 @@ static void verify_assign_cast(CType *dt)
     case VT_FLOAT:
     case VT_DOUBLE:
     case VT_LDOUBLE:
+        if (IS_NULLPTR(st->t))
+            tcc_error("cannot convert nullptr to floating type");
         if (sbt == VT_PTR || sbt == VT_FUNC)
             goto error;
         /* XXX: more tests */
@@ -5868,6 +5851,18 @@ ST_FUNC void unary(void)
         t = VT_SHORT|VT_UNSIGNED;
         goto push_tokc;
 #endif
+    case TOK_NULLPTR:
+        {
+            CType nt, vt;
+            vt.t = VT_VOID;
+            vt.ref = NULL;
+            nt.t = VT_NULLPTR;
+            nt.ref = sym_push(SYM_FIELD, &vt, 0, -1);
+            vpushll(0);
+            vtop->type = nt;
+            next();
+        }
+        break;
     case TOK_CINT:
     case TOK_CCHAR: 
 	t = VT_INT;

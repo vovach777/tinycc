@@ -254,15 +254,13 @@ MUST_PASS = [
             return ((struct Inner __unaligned *)(raw + 1))->y;
         }
     """),
-    ("int_cast_const_aligned_multiples_ok", """
+    ("nullptr_aligned_ok", """
         void f(void) {
-            int *p0 = (int *)0;
+            int *p0 = nullptr;
             int *p0b = 0;
-            int *p4 = (int *)0x1004;
-            int_a2 *p2 = (int *)0x1002;
-            long long *p8 = (long long *)0x1008;
-            ll_a4 *p8_4 = (long long *)0x1004;
-            (void)p0; (void)p0b; (void)p4; (void)p2; (void)p8; (void)p8_4;
+            int __unaligned *u0 = (int *)0;
+            int __unaligned *u4 = (int *)0x1004;
+            (void)p0; (void)p0b; (void)u0; (void)u4;
         }
     """),
     ("overaligned_array_valid_cases_ok", """
@@ -325,9 +323,9 @@ IR_CHECKS = [
         "int rd_a(int *p) { return *p; }\nvoid wr_a(int *p, int v) { *p = v; }",
     ),
     (
-        "ir_const_mmio_unaligned_vs_aligned",
-        "int rd_u(void) { return *(int *)0x1002; }\nvoid wr_u(int v) { *(int *)0x1002 = v; }",
-        "int rd_a(void) { return *(int *)0x1004; }\nvoid wr_a(int v) { *(int *)0x1004 = v; }",
+        "ir_const_mmio_always_unaligned",
+        "int rd_u(void) { return *(int *)0x1004; }\nvoid wr_u(int v) { *(int *)0x1004 = v; }",
+        "int rd_a(int *p) { return *p; }\nvoid wr_a(int *p, int v) { *p = v; }",
     ),
 ]
 

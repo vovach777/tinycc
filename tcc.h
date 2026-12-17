@@ -1119,6 +1119,8 @@ struct filespec {
 #define VT_ASM (VT_VOID | 4 << VT_STRUCT_SHIFT)
 #define VT_ASM_FUNC (VT_VOID | 5 << VT_STRUCT_SHIFT)
 #define IS_ASM_SYM(sym) (((sym)->type.t & ((VT_BTYPE|VT_STRUCT_MASK) & ~(1<<VT_STRUCT_SHIFT))) == VT_ASM)
+#define VT_NULLPTR (VT_PTR | (6 << VT_STRUCT_SHIFT))
+#define IS_NULLPTR(t) (((t) & (VT_BTYPE | VT_STRUCT_MASK)) == VT_NULLPTR)
 #define IS_ASM_FUNC(t) ((t & (VT_BTYPE|VT_STRUCT_MASK)) == VT_ASM_FUNC)
 
 /* base type is array (from typedef/typeof) */
