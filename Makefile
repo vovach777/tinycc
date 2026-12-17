@@ -52,6 +52,7 @@ test: pccir-tcc astir-tcc
 	$(PYTHON) tools/test_defects_v2.py
 	$(PYTHON) tools/test_fnptr_crt0.py
 	$(PYTHON) tools/test_align_and_two_memories.py
+	$(PYTHON) tools/test_align_provenance.py
 	$(PYTHON) tools/test_tcc_ar.py
 	$(PYTHON) tools/test_debug_line.py
 	$(PYTHON) tools/test_tcc_objdump.py

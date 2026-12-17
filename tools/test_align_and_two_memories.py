@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
-"""Tests for BUGREPORT v2:
-  - Defect 1: unaligned access in PCCIR (reproduced, XFAIL pending Vladimir's trap-site decision).
+"""Tests for BUGREPORT v2 + align-provenance v6:
+  - Defect 1: bare void* has A=1; `int *p = (int*)v` is a compile error (p.4),
+    while `*(int*)v` poisons to `int __unaligned *` -> ldu_i32 / M.rd_u_i32 and
+    reads exact bytes at OFF=0,1,2,4 in both ASTIR and PCCIR (FIXED).
   - Defect 2: single process memory (LibPy FlatMemory) & crt0 intrinsics in elf_run (FIXED).
-  - Defect 3: void* alignment roundtrip (var vs imm, __unaligned laundering; reproduced, XFAIL pending decision).
+  - Defect 3: void* alignment provenance (a4_imm/a8_imm aligned; a4_var/a8_var/u1_launder
+    p.4 compile error; u1_launder_imm -> ldu_i32 / M.rd_u_i32) (FIXED).
   - Defect 4: ASTIR __unaligned & packed struct -> ldu_*/stu_* (FIXED).
   - Item 5: no redundant wrap/mask on loads, params, or in-range constants in PCCIR (FIXED).
 """
@@ -25,10 +28,17 @@ import elf_ir
 import elf_run
 import pccir_to_py
 
-REPRO_C = """\
+REPRO_ERR_C = """\
 unsigned char buf[16] = {0x11,0x22,0x33,0x44,0x55,0x66,0x77,0x88,
                          0x99,0xaa,0xbb,0xcc,0xdd,0xee,0xff,0x00};
 int rd_void(void *v){ int *p = (int *)v; return *p; }
+int main(void){ return (rd_void(buf + 1) >> 8) & 0xff; }
+"""
+
+REPRO_DEREF_C = """\
+unsigned char buf[16] = {0x11,0x22,0x33,0x44,0x55,0x66,0x77,0x88,
+                         0x99,0xaa,0xbb,0xcc,0xdd,0xee,0xff,0x00};
+int rd_void(void *v){ return *(int *)v; }
 int main(void){ return (rd_void(buf + OFF) >> (8*BYTE)) & 0xff; }
 """
 
@@ -54,16 +64,19 @@ int main(void) {
 }
 """
 
-VOIDPTR_ROUNDTRIP_C = """\
+VOIDPTR_VALID_C = """\
 typedef long long i64;
-int a4_var(int *p) { void *v = p; int *q = (int *)v; return *q; }
 int a4_imm(int *p) { return *(int *)(void *)p; }
-i64 a8_var(i64 *p) { void *v = p; i64 *q = (i64 *)v; return *q; }
 i64 a8_imm(i64 *p) { return *(i64 *)(void *)p; }
-int u1_launder(int __unaligned *p) { void *v = p; int *q = (int *)v; return *q; }
 int u1_launder_imm(int __unaligned *p) { return *(int *)(void *)p; }
 int main(void) { return 0; }
 """
+
+VOIDPTR_ERR_CASES = [
+    ("a4_var", "int a4_var(int *p) { void *v = p; int *q = (int *)v; return *q; }\n"),
+    ("a8_var", "typedef long long i64; i64 a8_var(i64 *p) { void *v = p; i64 *q = (i64 *)v; return *q; }\n"),
+    ("u1_launder", "int u1_launder(int __unaligned *p) { void *v = p; int *q = (int *)v; return *q; }\n"),
+]
 
 
 def _check_single_memory_and_crt0_intrinsics() -> None:
@@ -95,6 +108,8 @@ def _check_single_memory_and_crt0_intrinsics() -> None:
     assert loader.ns["st_ptr"] is crt0.st_u64
     assert loader.ns["ldu_ptr"] is crt0.ldu_u64
     assert loader.ns["stu_ptr"] is crt0.stu_u64
+    assert loader.ns["__tcc_align_check"] is crt0.align_check
+    assert loader.ns["__tcc_align_cast"] is crt0.align_cast
     print("PASS Defect2: single_memory_and_crt0_intrinsics (LibPy FlatMemory + crt0)")
 
 
@@ -163,38 +178,59 @@ def _check_astir_unaligned() -> None:
 
 
 def _check_voidptr_roundtrip_and_no_read_masks() -> None:
-    """Defect 3 (document var vs imm & laundering) + Item 5 (no redundant read masks in PCCIR)."""
+    """Defect 3 (FIXED) + Item 5 (no redundant read masks in PCCIR)."""
     tmp = Path(tempfile.mkdtemp(prefix="test_voidptr_rt_"))
     try:
+        # 1. Valid immediate roundtrips: a4_imm/a8_imm aligned; u1_launder_imm -> ldu
         src = tmp / "rt.c"
         obj = tmp / "rt.o"
-        src.write_text(VOIDPTR_ROUNDTRIP_C, encoding="utf-8")
+        elf = tmp / "rt.elf"
+        src.write_text(VOIDPTR_VALID_C, encoding="utf-8")
         subprocess.check_call([str(TINYCC_DIR / "pccir-tcc"), "-c", str(src), "-o", str(obj)])
         py = pccir_to_py.materialize_file(str(obj))
 
-        def _fn_body(name: str) -> str:
-            m = re.search(rf"^def _{name}\b.*?(?=^def |\Z)", py, re.M | re.S)
-            assert m, f"Function _{name} not found"
+        def _fn_body(text: str, name: str) -> str:
+            m = re.search(rf"^def {name}\b.*?(?=^def |\Z)", text, re.M | re.S)
+            assert m, f"Function {name} not found in:\n{text}"
             return m.group(0)
 
-        # Item 5: a4_var must have no redundant mask on param or M.u64/M.i32 loads
-        b_a4_var = _fn_body("a4_var")
-        assert "t1 = p8\n" in b_a4_var, f"Item 5: redundant param mask in a4_var:\n{b_a4_var}"
-        assert "t1 = M.i32[(t1) >> 2]\n" in b_a4_var, (
-            f"Item 5: redundant SX32 mask on M.i32 load in a4_var:\n{b_a4_var}"
-        )
-        assert not re.search(r"t1 = \(\(M\.u64\[", b_a4_var), (
-            f"Item 5: redundant & _M64 on M.u64 load in a4_var:\n{b_a4_var}"
-        )
-        print("PASS Item5: no redundant wrap/mask on param/load in PCCIR a4_var")
+        b_a4_imm = _fn_body(py, "_a4_imm")
+        b_a8_imm = _fn_body(py, "_a8_imm")
+        b_u1_imm = _fn_body(py, "_u1_launder_imm")
 
-        # Defect 3 (open): var vs imm divergence & __unaligned laundering via void*
-        b_a4_imm = _fn_body("a4_imm")
-        b_u1_launder = _fn_body("u1_launder")
-        b_u1_launder_imm = _fn_body("u1_launder_imm")
-        assert "_crt0.mem_copy(" in b_a4_imm and "M.i32[(t1) >> 2]" in b_a4_var
-        assert "M.i32[(t1) >> 2]" in b_u1_launder and "_crt0.mem_copy(" in b_u1_launder_imm
-        print("XFAIL(Defect3-open): PCCIR a4_var(M.i32) vs a4_imm(mem_copy) and u1_launder(M.i32) reproduced")
+        # Item 5: no redundant mask on param or M.i32 load in a4_imm
+        assert "t1 = p8\n" in b_a4_imm, f"Item 5: redundant param mask in a4_imm:\n{b_a4_imm}"
+        assert "M.i32[(t1) >> 2]" in b_a4_imm and "_crt0.mem_copy(" not in b_a4_imm and "M.rd_u_" not in b_a4_imm, (
+            f"Defect 3: a4_imm must use aligned M.i32:\n{b_a4_imm}"
+        )
+        assert "M.i64[(t1) >> 3]" in b_a8_imm and "_crt0.mem_copy(" not in b_a8_imm and "M.rd_u_" not in b_a8_imm, (
+            f"Defect 3: a8_imm must use aligned M.i64:\n{b_a8_imm}"
+        )
+        assert "M.rd_u_i32(" in b_u1_imm and "M.i32[" not in b_u1_imm, (
+            f"Defect 3: u1_launder_imm must use M.rd_u_i32:\n{b_u1_imm}"
+        )
+        print("PASS Item5: no redundant wrap/mask on param/load in PCCIR a4_imm")
+
+        # ASTIR must match identically
+        subprocess.check_call([str(TINYCC_DIR / "astir-tcc"), str(src), "-o", str(elf)])
+        apy = elf_ir.read_elf64_sections(elf.read_bytes())[".pycode"].decode("utf-8")
+        assert "ld_i32(" in _fn_body(apy, "a4_imm") and "ldu_i32(" not in _fn_body(apy, "a4_imm")
+        assert "ld_i64(" in _fn_body(apy, "a8_imm") and "ldu_i64(" not in _fn_body(apy, "a8_imm")
+        assert "ldu_i32(" in _fn_body(apy, "u1_launder_imm")
+
+        # 2. Invalid variable assignments (a4_var, a8_var, u1_launder) -> p.4 compile error in BOTH chains
+        for name, code in VOIDPTR_ERR_CASES:
+            cpath = tmp / f"{name}.c"
+            cpath.write_text(code, encoding="utf-8")
+            for compiler in ("pccir-tcc", "astir-tcc"):
+                r = subprocess.run(
+                    [str(TINYCC_DIR / compiler), "-c", str(cpath), "-o", str(tmp / f"{name}.o")],
+                    capture_output=True, text=True,
+                )
+                assert r.returncode != 0 and "assignment discards alignment" in r.stderr, (
+                    f"Defect 3 ({compiler}): {name} expected p.4 error, got rc={r.returncode} stderr={r.stderr!r}"
+                )
+        print("PASS Defect3: void* alignment provenance (a4_imm/a8_imm aligned; a4_var/a8_var/u1_launder err p.4; u1_launder_imm ldu)")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -203,7 +239,7 @@ def _run_repro_both_chains(off: int) -> tuple[list[int], list[int]]:
     tmp = Path(tempfile.mkdtemp(prefix=f"test_align_off{off}_"))
     try:
         src = tmp / "c.c"
-        src.write_text(REPRO_C, encoding="utf-8")
+        src.write_text(REPRO_DEREF_C, encoding="utf-8")
         astir_bytes: list[int] = []
         pccir_bytes: list[int] = []
         env = os.environ.copy()
@@ -233,24 +269,38 @@ def _run_repro_both_chains(off: int) -> tuple[list[int], list[int]]:
 
 
 def _check_repro_alignment_table() -> None:
-    expected_aligned = {
+    # 1. `int *p = (int *)v` from bare void* MUST be a p.4 compile error in both chains
+    tmp = Path(tempfile.mkdtemp(prefix="test_defect1_err_"))
+    try:
+        src = tmp / "err.c"
+        src.write_text(REPRO_ERR_C, encoding="utf-8")
+        for compiler in ("pccir-tcc", "astir-tcc"):
+            r = subprocess.run(
+                [str(TINYCC_DIR / compiler), "-c", str(src), "-o", str(tmp / "err.o")],
+                capture_output=True, text=True,
+            )
+            assert r.returncode != 0 and "assignment discards alignment" in r.stderr, (
+                f"Defect 1 ({compiler}): expected p.4 error for `int *p = (int *)v`, got rc={r.returncode} stderr={r.stderr!r}"
+            )
+        print("PASS Defect1: `int *p = (int *)v` rejected with p.4 compile error (ASTIR & PCCIR)")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    # 2. `*(int *)v` uses ldu_i32 / M.rd_u_i32 and returns exact bytes at OFF=0, 1, 2, 4
+    expected = {
         0: [0x11, 0x22, 0x33, 0x44],
+        1: [0x22, 0x33, 0x44, 0x55],
+        2: [0x33, 0x44, 0x55, 0x66],
         4: [0x55, 0x66, 0x77, 0x88],
     }
     for off in (0, 1, 2, 4):
         ab, pb = _run_repro_both_chains(off)
         a_hex = " ".join(f"{b:02x}" for b in ab)
         p_hex = " ".join(f"{b:02x}" for b in pb)
-        assert ab == pb, (
-            f"Defect 2 divergence at OFF={off}: ASTIR+elf_run=[{a_hex}] vs PCCIR+crt0=[{p_hex}]"
+        assert ab == pb == expected[off], (
+            f"Defect 1 at OFF={off}: expected {expected[off]}, ASTIR=[{a_hex}] PCCIR=[{p_hex}]"
         )
-        if off in expected_aligned:
-            assert ab == expected_aligned[off], (
-                f"OFF={off}: expected {expected_aligned[off]}, got {ab}"
-            )
-            print(f"PASS repro OFF={off}: ASTIR=[{a_hex}] PCCIR=[{p_hex}]")
-        else:
-            print(f"XFAIL(Defect1-open) repro OFF={off}: ASTIR=[{a_hex}] PCCIR=[{p_hex}]")
+        print(f"PASS Defect1 repro OFF={off}: ASTIR=[{a_hex}] PCCIR=[{p_hex}]")
 
 
 def main() -> None:
@@ -259,7 +309,7 @@ def main() -> None:
     _check_astir_unaligned()
     _check_voidptr_roundtrip_and_no_read_masks()
     _check_repro_alignment_table()
-    print("ALL align_and_two_memories v2 checks PASSED (Defects 2, 4 & Item 5 fixed; Defects 1 & 3 reproduced)")
+    print("ALL align_and_two_memories checks PASSED (Defects 1, 2, 3, 4 & Item 5 ALL FIXED)")
 
 
 if __name__ == "__main__":

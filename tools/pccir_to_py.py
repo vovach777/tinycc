@@ -546,6 +546,7 @@ class Node:
     name: str = ""
     fpswap: bool = False
     ssz: int = 0
+    sal: int = 0
     l: Optional["Node"] = None
     r: Optional["Node"] = None
 
@@ -656,6 +657,7 @@ class IRParser:
 
         fpswap = False
         ssz = 0
+        sal = 0
         attr_idx = raw.find(" + ")
         main_part = raw
         if attr_idx != -1:
@@ -669,11 +671,13 @@ class IRParser:
                     break
                 ai += 2
                 a0 = int(attr_tokens[ai]) if cnt > 0 and ai < len(attr_tokens) else 0
+                a1 = int(attr_tokens[ai + 1]) if cnt > 1 and ai + 1 < len(attr_tokens) else 0
                 ai += cnt
                 if at == 1 and a0 == 1:
                     fpswap = True
                 elif at == 7:
                     ssz = a0
+                    sal = a1
             main_part = raw[:attr_idx]
 
         toks = main_part.split()
@@ -705,7 +709,7 @@ class IRParser:
             val = int(name)
             name = ""
 
-        node = Node(op=op, ty=ty, val=val, rval=rval, name=name, fpswap=fpswap, ssz=ssz)
+        node = Node(op=op, ty=ty, val=val, rval=rval, name=name, fpswap=fpswap, ssz=ssz, sal=sal)
         if op not in LEAF_OPS:
             node.l = self.parse_node()
         if op in BINARY_OPS:
@@ -1397,6 +1401,10 @@ class PccirMaterializer:
                 flatten_args(n.r, args)
             arg_strs = [self._emit_expr(a, a.ty) for a in args]
             if n.l and n.l.op == OP_ICON and n.l.name:
+                if n.l.name in ("___tcc_align_check", "__tcc_align_check") and len(arg_strs) == 2:
+                    return self.abi.emit("align.check", a=arg_strs[0], align=arg_strs[1])
+                if n.l.name in ("___tcc_align_cast", "__tcc_align_cast") and len(arg_strs) == 2:
+                    return self.abi.emit("align.cast", a=arg_strs[0], align=arg_strs[1])
                 self._use_external(n.l.name)
                 callee = n.l.name
             else:
@@ -1593,6 +1601,58 @@ class PccirMaterializer:
                 return
         out.append(f"{pad}{self._emit_vstore(lhs.ty, self._emit_saddr(lhs), val_expr)}")
 
+    def _try_emit_unaligned_pair(self, st1: Node, st2: Node, pad: str, out: List[str]) -> bool:
+        # Pattern 1: unaligned scalar load: STASG(slot <- src_ptr, sal=1) ; ASSIGN(temp <- *slot)
+        if (
+            st1.op == OP_STASG
+            and st1.sal == 1
+            and st1.ssz in (2, 4, 8)
+            and st1.l is not None
+            and st1.l.op == OP_UMUL
+            and st1.l.l is not None
+            and st1.r is not None
+            and st2.op == OP_ASSIGN
+            and st2.l is not None
+            and st2.l.op == OP_TEMP
+            and st2.l.rval not in self.memtemps
+            and st2.r is not None
+            and st2.r.op == OP_UMUL
+            and st2.r.l is not None
+        ):
+            lo1 = is_slotminus(st1.l.l)
+            lo2 = is_slotminus(st2.r.l)
+            if lo1 is not None and lo1 == lo2:
+                tkey, _ = abi_type_key(st2.r.ty)
+                addr_expr = self._emit_expr(st1.r, st1.r.ty)
+                out.append(f"{pad}t{st2.l.rval} = {self.abi.emit(f'ldu.{tkey}', a=addr_expr)}")
+                return True
+        # Pattern 2: unaligned scalar store: ASSIGN(*slot <- val) ; STASG(*dst_ptr <- slot, sal=1)
+        if (
+            st1.op == OP_ASSIGN
+            and st1.l is not None
+            and st1.l.op == OP_UMUL
+            and st1.l.l is not None
+            and st1.r is not None
+            and st2.op == OP_STASG
+            and st2.sal == 1
+            and st2.ssz in (2, 4, 8)
+            and st2.l is not None
+            and st2.l.op == OP_UMUL
+            and st2.l.l is not None
+            and st2.r is not None
+        ):
+            lo1 = is_slotminus(st1.l.l)
+            lo2 = is_slotminus(st2.r)
+            if lo1 is not None and lo1 == lo2:
+                tkey, _ = abi_type_key(st1.l.ty)
+                addr_expr = self._emit_expr(st2.l.l, st2.l.l.ty)
+                val_expr = self._emit_expr(st1.r, st1.l.ty)
+                out.append(
+                    f"{pad}{self.abi.emit(f'stu.{tkey}', a=addr_expr, v=wrap_expr(val_expr, st1.l.ty, self.abi))}"
+                )
+                return True
+        return False
+
     def _emit_func(self, fn: FuncIR, out: List[str]) -> None:
         frame, psize, hasframe, heapframe = self._analyze_func(fn)
 
@@ -1672,11 +1732,25 @@ class PccirMaterializer:
 
         has_branch = any(kind == "stmt" and obj.op in (OP_GOTO, OP_CBRANCH) for kind, obj in fn.items)
         if not (has_branch or has_sj):
-            for kind, obj in fn.items:
+            ii = 0
+            n_items = len(fn.items)
+            while ii < n_items:
+                kind, obj = fn.items[ii]
                 if kind == "line":
                     out.append(f"{fp}#@line {obj[0]}:{obj[1]}")
+                    ii += 1
                 elif kind == "stmt":
+                    if (
+                        ii + 1 < n_items
+                        and fn.items[ii + 1][0] == "stmt"
+                        and self._try_emit_unaligned_pair(obj, fn.items[ii + 1][1], fp, out)
+                    ):
+                        ii += 2
+                        continue
                     self._emit_stmt(obj, fp, out)
+                    ii += 1
+                else:
+                    ii += 1
             out.append(f"{fp}return a0")
         else:
             blocks: List[Tuple[int, List[Tuple[str, object]]]] = []
@@ -1743,10 +1817,23 @@ class PccirMaterializer:
                     out.append(f"{sp}return a0")
                     terminated = True
                 else:
-                    for st_kind, st in stmts:
+                    si = 0
+                    n_stmts = len(stmts)
+                    while si < n_stmts:
+                        st_kind, st = stmts[si]
                         if st_kind == "line":
                             out.append(f"{sp}#@line {st[0]}:{st[1]}")
+                            si += 1
                             continue
+                        if (
+                            st_kind == "stmt"
+                            and si + 1 < n_stmts
+                            and stmts[si + 1][0] == "stmt"
+                            and self._try_emit_unaligned_pair(st, stmts[si + 1][1], sp, out)
+                        ):
+                            si += 2
+                            continue
+                        si += 1
                         m = match_setjmp_stmt(st) if has_sj else None
                         if m is not None:
                             lhs, buf_node = m

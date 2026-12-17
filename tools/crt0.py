@@ -764,6 +764,33 @@ def mem_mkargv(v: List[str]) -> Tuple[int, int]:
     return len(ps), arr
 
 
+# ---------- Explicit Alignment Intrinsics ----------
+
+
+class CAlignError(RuntimeError):
+    """Raised when __builtin_unsafe_align_cast fails a runtime alignment check."""
+
+    def __init__(self, addr: int, align: int) -> None:
+        self.addr = addr
+        self.align = align
+        super().__init__(
+            f"Unaligned pointer in __builtin_unsafe_align_cast: addr=0x{addr:x} is not aligned to {align}"
+        )
+
+
+@const
+@intrinsic("align.check", mode="inline")
+def align_check(a: int, align: int) -> int:
+    return 1 if (a & (align - 1)) == 0 else 0
+
+
+@intrinsic("align.cast", mode="call")
+def align_cast(a: int, align: int) -> int:
+    if (a & (align - 1)) != 0:
+        raise CAlignError(a, align)
+    return a
+
+
 # ---------- C Debug Line Compilation (0 ns runtime overhead) ----------
 
 

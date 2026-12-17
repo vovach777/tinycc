@@ -198,7 +198,7 @@ MUST_PASS = [
             int __unaligned *u1 = n;
             int_u *u2 = n;
             int_a2 *u3 = n;
-            int *e = (int *)&s->b;
+            int *e = __builtin_unsafe_align_cast(int *, &s->b);
             (void)u1; (void)u2; (void)u3; (void)e;
         }
     """),
@@ -229,7 +229,7 @@ MUST_PASS = [
     """),
     ("explicit_cast_to_a2_assign_a2_ok", """
         void f(struct P1 *s) {
-            int_a2 *q = (int_a2 *)&s->b;
+            int_a2 *q = __builtin_unsafe_align_cast(int_a2 *, &s->b);
             (void)q;
         }
     """),
@@ -282,7 +282,7 @@ MUST_PASS = [
             int_u *u3 = (int *)addr;
             void *vp = (void *)addr;
             char *cp = (char *)addr;
-            int *via_void = (int *)(void *)addr;
+            int *via_void = __builtin_unsafe_align_cast(int *, (void *)addr);
             (void)u1; (void)u2; (void)u3; (void)vp; (void)cp; (void)via_void;
         }
     """),
@@ -307,7 +307,7 @@ IR_CHECKS = [
     (
         "ir_explicit_cast_add_vs_strip_via_var",
         "int rd_cu(int *p) { return *(int __unaligned *)p; }\nvoid wr_cu(int *p, int v) { *(int __unaligned *)p = v; }",
-        "int rd_ca(int __unaligned *u) { int *q = (int *)u; return *q; }\nvoid wr_ca(int __unaligned *u, int v) { int *q = (int *)u; *q = v; }",
+        "int rd_ca(int __unaligned *u) { int *q = __builtin_unsafe_align_cast(int *, u); return *q; }\nvoid wr_ca(int __unaligned *u, int v) { int *q = __builtin_unsafe_align_cast(int *, u); *q = v; }",
     ),
     (
         "ir_immediate_cast_deref_stays_safe",
