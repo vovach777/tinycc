@@ -326,12 +326,17 @@ static void sanitize_sym_name(const char *raw, int sym_idx, char *buf, int bufsz
 static void get_elf_sym_pcc_name(int sym_idx, char *buf, int bufsz)
 {
     if (sym_idx <= 0 || !symtab_section) {
-        snprintf(buf, bufsz, "_sym_%d", sym_idx);
+        snprintf(buf, bufsz, "~_sym_%d", sym_idx);
         return;
     }
     ElfW(Sym) *esym = &((ElfW(Sym) *)symtab_section->data)[sym_idx];
     const char *raw = (const char *)symtab_section->link->data + esym->st_name;
-    sanitize_sym_name(raw, sym_idx, buf, bufsz);
+    if (ELFW(ST_BIND)(esym->st_info) == STB_LOCAL && bufsz > 2) {
+        buf[0] = '~';
+        sanitize_sym_name(raw, sym_idx, buf + 1, bufsz - 1);
+    } else {
+        sanitize_sym_name(raw, sym_idx, buf, bufsz);
+    }
 }
 
 static void get_tcc_sym_pcc_name(Sym *sym, char *buf, int bufsz)

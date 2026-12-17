@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Pure-Python ELF64 section reader and binary IR decoder for TinyCC .pccir (PIR\\x01) and .astir (AIR\\x01)."""
 
+import re
 import struct
 import sys
 from typing import Dict, List, Tuple
@@ -86,9 +87,14 @@ def _iter_chunks(sec: bytes, expected_magic: bytes):
         yield strtab, payload, p
 
 
+_LOCAL_SYM_RE = re.compile(r"~([A-Za-z_][A-Za-z0-9_]*)")
+
+
 def decode_pccir_section(sec: bytes) -> str:
     lines: List[str] = []
-    for strtab, payload, p in _iter_chunks(sec, b"PIR\x01"):
+    for u_idx, (strtab, payload, p) in enumerate(_iter_chunks(sec, b"PIR\x01")):
+        # Scope STB_LOCAL symbols (~name) per translation-unit chunk, like LTO internal linkage
+        strtab = [_LOCAL_SYM_RE.sub(rf"_u{u_idx}_\1", s) if "~" in s else s for s in strtab]
         end = len(payload)
         while p < end:
             tag = payload[p]

@@ -752,8 +752,13 @@ _fmin, _fmax, _isnan, _isinf, _isfinite, _signbit = _lm.fmin, _lm.fmax, _lm.isna
 """
 
 
+_LOCAL_SYM_RE = re.compile(r"~([A-Za-z_][A-Za-z0-9_]*)")
+
+
 class PccirMaterializer:
     def __init__(self, text: str):
+        if "~" in text:
+            text = _LOCAL_SYM_RE.sub(r"_u0_\1", text)
         self.lines = text.splitlines()
         self.deffn: List[str] = []
         self.deffn_set: Set[str] = set()
@@ -880,10 +885,12 @@ class PccirMaterializer:
 
     def _measure_statics(self) -> None:
         cur: Optional[str] = None
+        cur_off = 0
         for d in self.data_lines:
             if d.kind == "LABEL":
                 self._stat_get(d.name)
                 cur = d.name
+                cur_off = 0
                 continue
             if d.kind == "COMM":
                 obj = self._stat_get(d.name)
@@ -893,6 +900,7 @@ class PccirMaterializer:
             if d.kind in ("SKIP", "BYTE") and d.name:
                 self._stat_get(d.name)
                 cur = d.name
+                cur_off = 0
             if cur is None:
                 continue
             obj = self.sobj[cur]
@@ -900,15 +908,17 @@ class PccirMaterializer:
                 w = d.width if d.width else self.acc_width.get(cur, 8)
                 if w == 0:
                     w = 8
-                obj[1] += w
+                cur_off += w
             elif d.kind == "BYTE":
-                obj[1] += len(_parse_oct_bytes(d.rest))
+                cur_off += len(_parse_oct_bytes(d.rest))
             elif d.kind == "FLTF":
-                obj[1] += 4 if d.name == "f" else 8
+                cur_off += 4 if d.name == "f" else 8
             elif d.kind == "FLTX":
-                obj[1] += 4 if d.ftype == T_FLOAT else 8
+                cur_off += 4 if d.ftype == T_FLOAT else 8
             elif d.kind == "SKIP":
-                obj[1] += d.val
+                cur_off += d.val
+            if cur_off > obj[1]:
+                obj[1] = cur_off
 
         addr = 8
         for name in self.sobj_order:
@@ -924,9 +934,13 @@ class PccirMaterializer:
         for d in self.data_lines:
             if d.kind == "LABEL":
                 cur = d.name if d.name in self.sobj else None
+                if cur is not None:
+                    self.sobj[cur][2] = 0
                 continue
             if d.kind in ("SKIP", "BYTE") and d.name:
                 cur = d.name if d.name in self.sobj else None
+                if cur is not None:
+                    self.sobj[cur][2] = 0
             if d.kind == "COMM" or cur is None:
                 continue
             obj = self.sobj[cur]
