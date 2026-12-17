@@ -153,6 +153,13 @@ static int astir_is_float_ty(const char *ty)
     return ty[0] == 'f';
 }
 
+static int astir_is_unaligned(const SValue *sv, const char *ty)
+{
+    if (strcmp(ty, "i8") == 0 || strcmp(ty, "u8") == 0 || strcmp(ty, "bool") == 0)
+        return 0;
+    return ((sv->r & VT_UNALIGNED) || VT_RALIGN_CODE(sv->type.t)) ? 1 : 0;
+}
+
 static int is_func_type(const CType *ct)
 {
     return ct && (ct->t & VT_BTYPE) == VT_FUNC;
@@ -389,20 +396,22 @@ static char *sv_to_expr(SValue *sv, char *ty_out, int ty_sz)
                 return astr_fmt("%s", sname);
             char *addr = sv->c.i ? astr_fmt("(%s + %lld)", sname, (long long)sv->c.i)
                                  : astr_fmt("%s", sname);
+            int unal = astir_is_unaligned(sv, ty);
             char *res;
             if (is_fnptr_type(&sv->type) || is_func_type(&sv->type))
-                res = astr_fmt("_addr_to_fn(ld_u64(%s))", addr);
+                res = astr_fmt("_addr_to_fn(%s(%s))", unal ? "ldu_u64" : "ld_u64", addr);
             else
-                res = astr_fmt("ld_%s(%s)", ty, addr);
+                res = astr_fmt("%s_%s(%s)", unal ? "ldu" : "ld", ty, addr);
             tcc_free(addr);
             return res;
         }
     }
     if (v < VT_CONST && (fr & VT_LVAL)) {
+        int unal = astir_is_unaligned(sv, ty);
         clear_reg_has_call(v);
         if (is_fnptr_type(&sv->type) || is_func_type(&sv->type))
-            return astr_fmt("_addr_to_fn(ld_u64(%s))", get_reg_expr(v));
-        return astr_fmt("ld_%s(%s)", ty, get_reg_expr(v));
+            return astr_fmt("_addr_to_fn(%s(%s))", unal ? "ldu_u64" : "ld_u64", get_reg_expr(v));
+        return astr_fmt("%s_%s(%s)", unal ? "ldu" : "ld", ty, get_reg_expr(v));
     }
     if (v == VT_CMP) {
         return astr_fmt("%s", cmp_expr ? cmp_expr : "0");
@@ -526,19 +535,23 @@ ST_FUNC void store(int r, SValue *sv)
         snapshot_dependent_regs(name, r);
         asb_printf(&func_body, "  SET %s:%s = %s\n", name, ty, val);
     } else if (v == VT_CONST && (fr & VT_SYM)) {
+        int unal = astir_is_unaligned(sv, ty);
+        const char *pfx = unal ? "u:" : "";
         const char *name = get_tok_str(sv->sym->v, NULL);
         char *addr = sv->c.i ? astr_fmt("(%s + %lld)", name, (long long)sv->c.i)
                              : astr_fmt("%s", name);
         if (is_fnptr_type(&sv->type))
-            asb_printf(&func_body, "  STORE u64 [%s] = _fn_to_addr(%s)\n", addr, val);
+            asb_printf(&func_body, "  STORE %su64 [%s] = _fn_to_addr(%s)\n", pfx, addr, val);
         else
-            asb_printf(&func_body, "  STORE %s [%s] = %s\n", ty, addr, val);
+            asb_printf(&func_body, "  STORE %s%s [%s] = %s\n", pfx, ty, addr, val);
         tcc_free(addr);
     } else if (v < VT_CONST) {
+        int unal = astir_is_unaligned(sv, ty);
+        const char *pfx = unal ? "u:" : "";
         if (is_fnptr_type(&sv->type))
-            asb_printf(&func_body, "  STORE u64 [%s] = _fn_to_addr(%s)\n", get_reg_expr(v), val);
+            asb_printf(&func_body, "  STORE %su64 [%s] = _fn_to_addr(%s)\n", pfx, get_reg_expr(v), val);
         else
-            asb_printf(&func_body, "  STORE %s [%s] = %s\n", ty, get_reg_expr(v), val);
+            asb_printf(&func_body, "  STORE %s%s [%s] = %s\n", pfx, ty, get_reg_expr(v), val);
     }
 }
 
@@ -1722,7 +1735,10 @@ static void astir_materialize_to_pycode(TCCState *s1)
                 int aidx = (int)air_rd_uleb(air_sec->data, &p, end);
                 int vidx = (int)air_rd_uleb(air_sec->data, &p, end);
                 py_indent(cur_out, depth);
-                asb_printf(cur_out, "st_%s(", strtab[tidx]);
+                if (strtab[tidx][0] == 'u' && strtab[tidx][1] == ':')
+                    asb_printf(cur_out, "stu_%s(", strtab[tidx] + 2);
+                else
+                    asb_printf(cur_out, "st_%s(", strtab[tidx]);
                 py_append_expr(cur_out, strtab[aidx]);
                 asb_append(cur_out, ", ", 2);
                 py_append_expr(cur_out, strtab[vidx]);

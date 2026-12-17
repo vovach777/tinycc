@@ -67,6 +67,7 @@ class ElfLoader:
             "u32": lambda v: int(v) & 0xFFFFFFFF,
             "i64": lambda v: _signed(v, 64),
             "u64": lambda v: int(v) & 0xFFFFFFFFFFFFFFFF,
+            "ptr": lambda v: int(v) & 0xFFFFFFFFFFFFFFFF,
             "f32": float,
             "f64": float,
             # Single process-wide LibPy FlatMemory & TLSFHeap via crt0
@@ -119,6 +120,7 @@ class ElfLoader:
             "ldu_u32": crt0.ldu_u32,
             "ldu_i64": crt0.ldu_i64,
             "ldu_u64": crt0.ldu_u64,
+            "ldu_ptr": crt0.ldu_u64,
             "ldu_f32": crt0.ldu_f32,
             "ldu_f64": crt0.ldu_f64,
             "stu_i8": crt0.stu_i8,
@@ -129,6 +131,7 @@ class ElfLoader:
             "stu_u32": crt0.stu_u32,
             "stu_i64": crt0.stu_i64,
             "stu_u64": crt0.stu_u64,
+            "stu_ptr": crt0.stu_u64,
             "stu_f32": crt0.stu_f32,
             "stu_f64": crt0.stu_f64,
             "load_i8": crt0.ld_i8,

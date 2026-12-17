@@ -503,6 +503,38 @@ def wrap_expr(expr: str, ty: int, abi: AbiSpec) -> str:
     return f"(((({expr}) + 0x{half:x}) & 0x{mask:x}) - 0x{half:x})"
 
 
+def _int_type_range(ty: int) -> Optional[Tuple[int, int]]:
+    """Return inclusive [lo, hi] range for an integer/pointer/bool C type, or None."""
+    if is_float(ty):
+        return None
+    if is_pointer(ty):
+        return (0, (1 << 64) - 1)
+    b = tybase(ty)
+    if b == T_BOOL:
+        return (0, 1)
+    bits = tybits(ty)
+    if bits <= 0:
+        return None
+    if is_unsigned(ty):
+        return (0, (1 << bits) - 1)
+    half = 1 << (bits - 1)
+    return (-half, half - 1)
+
+
+def _range_fits(src_ty: int, dst_ty: int) -> bool:
+    """True iff every value of C type `src_ty` is already a valid value of `dst_ty`."""
+    if is_float(src_ty) or is_float(dst_ty):
+        if is_float(src_ty) and is_float(dst_ty):
+            # f32 -> f32/f64 and f64 -> f64 need no conversion
+            return (not is_f32(dst_ty)) or is_f32(src_ty)
+        return False
+    sr = _int_type_range(src_ty)
+    dr = _int_type_range(dst_ty)
+    if sr is None or dr is None:
+        return False
+    return sr[0] >= dr[0] and sr[1] <= dr[1]
+
+
 # ---------- IR AST & Data structures ----------
 
 @dataclass
@@ -1177,6 +1209,81 @@ class PccirMaterializer:
             return ((m - addr_node.r.val) & 15) if m is not None else None
         return None
 
+    def _fits_in_type(self, n: Optional[Node], dst_ty: int) -> bool:
+        """True if `_emit_expr(n, ...)` is guaranteed to already lie in `dst_ty`'s exact range."""
+        if n is None:
+            return False
+        op = n.op
+        if op in (OP_PCONV, OP_FORCE):
+            return self._fits_in_type(n.l, dst_ty)
+        if op == OP_ICON:
+            dr = _int_type_range(dst_ty)
+            if dr is None:
+                return False
+            if n.name:
+                a = self._static_addr(n.name)
+                if n.name in self.deffn_set or a is None:
+                    # fn.to_addr returns id(f) in [0, 2^64-1]
+                    return dr[0] <= 0 and dr[1] >= (1 << 64) - 1
+                val = a + n.val
+                return dr[0] <= val <= dr[1]
+            if is_unsigned(n.ty):
+                bits = tybits(n.ty)
+                val = n.val & ((1 << bits) - 1) if 0 < bits < 64 else (n.val & 0xFFFFFFFFFFFFFFFF)
+            else:
+                val = n.val
+            return dr[0] <= val <= dr[1]
+        if op == OP_NAME:
+            if is_sou(n.ty) or objbytes(n.ty) == 0:
+                a = self._static_addr(n.name)
+                dr = _int_type_range(dst_ty)
+                return a is not None and dr is not None and dr[0] <= (a + n.val) <= dr[1]
+            # Scalar load from typed memory view: already in n.ty range
+            return _range_fits(n.ty, dst_ty)
+        if op == OP_UMUL:
+            if n.l is None:
+                return False
+            if objbytes(n.ty) == 0 and not is_float(n.ty) and not is_pointer(n.ty):
+                return self._fits_in_type(n.l, dst_ty)
+            po = is_slotplus(n.l)
+            if po is not None and po in self.pty and po not in self.pbad:
+                return _range_fits(self.pty[po], dst_ty)
+            lo = is_slotminus(n.l)
+            if lo is not None and lo in self.loc_ty and lo not in self.lbad:
+                return _range_fits(self.loc_ty[lo], dst_ty)
+            # Load from typed memory view / rd_u_*: already in n.ty range
+            return _range_fits(n.ty, dst_ty)
+        if op == OP_OREG and n.rval == 5:
+            if n.val < 0:
+                lo = -n.val
+                if lo in self.loc_ty and lo not in self.lbad:
+                    return _range_fits(self.loc_ty[lo], dst_ty)
+                return _range_fits(n.ty, dst_ty)
+            po = n.val
+            if po in self.pty and po not in self.pbad:
+                return _range_fits(self.pty[po], dst_ty)
+            return _range_fits(n.ty, dst_ty)
+        if op == OP_TEMP:
+            if n.rval in self.memtemps:
+                return _range_fits(n.ty, dst_ty)
+            # Register temp holds value already wrapped to its type on assignment
+            return _range_fits(n.ty, dst_ty)
+        if op in COMPARE_OPS:
+            dr = _int_type_range(dst_ty)
+            return dr is not None and dr[0] <= 0 and dr[1] >= 1
+        if op in (OP_SCONV, OP_UMINUS, OP_COMPL, OP_PLUS, OP_MINUS, OP_MUL, OP_AND, OP_OR, OP_ER, OP_LS, OP_DIV, OP_MOD):
+            # These expressions already wrap their result to n.ty inside _emit_expr
+            if not is_float(n.ty) and _range_fits(n.ty, dst_ty):
+                return True
+            if is_float(n.ty) and _range_fits(n.ty, dst_ty):
+                return True
+        return False
+
+    def _wrap_if_needed(self, expr: str, node: Optional[Node], dst_ty: int) -> str:
+        if self._fits_in_type(node, dst_ty):
+            return expr
+        return wrap_expr(expr, dst_ty, self.abi)
+
     def _emit_vload(self, ty: int, addr_expr: str, addr_node: Optional[Node] = None, const_addr: Optional[int] = None) -> str:
         tkey, sh = abi_type_key(ty)
         km = self._known_mod(addr_node, const_addr)
@@ -1305,7 +1412,7 @@ class PccirMaterializer:
                 return wrap_expr(f"int({s_expr})", ty, self.abi)
             if tybase(ty) == T_BOOL and not is_pointer(ty):
                 return f"(1 if ({s_expr}) else 0)"
-            return wrap_expr(s_expr, ty, self.abi)
+            return self._wrap_if_needed(s_expr, src, ty)
 
         if op in (OP_PCONV, OP_FORCE):
             return self._emit_expr(n.l, ty)
@@ -1316,16 +1423,16 @@ class PccirMaterializer:
             if lhs is None:
                 return r_expr
             if lhs.op == OP_TEMP and lhs.rval not in self.memtemps:
-                return f"(t{lhs.rval} := {wrap_expr(r_expr, lhs.ty, self.abi)})"
+                return f"(t{lhs.rval} := {self._wrap_if_needed(r_expr, rhs, lhs.ty)})"
             if lhs.op == OP_REG:
                 return f"(a{lhs.rval} := {r_expr})"
             if lhs.op == OP_UMUL and lhs.l is not None:
                 po = is_slotplus(lhs.l)
                 if po is not None and po in self.pty and po not in self.pbad:
-                    return f"(p{po} := {wrap_expr(r_expr, lhs.ty, self.abi)})"
+                    return f"(p{po} := {self._wrap_if_needed(r_expr, rhs, lhs.ty)})"
                 lo = is_slotminus(lhs.l)
                 if lo is not None and lo in self.loc_ty and lo not in self.lbad:
-                    return f"(l{lo} := {wrap_expr(r_expr, lhs.ty, self.abi)})"
+                    return f"(l{lo} := {self._wrap_if_needed(r_expr, rhs, lhs.ty)})"
             tkey, _ = abi_type_key(lhs.ty)
             return self.abi.emit(f"asg.{tkey}", a=self._emit_saddr(lhs), v=wrap_expr(r_expr, lhs.ty, self.abi))
 
@@ -1409,7 +1516,7 @@ class PccirMaterializer:
                     off = self.memtemps[lhs.rval]
                     out.append(f"{pad}{self._emit_vstore(lhs.ty, f'fb - {off}', r_expr, const_addr=-off)}")
                 else:
-                    out.append(f"{pad}t{lhs.rval} = {wrap_expr(r_expr, lhs.ty, self.abi)}")
+                    out.append(f"{pad}t{lhs.rval} = {self._wrap_if_needed(r_expr, rhs, lhs.ty)}")
                 return False
             if lhs.op == OP_REG:
                 out.append(f"{pad}a{lhs.rval} = {r_expr}")
@@ -1423,11 +1530,11 @@ class PccirMaterializer:
             if lhs.op == OP_UMUL and lhs.l is not None:
                 po = is_slotplus(lhs.l)
                 if po is not None and po in self.pty and po not in self.pbad:
-                    out.append(f"{pad}p{po} = {wrap_expr(r_expr, lhs.ty, self.abi)}")
+                    out.append(f"{pad}p{po} = {self._wrap_if_needed(r_expr, rhs, lhs.ty)}")
                     return False
                 lo = is_slotminus(lhs.l)
                 if lo is not None and lo in self.loc_ty and lo not in self.lbad:
-                    out.append(f"{pad}l{lo} = {wrap_expr(r_expr, lhs.ty, self.abi)}")
+                    out.append(f"{pad}l{lo} = {self._wrap_if_needed(r_expr, rhs, lhs.ty)}")
                     return False
                 out.append(f"{pad}{self._emit_vstore(lhs.ty, self._emit_expr(lhs.l, lhs.l.ty), r_expr, addr_node=lhs.l)}")
                 return False
@@ -1435,13 +1542,13 @@ class PccirMaterializer:
                 if lhs.val < 0:
                     lo = -lhs.val
                     if lo in self.loc_ty and lo not in self.lbad:
-                        out.append(f"{pad}l{lo} = {wrap_expr(r_expr, lhs.ty, self.abi)}")
+                        out.append(f"{pad}l{lo} = {self._wrap_if_needed(r_expr, rhs, lhs.ty)}")
                     else:
                         out.append(f"{pad}{self._emit_vstore(lhs.ty, f'fb - {lo}', r_expr, const_addr=-lo)}")
                 else:
                     po = lhs.val
                     if po in self.pty and po not in self.pbad:
-                        out.append(f"{pad}p{po} = {wrap_expr(r_expr, lhs.ty, self.abi)}")
+                        out.append(f"{pad}p{po} = {self._wrap_if_needed(r_expr, rhs, lhs.ty)}")
                     else:
                         out.append(f"{pad}{self._emit_vstore(lhs.ty, f'fb + {po}', r_expr, const_addr=po)}")
                 return False

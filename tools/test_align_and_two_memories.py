@@ -1,19 +1,15 @@
 #!/usr/bin/env python3
-"""Tests for BUGREPORT: unaligned access in PCCIR (Defect 1) and two memories in elf_run (Defect 2).
-
-Checks:
-  1. Single process memory (LibPy FlatMemory) & crt0 intrinsics in elf_run (no FlatMemoryFabric).
-  2. Shared memory identity across ASTIR + elf_run and PCCIR + crt0 in the same process.
-  3. Minimal reproducer from BUGREPORT (rd_void(buf + OFF)) across both ASTIR + elf_run
-     and PCCIR + crt0 for OFF in (0, 1, 2, 4) and BYTE in (0..3):
-     - OFF=0, 4: exact bytes match native x86.
-     - OFF=1, 2: both chains agree (same crt0.ld_i32 intrinsic) and currently exhibit
-       Defect 1 (silent neighbor word 11 22 33 44) pending Vladimir's decision on where
-       to trap unaligned pointer access.
+"""Tests for BUGREPORT v2:
+  - Defect 1: unaligned access in PCCIR (reproduced, XFAIL pending Vladimir's trap-site decision).
+  - Defect 2: single process memory (LibPy FlatMemory) & crt0 intrinsics in elf_run (FIXED).
+  - Defect 3: void* alignment roundtrip (var vs imm, __unaligned laundering; reproduced, XFAIL pending decision).
+  - Defect 4: ASTIR __unaligned & packed struct -> ldu_*/stu_* (FIXED).
+  - Item 5: no redundant wrap/mask on loads, params, or in-range constants in PCCIR (FIXED).
 """
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -25,6 +21,7 @@ TINYCC_DIR = TOOLS_DIR.parent
 sys.path.insert(0, str(TOOLS_DIR))
 
 import crt0
+import elf_ir
 import elf_run
 import pccir_to_py
 
@@ -35,57 +32,73 @@ int rd_void(void *v){ int *p = (int *)v; return *p; }
 int main(void){ return (rd_void(buf + OFF) >> (8*BYTE)) & 0xff; }
 """
 
+ASTIR_UNALIGNED_C = """\
+struct __attribute__((packed)) P { unsigned char tag; int x; };
+unsigned char buf[16] = {0x11,0x22,0x33,0x44,0x55,0x66,0x77,0x88,
+                         0x99,0xaa,0xbb,0xcc,0xdd,0xee,0xff,0x00};
+int u1_var(int __unaligned *p) { void *v = p; int __unaligned *q = (int __unaligned *)v; return *q; }
+int u1_imm(int __unaligned *p) { return *(int __unaligned *)(void *)p; }
+void u1_st(int __unaligned *p, int val) { *p = val; }
+int rd_packed(struct P *s) { return s->x; }
+void wr_packed(struct P *s, int v) { s->x = v; }
+int main(void) {
+    int a = u1_var((int __unaligned *)(buf + 1));
+    int b = u1_imm((int __unaligned *)(buf + 2));
+    u1_st((int __unaligned *)(buf + 1), 0x12345678);
+    int c = u1_var((int __unaligned *)(buf + 1));
+    struct P *ps = (struct P *)buf;
+    int d = rd_packed(ps);
+    wr_packed(ps, 0x01020304);
+    int e = rd_packed(ps);
+    return (a == 0x55443322) + (b == 0x66554433) + (c == 0x12345678) + (d == 0x12345678) + (e == 0x01020304);
+}
+"""
+
+VOIDPTR_ROUNDTRIP_C = """\
+typedef long long i64;
+int a4_var(int *p) { void *v = p; int *q = (int *)v; return *q; }
+int a4_imm(int *p) { return *(int *)(void *)p; }
+i64 a8_var(i64 *p) { void *v = p; i64 *q = (i64 *)v; return *q; }
+i64 a8_imm(i64 *p) { return *(i64 *)(void *)p; }
+int u1_launder(int __unaligned *p) { void *v = p; int *q = (int *)v; return *q; }
+int u1_launder_imm(int __unaligned *p) { return *(int *)(void *)p; }
+int main(void) { return 0; }
+"""
+
 
 def _check_single_memory_and_crt0_intrinsics() -> None:
     import libpy
     from libpy.process import FlatMemory
 
-    # 1. FlatMemoryFabric must be gone from elf_run
     assert not hasattr(elf_run, "FlatMemoryFabric"), (
         "Defect 2: elf_run still defines FlatMemoryFabric"
     )
-
-    # 2. crt0 must be backed by LibPy's process-wide FlatMemory
     rt = libpy.get_runtime()
     assert isinstance(crt0.M, FlatMemory), f"crt0.M is {type(crt0.M)}, expected LibPy FlatMemory"
     assert crt0.M is rt.mem, "crt0.M is not libpy.get_runtime().mem"
     assert crt0._heap is rt.heap, "crt0._heap is not libpy.get_runtime().heap"
 
-    # 3. ElfLoader must bind to the exact same LibPy FlatMemory & crt0 intrinsics
     loader = elf_run.ElfLoader(["."])
-    assert loader.ns.get("M") is rt.mem, "ElfLoader.ns['M'] is not LibPy FlatMemory"
-    assert loader.ns.get("builtin_mem") is rt.mem.buf, (
-        "ElfLoader.ns['builtin_mem'] is not LibPy FlatMemory.buf"
-    )
-    assert loader.ns.get("builtin_malloc") == rt.heap.malloc, (
-        "ElfLoader.ns['builtin_malloc'] is not LibPy TLSFHeap.malloc"
-    )
-    assert loader.ns.get("builtin_free") == rt.heap.free, (
-        "ElfLoader.ns['builtin_free'] is not LibPy TLSFHeap.free"
-    )
-    assert loader.ns.get("builtin_realloc") == rt.heap.realloc, (
-        "ElfLoader.ns['builtin_realloc'] is not LibPy TLSFHeap.realloc"
-    )
+    assert loader.ns.get("M") is rt.mem
+    assert loader.ns.get("builtin_mem") is rt.mem.buf
+    assert loader.ns.get("builtin_malloc") == rt.heap.malloc
+    assert loader.ns.get("builtin_free") == rt.heap.free
+    assert loader.ns.get("builtin_realloc") == rt.heap.realloc
 
-    # 4. All ld_*, st_*, load_* in ElfLoader.ns must point directly to crt0 intrinsics
     for ty in ("i8", "u8", "i16", "u16", "i32", "u32", "i64", "u64", "f32", "f64"):
-        assert loader.ns[f"ld_{ty}"] is getattr(crt0, f"ld_{ty}"), (
-            f"ElfLoader.ns['ld_{ty}'] is not crt0.ld_{ty}"
-        )
-        assert loader.ns[f"load_{ty}"] is getattr(crt0, f"ld_{ty}"), (
-            f"ElfLoader.ns['load_{ty}'] is not crt0.ld_{ty}"
-        )
-        assert loader.ns[f"st_{ty}"] is getattr(crt0, f"st_{ty}"), (
-            f"ElfLoader.ns['st_{ty}'] is not crt0.st_{ty}"
-        )
-    assert loader.ns["ld_ptr"] is crt0.ld_u64, "ld_ptr is not crt0.ld_u64"
-    assert loader.ns["load_ptr"] is crt0.ld_u64, "load_ptr is not crt0.ld_u64"
-    assert loader.ns["st_ptr"] is crt0.st_u64, "st_ptr is not crt0.st_u64"
-    print("PASS single_memory_and_crt0_intrinsics (LibPy FlatMemory + crt0 ld_*/st_*)")
+        assert loader.ns[f"ld_{ty}"] is getattr(crt0, f"ld_{ty}")
+        assert loader.ns[f"load_{ty}"] is getattr(crt0, f"ld_{ty}")
+        assert loader.ns[f"st_{ty}"] is getattr(crt0, f"st_{ty}")
+        assert loader.ns[f"ldu_{ty}"] is getattr(crt0, f"ldu_{ty}")
+        assert loader.ns[f"stu_{ty}"] is getattr(crt0, f"stu_{ty}")
+    assert loader.ns["ld_ptr"] is crt0.ld_u64
+    assert loader.ns["st_ptr"] is crt0.st_u64
+    assert loader.ns["ldu_ptr"] is crt0.ldu_u64
+    assert loader.ns["stu_ptr"] is crt0.stu_u64
+    print("PASS Defect2: single_memory_and_crt0_intrinsics (LibPy FlatMemory + crt0)")
 
 
 def _check_cross_chain_shared_memory() -> None:
-    """ASTIR + elf_run and PCCIR + crt0 share the exact same LibPy FlatMemory in-process."""
     tmp = Path(tempfile.mkdtemp(prefix="test_shared_mem_"))
     try:
         astir_c = tmp / "writer.c"
@@ -115,7 +128,7 @@ def _check_cross_chain_shared_memory() -> None:
         pccir_ns: dict = {}
         exec(compile(pccir_py.read_text(encoding="utf-8"), str(pccir_py), "exec"), pccir_ns)
         read_magic = pccir_ns["_read_magic"]
-        assert pccir_ns["M"] is loader.ns.get("M") is crt0.M, "PCCIR and ASTIR M objects differ"
+        assert pccir_ns["M"] is loader.ns.get("M") is crt0.M
 
         addr = crt0._heap.malloc(16)
         try:
@@ -124,7 +137,64 @@ def _check_cross_chain_shared_memory() -> None:
             assert got == 0x13572468, f"Expected 0x13572468 across chains, got 0x{got:x}"
         finally:
             crt0._heap.free(addr)
-        print("PASS cross_chain_shared_memory (ASTIR write -> PCCIR read via same LibPy FlatMemory)")
+        print("PASS Defect2: cross_chain_shared_memory (ASTIR write -> PCCIR read)")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _check_astir_unaligned() -> None:
+    """Defect 4: ASTIR emits ldu_*/stu_* for __unaligned and packed struct fields."""
+    tmp = Path(tempfile.mkdtemp(prefix="test_astir_unal_"))
+    try:
+        src = tmp / "u.c"
+        elf = tmp / "u.elf"
+        src.write_text(ASTIR_UNALIGNED_C, encoding="utf-8")
+        subprocess.check_call([str(TINYCC_DIR / "astir-tcc"), str(src), "-o", str(elf)])
+        py = elf_ir.read_elf64_sections(elf.read_bytes())[".pycode"].decode("utf-8")
+        assert "ldu_i32(" in py, f"Expected ldu_i32 in ASTIR .pycode:\n{py}"
+        assert "stu_i32(" in py, f"Expected stu_i32 in ASTIR .pycode:\n{py}"
+        assert "ld_i32(" not in py, f"Unexpected aligned ld_i32 in __unaligned code:\n{py}"
+        assert "st_i32(" not in py, f"Unexpected aligned st_i32 in __unaligned code:\n{py}"
+        rc = subprocess.call([sys.executable, str(TOOLS_DIR / "elf_run.py"), str(elf)])
+        assert rc == 5, f"ASTIR __unaligned + packed test expected rc=5, got {rc}"
+        print("PASS Defect4: ASTIR __unaligned & packed -> ldu_*/stu_* (5/5)")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _check_voidptr_roundtrip_and_no_read_masks() -> None:
+    """Defect 3 (document var vs imm & laundering) + Item 5 (no redundant read masks in PCCIR)."""
+    tmp = Path(tempfile.mkdtemp(prefix="test_voidptr_rt_"))
+    try:
+        src = tmp / "rt.c"
+        obj = tmp / "rt.o"
+        src.write_text(VOIDPTR_ROUNDTRIP_C, encoding="utf-8")
+        subprocess.check_call([str(TINYCC_DIR / "pccir-tcc"), "-c", str(src), "-o", str(obj)])
+        py = pccir_to_py.materialize_file(str(obj))
+
+        def _fn_body(name: str) -> str:
+            m = re.search(rf"^def _{name}\b.*?(?=^def |\Z)", py, re.M | re.S)
+            assert m, f"Function _{name} not found"
+            return m.group(0)
+
+        # Item 5: a4_var must have no redundant mask on param or M.u64/M.i32 loads
+        b_a4_var = _fn_body("a4_var")
+        assert "t1 = p8\n" in b_a4_var, f"Item 5: redundant param mask in a4_var:\n{b_a4_var}"
+        assert "t1 = M.i32[(t1) >> 2]\n" in b_a4_var, (
+            f"Item 5: redundant SX32 mask on M.i32 load in a4_var:\n{b_a4_var}"
+        )
+        assert not re.search(r"t1 = \(\(M\.u64\[", b_a4_var), (
+            f"Item 5: redundant & _M64 on M.u64 load in a4_var:\n{b_a4_var}"
+        )
+        print("PASS Item5: no redundant wrap/mask on param/load in PCCIR a4_var")
+
+        # Defect 3 (open): var vs imm divergence & __unaligned laundering via void*
+        b_a4_imm = _fn_body("a4_imm")
+        b_u1_launder = _fn_body("u1_launder")
+        b_u1_launder_imm = _fn_body("u1_launder_imm")
+        assert "_crt0.mem_copy(" in b_a4_imm and "M.i32[(t1) >> 2]" in b_a4_var
+        assert "M.i32[(t1) >> 2]" in b_u1_launder and "_crt0.mem_copy(" in b_u1_launder_imm
+        print("XFAIL(Defect3-open): PCCIR a4_var(M.i32) vs a4_imm(mem_copy) and u1_launder(M.i32) reproduced")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -142,7 +212,6 @@ def _run_repro_both_chains(off: int) -> tuple[list[int], list[int]]:
         )
         for byte_idx in range(4):
             defs = [f"-DOFF={off}", f"-DBYTE={byte_idx}"]
-            # ASTIR + elf_run
             elf_path = tmp / f"c_{byte_idx}.elf"
             subprocess.check_call(
                 [str(TINYCC_DIR / "astir-tcc"), *defs, str(src), "-o", str(elf_path)]
@@ -150,7 +219,6 @@ def _run_repro_both_chains(off: int) -> tuple[list[int], list[int]]:
             rc_a = subprocess.call([sys.executable, str(TOOLS_DIR / "elf_run.py"), str(elf_path)], env=env)
             astir_bytes.append(rc_a)
 
-            # PCCIR + crt0
             obj_path = tmp / f"c_{byte_idx}.o"
             py_path = tmp / f"c_{byte_idx}.py"
             subprocess.check_call(
@@ -182,16 +250,16 @@ def _check_repro_alignment_table() -> None:
             )
             print(f"PASS repro OFF={off}: ASTIR=[{a_hex}] PCCIR=[{p_hex}]")
         else:
-            # Defect 1 (open pending Vladimir's decision on trap site):
-            # document current silent-misalign behavior without silently hacking a fix.
-            print(f"XFAIL(Defect1-open) repro OFF={off}: ASTIR=[{a_hex}] PCCIR=[{p_hex}] (silent aligned word, awaiting trap-site decision)")
+            print(f"XFAIL(Defect1-open) repro OFF={off}: ASTIR=[{a_hex}] PCCIR=[{p_hex}]")
 
 
 def main() -> None:
     _check_single_memory_and_crt0_intrinsics()
     _check_cross_chain_shared_memory()
+    _check_astir_unaligned()
+    _check_voidptr_roundtrip_and_no_read_masks()
     _check_repro_alignment_table()
-    print("ALL align_and_two_memories checks PASSED (Defect 2 fixed; Defect 1 reproduced & awaiting decision)")
+    print("ALL align_and_two_memories v2 checks PASSED (Defects 2, 4 & Item 5 fixed; Defects 1 & 3 reproduced)")
 
 
 if __name__ == "__main__":
