@@ -1,24 +1,29 @@
 #!/usr/bin/env python3
 """
-Materialize TinyCC TCC_TARGET_PCCIR (.pccir / ELF64 .pccir section) into standalone Python using LibPy.
+Dumb ABI-driven materializer for TinyCC TCC_TARGET_PCCIR (.pccir / ELF64 .pccir).
 
-Follows the same library + CLI pattern as tools/astir_to_py.py:
-  - materialize_pccir(text: str) -> str
-  - materialize_elf(raw: bytes) -> str
-  - materialize_file(path: str) -> str
-  - CLI: pccir_to_py.py [input.o|input.pccir] [output.py]
+Zero knowledge of LibPy internals: all runtime init, memory access templates
+(ld.*/st.*/ldu.*/stu.*/asg.*), heap/lifecycle ops, and external C symbol bindings
+come verbatim from a single-line, indent-free ABI resource header (libpy_abi.h).
 
-Runtime model:
-  - Direct LibPy FlatMemory M.* views (M.buf, M.i8, M.i16, M.u16, M.i32, M.u32, M.i64, M.u64, M.f32, M.f64)
-  - 256 x 64 B (16 KiB) fast stack SP..HP with automatic heap fallback when _spn > HP
-  - Frames > 256 B allocated directly on heap (_malloc/_free) with try/finally unwind
+Missing ABI templates or unresolved external C symbols fail at link/materialize
+time with AbiLinkError (never NameError at runtime).
+
+API:
+  - load_abi(path: Optional[str] = None) -> AbiSpec
+  - materialize_pccir(text: str, abi: Optional[AbiSpec] = None) -> str
+  - materialize_elf(raw: bytes, abi: Optional[AbiSpec] = None) -> str
+  - materialize_file(path: str, abi: Optional[AbiSpec] = None) -> str
+  - CLI: pccir_to_py.py [--abi path/to/libpy_abi.h] [input.o|input.pccir] [output.py]
 """
 from __future__ import annotations
 
+import ast
 import os
 import re
 import sys
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
 
 # ---------- PCC IR type & opcode constants (matching tinycc/pccir-gen.c) ----------
@@ -112,6 +117,123 @@ SETJMP_NAMES = {
 
 FAST_STACK_BYTES = 256 * 64  # 16 KiB
 HEAP_FRAME_THRESHOLD = 256
+_LOCAL_SYM_RE = re.compile(r"~([A-Za-z_][A-Za-z0-9_]*)")
+_PLACEHOLDER_RE = re.compile(r"%([a-z][a-z0-9]*)")
+
+
+# ---------- ABI Resource Loader & Link-Time Validator ----------
+
+class AbiLinkError(Exception):
+    """Raised at link/materialize time when an ABI template or external symbol is missing."""
+
+
+@dataclass
+class AbiSpec:
+    version: int = 0
+    source_path: str = ""
+    inits: List[str] = field(default_factory=list)
+    ops: Dict[str, str] = field(default_factory=dict)
+    syms: Dict[str, str] = field(default_factory=dict)  # c_name -> expr
+    fns: Dict[str, str] = field(default_factory=dict)   # c_name -> single-line def
+
+    def emit(self, key: str, **kwargs: str) -> str:
+        tmpl = self.ops.get(key)
+        if tmpl is None:
+            raise AbiLinkError(f"Missing ABI op template '{key}' in {self.source_path}")
+
+        def repl(m: re.Match) -> str:
+            pname = m.group(1)
+            if pname not in kwargs:
+                raise AbiLinkError(f"ABI op '{key}' expects placeholder '%{pname}'")
+            return kwargs[pname]
+
+        return _PLACEHOLDER_RE.sub(repl, tmpl)
+
+    def has_symbol(self, name: str) -> bool:
+        return name in self.syms or name in self.fns
+
+    def emit_symbol_binding(self, name: str) -> str:
+        if name in self.syms:
+            return f"{name} = {self.syms[name]}"
+        if name in self.fns:
+            return self.fns[name]
+        raise AbiLinkError(f"Unresolved external symbol '{name}' (not in ABI {self.source_path})")
+
+
+_PRAGMA_ANY_RE = re.compile(r"^#\s*pragma\s+pyabi\b")
+_PRAGMA_VERSION_RE = re.compile(r"^#\s*pragma\s+pyabi\s+version\s+(\d+)\s*$")
+_PRAGMA_INIT_RE = re.compile(r'^#\s*pragma\s+pyabi\s+init\s+(".*")\s*$')
+_PRAGMA_KV_RE = re.compile(r'^#\s*pragma\s+pyabi\s+(op|sym|fn)\s+([A-Za-z_][A-Za-z0-9_.]*)\s+(".*")\s*$')
+
+
+def _check_single_line(kind: str, key: str, snippet: str, path: str, lineno: int) -> str:
+    if "\n" in snippet or "\r" in snippet:
+        raise AbiLinkError(f"{path}:{lineno}: ABI {kind} '{key}' must be single-line")
+    if snippet != snippet.lstrip(" \t"):
+        raise AbiLinkError(f"{path}:{lineno}: ABI {kind} '{key}' must not have leading indentation")
+    return snippet
+
+
+def find_default_abi() -> Path:
+    env = os.environ.get("LIBPY_ABI")
+    if env:
+        p = Path(env)
+        if p.is_file():
+            return p
+        raise AbiLinkError(f"LIBPY_ABI={env!r} does not exist")
+    libpy_root = os.environ.get("LIBPY_ROOT")
+    if libpy_root:
+        cand = Path(libpy_root) / "libpy" / "include" / "libpy_abi.h"
+        if cand.is_file():
+            return cand
+    here = Path(__file__).resolve().parent.parent / "include" / "libpy_abi.h"
+    if here.is_file():
+        return here
+    raise AbiLinkError(f"Default ABI resource not found at {here} (set --abi or LIBPY_ABI)")
+
+
+def load_abi(path: Optional[str] = None) -> AbiSpec:
+    abi_path = Path(path) if path else find_default_abi()
+    if not abi_path.is_file():
+        raise AbiLinkError(f"ABI resource not found: {abi_path}")
+
+    spec = AbiSpec(source_path=str(abi_path))
+    for lineno, raw in enumerate(abi_path.read_text(encoding="utf-8").splitlines(), 1):
+        line = raw.strip()
+        if not _PRAGMA_ANY_RE.match(line):
+            continue
+        m = _PRAGMA_VERSION_RE.match(line)
+        if m:
+            spec.version = int(m.group(1))
+            continue
+        m = _PRAGMA_INIT_RE.match(line)
+        if m:
+            try:
+                val = ast.literal_eval(m.group(1))
+            except (SyntaxError, ValueError) as exc:
+                raise AbiLinkError(f"{abi_path}:{lineno}: invalid init string literal: {exc}") from exc
+            spec.inits.append(_check_single_line("init", f"line {lineno}", val, str(abi_path), lineno))
+            continue
+        m = _PRAGMA_KV_RE.match(line)
+        if m:
+            kind, key, lit = m.groups()
+            try:
+                val = ast.literal_eval(lit)
+            except (SyntaxError, ValueError) as exc:
+                raise AbiLinkError(f"{abi_path}:{lineno}: invalid {kind} '{key}' string literal: {exc}") from exc
+            snip = _check_single_line(kind, key, val, str(abi_path), lineno)
+            if kind == "op":
+                spec.ops[key] = snip
+            elif kind == "sym":
+                spec.syms[key] = snip
+            elif kind == "fn":
+                spec.fns[key] = snip
+            continue
+        raise AbiLinkError(f"{abi_path}:{lineno}: malformed #pragma pyabi directive: {line!r}")
+
+    if spec.version <= 0:
+        raise AbiLinkError(f"ABI resource {abi_path} missing '#pragma pyabi version <N>'")
+    return spec
 
 
 # ---------- Type helpers ----------
@@ -180,52 +302,25 @@ def deref_ty(ty: int) -> int:
     return ty
 
 
-def unaligned_suffix(ty: int) -> str:
+def abi_type_key(ty: int) -> Tuple[str, int]:
+    """Return (abi_type_suffix, align_shift) for PCCIR type."""
     if is_pointer(ty):
-        return "u64"
+        return "u64", 3
     b = tybase(ty)
     return {
-        T_CHAR: "i8", T_BOOL: "u8", T_UCHAR: "u8",
-        T_SHORT: "i16", T_USHORT: "u16",
-        T_INT: "i32", T_UNSIGNED: "u32",
-        T_LONG: "i64", T_LONGLONG: "i64",
-        T_ULONG: "u64", T_ULONGLONG: "u64",
-        T_FLOAT: "f32", T_DOUBLE: "f64", T_LDOUBLE: "f64",
-    }.get(b, "u64")
+        T_CHAR: ("i8", 0), T_BOOL: ("u8", 0), T_UCHAR: ("u8", 0),
+        T_SHORT: ("i16", 1), T_USHORT: ("u16", 1),
+        T_INT: ("i32", 2), T_UNSIGNED: ("u32", 2),
+        T_LONG: ("i64", 3), T_LONGLONG: ("i64", 3),
+        T_ULONG: ("u64", 3), T_ULONGLONG: ("u64", 3),
+        T_FLOAT: ("f32", 2), T_DOUBLE: ("f64", 3), T_LDOUBLE: ("f64", 3),
+    }.get(b, ("u64", 3))
 
 
-def view_for_type(ty: int) -> Tuple[str, int]:
-    """Return (view_expr, shift) for aligned FlatMemory M.* access."""
-    if is_pointer(ty):
-        return "M.u64", 3
-    b = tybase(ty)
-    if b == T_CHAR:
-        return "M.i8", 0
-    if b in (T_BOOL, T_UCHAR):
-        return "M.buf", 0
-    if b == T_SHORT:
-        return "M.i16", 1
-    if b == T_USHORT:
-        return "M.u16", 1
-    if b == T_INT:
-        return "M.i32", 2
-    if b == T_UNSIGNED:
-        return "M.u32", 2
-    if b in (T_LONG, T_LONGLONG):
-        return "M.i64", 3
-    if b in (T_ULONG, T_ULONGLONG):
-        return "M.u64", 3
-    if b == T_FLOAT:
-        return "M.f32", 2
-    if b in (T_DOUBLE, T_LDOUBLE):
-        return "M.f64", 3
-    return "M.u64", 3
-
-
-def wrap_expr(expr: str, ty: int) -> str:
-    """Wrap an integer/float Python expression to C type width/signedness."""
+def wrap_expr(expr: str, ty: int, abi: AbiSpec) -> str:
+    """Convert/wrap Python expression to exact C target type range at store/assign site."""
     if is_float(ty):
-        return f"f32({expr})" if is_f32(ty) else f"float({expr})"
+        return abi.emit("flt.f32", v=expr) if is_f32(ty) else f"float({expr})"
     if is_pointer(ty):
         return f"(({expr}) & _M64)"
     b = tybase(ty)
@@ -284,10 +379,10 @@ class FuncIR:
     entry_lbl: int
     ret_lbl: int = -1
     autos: int = 8
-    items: List[Tuple[str, object]] = field(default_factory=list)  # ("lbl", int) | ("stmt", Node)
-    params_hint: List[Tuple[int, int]] = field(default_factory=list)  # (off, ty)
-    stargs: List[Tuple[int, int]] = field(default_factory=list)       # (off, sz)
-    laddrs: List[Tuple[int, int]] = field(default_factory=list)       # (off, sz)
+    items: List[Tuple[str, object]] = field(default_factory=list)
+    params_hint: List[Tuple[int, int]] = field(default_factory=list)
+    stargs: List[Tuple[int, int]] = field(default_factory=list)
+    laddrs: List[Tuple[int, int]] = field(default_factory=list)
     has_vararg: bool = False
     va_off: int = 0
 
@@ -299,6 +394,7 @@ _DIR_WIDTH = {
     ".4byte": 4, ".long": 4, ".int": 4,
     ".8byte": 8, ".quad": 8, ".xword": 8,
 }
+_WIDTH_TO_UTYPE = {1: "u8", 2: "u16", 4: "u32", 8: "u64"}
 
 
 def parse_data_line(ln: str) -> Optional[DataLine]:
@@ -341,7 +437,6 @@ def parse_data_line(ln: str) -> Optional[DataLine]:
         tok = p.split()[0]
         if tok[0].isdigit() or tok[0] == "-":
             return DataLine("WORD", width=w, val=int(tok))
-        # symbol[+off] or symbol[-off]
         m = re.match(r"^([A-Za-z_.$][A-Za-z0-9_.$]*)([+-]\d+)?$", tok)
         if m:
             sym = m.group(1)
@@ -352,13 +447,7 @@ def parse_data_line(ln: str) -> Optional[DataLine]:
 
 
 def _parse_oct_bytes(rest: str) -> List[int]:
-    out: List[int] = []
-    for tok in rest.split(","):
-        tok = tok.strip()
-        if not tok:
-            continue
-        out.append(int(tok, 8) & 0xFF)
-    return out
+    return [int(tok.strip(), 8) & 0xFF for tok in rest.split(",") if tok.strip()]
 
 
 class IRParser:
@@ -373,7 +462,6 @@ class IRParser:
         raw = self.lines[self.pos][2:].rstrip("\r\n")
         self.pos += 1
 
-        # Split off optional " + <attr_type> <attr_cnt> <args...>"
         fpswap = False
         ssz = 0
         attr_idx = raw.find(" + ")
@@ -399,7 +487,6 @@ class IRParser:
         toks = main_part.split()
         op = int(toks[0])
         ty = int(toks[1])
-        # toks[2] is qual
         val = 0
         rval = 0
         name = ""
@@ -458,16 +545,6 @@ def is_slotminus(n: Optional[Node]) -> Optional[int]:
     return None
 
 
-def slotoff(n: Optional[Node]) -> Optional[int]:
-    if n is None:
-        return None
-    if n.op == OP_UMUL:
-        return is_slotminus(n.l)
-    if n.op == OP_OREG and n.rval == 5 and n.val < 0:
-        return -n.val
-    return None
-
-
 def flatten_args(n: Optional[Node], out: List[Node]) -> None:
     if n is None:
         return
@@ -482,7 +559,6 @@ def flatten_args(n: Optional[Node], out: List[Node]) -> None:
 
 
 def match_setjmp_stmt(n: Optional[Node]) -> Optional[Tuple[Optional[Node], Node]]:
-    """Return (lhs, buf_expr) if n is a call to setjmp/sigsetjmp."""
     if n is None:
         return None
     lhs: Optional[Node] = None
@@ -505,278 +581,34 @@ def match_setjmp_stmt(n: Optional[Node]) -> Optional[Tuple[Optional[Node], Node]
     return lhs, args[0]
 
 
-# ---------- Materializer ----------
-
-RUNTIME_HEADER = """# generated by tinycc/tools/pccir_to_py.py
-import sys as _sys, os as _os
-_sys.setrecursionlimit(100000)
-from math import inf as _inf, nan as _nan, copysign as _copysign
-from struct import Struct as _Struct, error as _StructError
-import libpy as _libpy
-
-_lrt = _libpy.get_runtime(line_buffered=True if _os.environ.get('PCC_LINE_BUFFERED') else None)
-M = _lrt.mem
-HEAP = M.buf
-_reserve = M.reserve
-_heap = _lrt.heap
-_alloc = _malloc = _heap.malloc
-_calloc, _realloc, _free = _heap.calloc, _heap.realloc, _heap.free
-_io, _lc, _lm = _lrt.stdio, _lrt.libc, _lrt.libm
-
-_M32 = 0xffffffff
-_S32 = 0x80000000
-_M64 = 0xffffffffffffffff
-_S64 = 1 << 63
-
-_S1U = _Struct('<B'); _S1S = _Struct('<b')
-_S2U = _Struct('<H'); _S2S = _Struct('<h')
-_S4U = _Struct('<I'); _S4S = _Struct('<i')
-_S8U = _Struct('<Q'); _S8S = _Struct('<q')
-_SF = _Struct('<f'); _SD = _Struct('<d')
-_pkf, _upf = _SF.pack, _SF.unpack
-_pkd, _upd = _SD.pack, _SD.unpack
-
-def _st1(b, a, v): _S1U.pack_into(b, a, v & 0xff)
-def _st2(b, a, v): _S2U.pack_into(b, a, v & 0xffff)
-def _st4(b, a, v): _S4U.pack_into(b, a, v & _M32)
-def _st8(b, a, v): _S8U.pack_into(b, a, v & _M64)
-def _stf(b, a, v): _SF.pack_into(b, a, float(v))
-def _std(b, a, v): _SD.pack_into(b, a, float(v))
-
-def f32(x):
-    try:
-        return _upf(_pkf(float(x)))[0]
-    except OverflowError:
-        return _copysign(_inf, float(x))
-
-def fadd(a, b): return f32(a + b)
-def fsub(a, b): return f32(a - b)
-def fmul(a, b): return f32(a * b)
-def fdiv(a, b):
-    if b == 0.0:
-        return _nan if a == 0.0 else _copysign(_inf, a * _copysign(1.0, b))
-    return f32(a / b)
-def ddiv(a, b):
-    if b == 0.0:
-        return _nan if a == 0.0 else _copysign(_inf, a * _copysign(1.0, b))
-    return a / b
-
-def tdiv(a, b):
-    if (a < 0) != (b < 0):
-        return -(abs(a) // abs(b))
-    return abs(a) // abs(b)
-
-def tmod(a, b):
-    r = abs(a) % abs(b)
-    return -r if a < 0 else r
-
-def _dec(fmt, w0, w1):
-    if fmt == 'f':
-        return _upf(_S4U.pack(w0 & _M32))[0]
-    return _upd(_S4U.pack(w0 & _M32) + _S4U.pack(w1 & _M32))[0]
-
-def _num(s):
-    return float.fromhex(s) if ('x' in s or 'X' in s) else float(s)
-
-def _asg(a, v, sz, sgn):
-    b = M.buf
-    if sz == -4:
-        v = f32(v); _SF.pack_into(b, a, v); return v
-    if sz == -8:
-        v = float(v); _SD.pack_into(b, a, v); return v
-    if sz == 1:
-        _S1U.pack_into(b, a, v & 0xff)
-        v &= 0xff
-        return (v - 0x100) if (sgn and (v & 0x80)) else v
-    if sz == 2:
-        _S2U.pack_into(b, a, v & 0xffff)
-        v &= 0xffff
-        return (v - 0x10000) if (sgn and (v & 0x8000)) else v
-    if sz == 4:
-        _S4U.pack_into(b, a, v & _M32)
-        v &= _M32
-        return (v - 0x100000000) if (sgn and (v & _S32)) else v
-    _S8U.pack_into(b, a, v & _M64)
-    v &= _M64
-    return (v - (1 << 64)) if (sgn and (v & _S64)) else v
-
-def _cstr(p):
-    return M.read_cstr(p).decode('latin1')
-
-def _memcpy(d, s, k):
-    b = M.buf
-    b[d:d+k] = b[s:s+k]
-    return d
-
-def _stasg(d, s, k):
-    b = M.buf
-    b[d:d+k] = b[s:s+k]
-    return d
-
-def _stv(a, k):
-    return bytes(M.buf[a:a+k])
-
-def _memset(d, c, k):
-    M.buf[d:d+k] = bytes([c & 0xff]) * k
-    return d
-
-def _strlen(p):
-    b = M.buf
-    e = b.find(b'\\0', p)
-    return (e if e >= 0 else len(b)) - p
-
-def _strcmp(a, b):
-    m = M.buf
-    i = 0
-    while m[a+i] == m[b+i] and m[a+i]:
-        i += 1
-    return m[a+i] - m[b+i]
-
-def _strncmp(a, b, n):
-    m = M.buf
-    i = 0
-    while i < n:
-        x, y = m[a+i], m[b+i]
-        if x != y or x == 0:
-            return x - y
-        i += 1
-    return 0
-
-def _strchr(p, c):
-    m = M.buf
-    c &= 0xff
-    while m[p]:
-        if m[p] == c:
-            return p
-        p += 1
-    return 0 if c else p
-
-def _strstr(h, n):
-    m = M.buf
-    e = m.find(b'\\0', n)
-    nd = bytes(m[n:e])
-    z = m.find(b'\\0', h)
-    i = m.find(nd, h, z if z >= 0 else len(m))
-    return 0 if i < 0 else i
-
-def _strcspn(p, setp):
-    m = M.buf
-    i = 0
-    while m[p+i]:
-        j = 0
-        while m[setp+j]:
-            if m[p+i] == m[setp+j]:
-                return i
-            j += 1
-        i += 1
-    return i
-
-def _atoi(p):
-    s = _cstr(p).strip()
-    n = 0
-    i = 1 if s[:1] in ('-', '+') else 0
-    while i < len(s) and s[i].isdigit():
-        n = n * 10 + int(s[i])
-        i += 1
-    return -n if s[:1] == '-' else n
-
-def _isalpha(c): return 97 <= (c | 32) <= 122
-def _isdigit(c): return 48 <= c <= 57
-def _isspace(c): return c in (32, 9, 10, 11, 12, 13)
-def _isupper(c): return 65 <= c <= 90
-def _islower(c): return 97 <= c <= 122
-def _toupper(c): return c - 32 if 97 <= c <= 122 else c
-def _tolower(c): return c + 32 if 65 <= c <= 90 else c
-def _abs(x): return -x if x < 0 else x
-_labs = _llabs = _abs
-
-def _mkargv(lst):
-    ptrs = []
-    for s in reversed(lst):
-        b = s.encode('utf-8') + b'\\0'
-        a = _alloc(len(b))
-        M.buf[a:a+len(b)] = b
-        ptrs.append(a)
-    ptrs.reverse()
-    a = _alloc((len(ptrs) + 1) * 8)
-    for i, ptr in enumerate(ptrs):
-        _st8(M.buf, a + i * 8, ptr)
-    _st8(M.buf, a + len(ptrs) * 8, 0)
-    return len(ptrs), a
-
-_putchar, _getchar = _io.putchar, _io.getchar
-_putc = _fputc = _io.fputc
-_getc = _fgetc = _io.fgetc
-_ungetc, _puts, _fputs, _fgets = _io.ungetc, _io.puts, _io.fputs, _io.fgets
-_fread, _fwrite, _fopen, _fclose = _io.fread, _io.fwrite, _io.fopen, _io.fclose
-_fflush, _feof, _ferror, _clearerr = _io.fflush, _io.feof, _io.ferror, _io.clearerr
-_fseek, _ftell, _rewind = _io.fseek, _io.ftell, _io.rewind
-_setvbuf, _setbuf, _setlinebuf = _io.setvbuf, _io.setbuf, _io.setlinebuf
-_printf, _fprintf = _io.printf, _io.fprintf
-_sprintf, _snprintf = _io.sprintf, _io.snprintf
-_vprintf, _vfprintf, _vsprintf, _vsnprintf = _io.vprintf, _io.vfprintf, _io.vsprintf, _io.vsnprintf
-def _exit(n):
-    _io.close_files()
-    _sys.exit(n)
-
-_sscanf, _scanf, _fscanf, _gets = _lc.sscanf, _lc.scanf, _lc.fscanf, _lc.gets
-_time, _clock, _difftime = _lc.time, _lc.clock, _lc.difftime
-_localtime, _gmtime, _localtime_r, _gmtime_r = _lc.localtime, _lc.gmtime, _lc.localtime_r, _lc.gmtime_r
-_mktime, _strftime, _asctime, _ctime = _lc.mktime, _lc.strftime, _lc.asctime, _lc.ctime
-_gettimeofday, _clock_gettime, _nanosleep = _lc.gettimeofday, _lc.clock_gettime, _lc.nanosleep
-_write, _read, _usleep, _sleep = _lc.write, _lc.read, _lc.usleep, _lc.sleep
-_getpid, _getppid, _getuid, _geteuid, _getgid = _lc.getpid, _lc.getppid, _lc.getuid, _lc.geteuid, _lc.getgid
-_isatty, _open, _creat, _close, _lseek = _lc.isatty, _lc.open, _lc.creat, _lc.close, _lc.lseek
-_unlink, _access, __exit, _system = _lc.unlink, _lc.access, _lc._exit, _lc.system
-_strtok, _strtok_r, _strcasecmp, _strncasecmp, _strndup = _lc.strtok, _lc.strtok_r, _lc.strcasecmp, _lc.strncasecmp, _lc.strndup
-_LongJmp = _libpy.LongJmp
-_longjmp = __longjmp = _siglongjmp = _lc.longjmp
-___errno_location = _lc.errno_location
-_strtod, _strtof, _strtold = _lc.strtod, _lc.strtof, _lc.strtold
-_strtol, _strtoll, _strtoul, _strtoull = _lc.strtol, _lc.strtoll, _lc.strtoul, _lc.strtoull
-_getenv = _lc.getenv
-def _qsort(base, nmemb, size, cmp_id): _lc.qsort(base, nmemb, size, _FTAB[cmp_id])
-_getcwd, _realpath, _remove, _fdopen = _lc.getcwd, _lc.realpath, _lc.remove, _lc.fdopen
-_strcpy, _strncpy, _strcat, _strrchr, _strdup = _lc.strcpy, _lc.strncpy, _lc.strcat, _lc.strrchr, _lc.strdup
-_memcmp, _memchr, _memmove = _lc.memcmp, _lc.memchr, _lc.memmove
-_strpbrk, _strerror, _isalnum, _ldexpl = _lc.strpbrk, _lc.strerror, _lc.isalnum, _lm.ldexp
-_signal, _sigemptyset, _sigaction = _lc.signal, _lc.sigemptyset, _lc.sigaction
-_sem_init, _sem_wait, _sem_post, _sem_destroy = _lc.sem_init, _lc.sem_wait, _lc.sem_post, _lc.sem_destroy
-
-_sin, _cos, _tan, _asin, _acos, _atan, _atan2 = _lm.sin, _lm.cos, _lm.tan, _lm.asin, _lm.acos, _lm.atan, _lm.atan2
-_sinh, _cosh, _tanh, _exp, _exp2, _expm1 = _lm.sinh, _lm.cosh, _lm.tanh, _lm.exp, _lm.exp2, _lm.expm1
-_log, _log10, _log2, _log1p, _pow, _sqrt, _cbrt = _lm.log, _lm.log10, _lm.log2, _lm.log1p, _lm.pow, _lm.sqrt, _lm.cbrt
-_hypot, _fabs, _copysign, _floor, _ceil, _trunc, _round = _lm.hypot, _lm.fabs, _lm.copysign, _lm.floor, _lm.ceil, _lm.trunc, _lm.round
-_fmod, _remainder, _ldexp, _frexp, _modf = _lm.fmod, _lm.remainder, _lm.ldexp, _lm.frexp, _lm.modf
-_fmin, _fmax, _isnan, _isinf, _isfinite, _signbit = _lm.fmin, _lm.fmax, _lm.isnan, _lm.isinf, _lm.isfinite, _lm.signbit
-"""
-
-
-_LOCAL_SYM_RE = re.compile(r"~([A-Za-z_][A-Za-z0-9_]*)")
-
+# ---------- Dumb ABI-Driven Materializer ----------
 
 class PccirMaterializer:
-    def __init__(self, text: str):
+    def __init__(self, text: str, abi: AbiSpec):
         if "~" in text:
             text = _LOCAL_SYM_RE.sub(r"_u0_\1", text)
         self.lines = text.splitlines()
+        self.abi = abi
+
         self.deffn: List[str] = []
         self.deffn_set: Set[str] = set()
         self.extfn: List[str] = []
         self.extfn_map: Dict[str, int] = {}
+        self.used_ext_syms: List[str] = []
+        self.used_ext_set: Set[str] = set()
 
         # Static objects: name -> [addr, size, cur_off]
         self.sobj_order: List[str] = []
         self.sobj: Dict[str, List[int]] = {}
         self.acc_width: Dict[str, int] = {}
-        self.static_end: int = 8  # address 0 reserved for NULL
+        self.static_end: int = 8
 
         self.funcs: List[FuncIR] = []
         self.data_lines: List[DataLine] = []
         self.main_np: int = 0
         self.have_main: bool = False
 
-        # Per-function state during emission
+        # Per-function state
         self.cur_fn: Optional[FuncIR] = None
         self.poff: List[int] = []
         self.pw: Dict[int, int] = {}
@@ -784,12 +616,23 @@ class PccirMaterializer:
         self.pbad: Set[int] = set()
         self.lbad: Set[int] = set()
         self.loc_ty: Dict[int, int] = {}
-        self.memtemps: Dict[int, int] = {}  # temp_num -> fb offset
-        self.stcall_slots: Dict[int, int] = {}  # id(node) -> fb offset
+        self.memtemps: Dict[int, int] = {}
+
+    def _use_external(self, name: str) -> None:
+        if name in self.deffn_set or name in SETJMP_NAMES:
+            return
+        if not self.abi.has_symbol(name):
+            raise AbiLinkError(
+                f"Unresolved external symbol '{name}' (not defined in module and not exported by {self.abi.source_path})"
+            )
+        if name not in self.used_ext_set:
+            self.used_ext_set.add(name)
+            self.used_ext_syms.append(name)
 
     def _fn_id(self, name: str) -> int:
         if name in self.deffn_set:
             return self.deffn.index(name) + 1
+        self._use_external(name)
         if name not in self.extfn_map:
             self.extfn.append(name)
             self.extfn_map[name] = len(self.deffn) + len(self.extfn)
@@ -817,7 +660,6 @@ class PccirMaterializer:
 
             if ln.startswith("! "):
                 toks = ln[2:].split()
-                # ! 70 1 <entry_lbl> 100 <entry_lbl> <fname>
                 entry_lbl = int(toks[2]) if len(toks) > 2 else 0
                 fname = toks[5] if len(toks) > 5 else toks[-1]
                 cur_fn = FuncIR(name=fname, entry_lbl=entry_lbl)
@@ -854,8 +696,7 @@ class PccirMaterializer:
 
             if ln.startswith("^ "):
                 if cur_fn is not None:
-                    lbl = int(ln[2:].split()[0])
-                    cur_fn.items.append(("lbl", lbl))
+                    cur_fn.items.append(("lbl", int(ln[2:].split()[0])))
                 parser.pos += 1
                 continue
 
@@ -867,7 +708,6 @@ class PccirMaterializer:
                         cur_fn.items.append(("stmt", node))
                 continue
 
-            # Otherwise try static data line
             dl = parse_data_line(ln)
             if dl is not None:
                 self.data_lines.append(dl)
@@ -906,9 +746,7 @@ class PccirMaterializer:
             obj = self.sobj[cur]
             if d.kind == "WORD":
                 w = d.width if d.width else self.acc_width.get(cur, 8)
-                if w == 0:
-                    w = 8
-                cur_off += w
+                cur_off += (w or 8)
             elif d.kind == "BYTE":
                 cur_off += len(_parse_oct_bytes(d.rest))
             elif d.kind == "FLTF":
@@ -925,8 +763,7 @@ class PccirMaterializer:
             obj = self.sobj[name]
             addr = (addr + 7) & ~7
             obj[0] = addr
-            sz = obj[1] if obj[1] > 0 else 8
-            addr += sz
+            addr += obj[1] if obj[1] > 0 else 8
         self.static_end = addr
 
     def _emit_statics(self, out: List[str]) -> None:
@@ -949,35 +786,36 @@ class PccirMaterializer:
                 w = d.width if d.width else self.acc_width.get(cur, 8)
                 if w == 0:
                     w = 8
+                ukey = _WIDTH_TO_UTYPE.get(w, "u64")
                 if d.sym:
                     t = self._static_addr(d.sym)
-                    if d.sym in self.deffn_set or t is None:
-                        val = self._fn_id(d.sym)
-                    else:
-                        val = t + d.val
-                    out.append(f"_st{w}(M.buf, {a}, {val})")
+                    val = self._fn_id(d.sym) if (d.sym in self.deffn_set or t is None) else (t + d.val)
                 else:
-                    v = d.val & ((1 << (8 * w)) - 1) if w < 8 else (d.val & 0xFFFFFFFFFFFFFFFF)
-                    out.append(f"_st{w}(M.buf, {a}, {v})")
+                    val = d.val & ((1 << (8 * w)) - 1) if w < 8 else (d.val & 0xFFFFFFFFFFFFFFFF)
+                out.append(self.abi.emit(f"stu.{ukey}", a=str(a), v=str(val)))
                 obj[2] += w
             elif d.kind == "BYTE":
                 bs = _parse_oct_bytes(d.rest)
                 if bs:
-                    out.append(f"M.buf[{a}:{a + len(bs)}] = bytes({bs!r})")
+                    out.append(self.abi.emit("mem.put_raw", a=str(a), b=str(a + len(bs)), v=repr(bs)))
                     obj[2] += len(bs)
             elif d.kind == "FLTF":
                 if d.name == "f":
-                    out.append(f"_stf(M.buf, {a}, f32(_num({d.rest!r})))")
+                    v = self.abi.emit("flt.f32", v=self.abi.emit("flt.num", s=repr(d.rest)))
+                    out.append(self.abi.emit("stu.f32", a=str(a), v=v))
                     obj[2] += 4
                 else:
-                    out.append(f"_std(M.buf, {a}, _num({d.rest!r}))")
+                    v = self.abi.emit("flt.num", s=repr(d.rest))
+                    out.append(self.abi.emit("stu.f64", a=str(a), v=v))
                     obj[2] += 8
             elif d.kind == "FLTX":
                 if d.ftype == T_FLOAT:
-                    out.append(f"_stf(M.buf, {a}, f32(_dec('f', 0x{d.w0:x}, 0x{d.w1:x})))")
+                    v = self.abi.emit("flt.f32", v=self.abi.emit("flt.dec", f="'f'", w0=f"0x{d.w0 & 0xffffffff:x}", w1=f"0x{d.w1 & 0xffffffff:x}"))
+                    out.append(self.abi.emit("stu.f32", a=str(a), v=v))
                     obj[2] += 4
                 else:
-                    out.append(f"_std(M.buf, {a}, _dec('d', 0x{d.w0:x}, 0x{d.w1:x}))")
+                    v = self.abi.emit("flt.dec", f="'d'", w0=f"0x{d.w0 & 0xffffffff:x}", w1=f"0x{d.w1 & 0xffffffff:x}")
+                    out.append(self.abi.emit("stu.f64", a=str(a), v=v))
                     obj[2] += 8
             elif d.kind == "SKIP":
                 obj[2] += d.val
@@ -985,7 +823,6 @@ class PccirMaterializer:
     # ---------- Per-function analysis ----------
 
     def _analyze_func(self, fn: FuncIR) -> Tuple[int, int, bool, bool]:
-        """Analyze params, locals, memtemps, stcall slots. Returns (frame, psize, hasframe, heapframe)."""
         self.cur_fn = fn
         self.pw = {}
         self.pty = {}
@@ -993,35 +830,31 @@ class PccirMaterializer:
         self.lbad = set()
         self.loc_ty = {}
         self.memtemps = {}
-        self.stcall_slots = {}
 
-        # 1. Seed parameters from $ @starg and $ @param
         for off, sz in fn.stargs:
             self.pw[off] = sz
-            self.pty[off] = -1  # struct by value
+            self.pty[off] = -1
             self.pbad.add(off)
         for off, ty in fn.params_hint:
             if off not in self.pty:
                 self.pty[off] = ty
                 self.pw[off] = objbytes(ty)
 
-        # 2. Scan IR trees for param accesses, local accesses, address-taken locals, memtemps
         lbad_ranges: List[Tuple[int, int]] = []
         for off, sz in fn.laddrs:
             lbad_ranges.append((off, sz))
             self.lbad.add(off)
 
-        def scan_node(n: Optional[Node], parent_op: int = 0) -> None:
+        def in_starg(off: int) -> bool:
+            return any(soff <= off < soff + ssz for soff, ssz in fn.stargs)
+
+        def scan_node(n: Optional[Node]) -> None:
             if n is None:
                 return
-            # ADDROF(TEMP) -> memtemp
             if n.op == OP_ADDROF and n.l and n.l.op == OP_TEMP:
-                tnum = n.l.rval
-                if tnum not in self.memtemps:
-                    self.memtemps[tnum] = 0
+                self.memtemps.setdefault(n.l.rval, 0)
                 return
 
-            # STASG: both destination and source addresses mark locals/params as bad
             if n.op == OP_STASG:
                 if n.l:
                     addr_l = n.l.l if n.l.op == OP_UMUL else n.l
@@ -1040,14 +873,10 @@ class PccirMaterializer:
                     if lo is not None:
                         lbad_ranges.append((lo, max(n.ssz, 1)))
                         self.lbad.add(lo)
-                scan_node(n.l, n.op)
-                scan_node(n.r, n.op)
+                scan_node(n.l)
+                scan_node(n.r)
                 return
 
-            def in_starg(off: int) -> bool:
-                return any(soff <= off < soff + ssz for soff, ssz in fn.stargs)
-
-            # Direct deref of param: UMUL(fb + off)
             if n.op == OP_UMUL and n.l is not None:
                 po = is_slotplus(n.l)
                 if po is not None and not (fn.has_vararg and po >= fn.va_off):
@@ -1057,7 +886,6 @@ class PccirMaterializer:
                         self.pty[po] = n.ty
                         self.pw[po] = objbytes(n.ty)
                     elif self.pty[po] != -1 and self.pty[po] != n.ty:
-                        # Accessed with different type -> keep in memory
                         self.pbad.add(po)
                     return
                 lo = is_slotminus(n.l)
@@ -1070,7 +898,6 @@ class PccirMaterializer:
                         self.loc_ty[lo] = n.ty
                     return
 
-            # Bare address of param (not directly under UMUL): fb + off
             po = is_slotplus(n)
             if po is not None:
                 if not (fn.has_vararg and po >= fn.va_off) and not in_starg(po):
@@ -1081,16 +908,13 @@ class PccirMaterializer:
                     self.pbad.add(po)
                 return
 
-            # Bare address of local (not directly under UMUL): fb - off
             lo = is_slotminus(n)
             if lo is not None:
                 dt = deref_ty(n.ty)
-                sz = objbytes(dt) or 8
-                lbad_ranges.append((lo, sz))
+                lbad_ranges.append((lo, objbytes(dt) or 8))
                 self.lbad.add(lo)
                 return
 
-            # Any other frame register usage (e.g. fb + dyn_expr)
             if n.op == OP_STARG and n.l is not None:
                 lo2 = is_slotminus(n.l)
                 if lo2 is not None:
@@ -1100,24 +924,21 @@ class PccirMaterializer:
                 if po2 is not None:
                     self.pbad.add(po2)
 
-            scan_node(n.l, n.op)
-            scan_node(n.r, n.op)
+            scan_node(n.l)
+            scan_node(n.r)
 
         for kind, obj in fn.items:
             if kind == "stmt":
                 scan_node(obj)
 
-        # Overlap check: any local overlapping an address-taken local range is also bad
         for lo, lty in list(self.loc_ty.items()):
             lsz = objbytes(lty) or 8
             l_start, l_end = -lo, -lo + lsz
             for bo, bsz in lbad_ranges:
-                b_start, b_end = -bo, -bo + bsz
-                if l_start < b_end and b_start < l_end:
+                if l_start < -bo + bsz and -bo < l_end:
                     self.lbad.add(lo)
                     break
 
-        # If function is variadic, any param at >= va_off is part of varargs, not fixed param
         if fn.has_vararg:
             for off in list(self.pty.keys()):
                 if off >= fn.va_off:
@@ -1127,7 +948,6 @@ class PccirMaterializer:
 
         self.poff = sorted(self.pty.keys())
 
-        # Compute psize (bytes above fb for spilled params + vararg base)
         psize = 0
         for off in self.poff:
             if off in self.pbad:
@@ -1138,14 +958,12 @@ class PccirMaterializer:
             psize = fn.va_off
         psize = (psize + 15) & ~15
 
-        # Compute frame (bytes below fb for locals + memtemps + stcall slots)
         frame = (fn.autos + 15) & ~15
         for tnum in sorted(self.memtemps.keys()):
             frame += 16
             self.memtemps[tnum] = frame
         frame = (frame + 15) & ~15
 
-        # Check if frame is actually needed (any unpromoted local, spilled param, vararg, memtemp, or fb use)
         def uses_fb(n: Optional[Node]) -> bool:
             if n is None:
                 return False
@@ -1156,9 +974,7 @@ class PccirMaterializer:
                 lo = is_slotminus(n.l)
                 if lo is not None and lo in self.loc_ty and lo not in self.lbad:
                     return False
-            if is_framereg(n):
-                return True
-            if n.op == OP_ADDROF and n.l and n.l.op == OP_TEMP:
+            if is_framereg(n) or (n.op == OP_ADDROF and n.l and n.l.op == OP_TEMP):
                 return True
             return uses_fb(n.l) or uses_fb(n.r)
 
@@ -1173,10 +989,9 @@ class PccirMaterializer:
         heapframe = hasframe and (frame + psize > HEAP_FRAME_THRESHOLD)
         return frame, psize, hasframe, heapframe
 
-    # ---------- Expression & Statement Emitter ----------
+    # ---------- Memory & Expression Emission (via ABI templates) ----------
 
     def _known_mod(self, addr_node: Optional[Node], const_addr: Optional[int] = None) -> Optional[int]:
-        """Return known address modulo 16 if determinable (fb is 16-byte aligned), else None."""
         if const_addr is not None:
             return const_addr & 15
         if addr_node is None:
@@ -1201,28 +1016,18 @@ class PccirMaterializer:
         return None
 
     def _emit_vload(self, ty: int, addr_expr: str, addr_node: Optional[Node] = None, const_addr: Optional[int] = None) -> str:
-        view, sh = view_for_type(ty)
-        if sh == 0:
-            return f"{view}[{addr_expr}]"
+        tkey, sh = abi_type_key(ty)
         km = self._known_mod(addr_node, const_addr)
-        if km is not None and (km & ((1 << sh) - 1)) != 0:
-            return f"M.rd_u_{unaligned_suffix(ty)}({addr_expr})"
-        return f"{view}[({addr_expr}) >> {sh}]"
+        op_prefix = "ldu" if (sh > 0 and km is not None and (km & ((1 << sh) - 1)) != 0) else "ld"
+        return self.abi.emit(f"{op_prefix}.{tkey}", a=addr_expr)
 
     def _emit_vstore(self, ty: int, addr_expr: str, val_expr: str, addr_node: Optional[Node] = None, const_addr: Optional[int] = None) -> str:
-        view, sh = view_for_type(ty)
-        if is_float(ty):
-            rhs = f"f32({val_expr})" if is_f32(ty) else f"float({val_expr})"
-        elif is_pointer(ty):
-            rhs = f"({val_expr}) & _M64"
-        else:
-            rhs = wrap_expr(val_expr, ty)
-        if sh == 0:
-            return f"{view}[{addr_expr}] = {rhs}"
+        tkey, sh = abi_type_key(ty)
+        # Store-range contract: compiler wraps/converts at store site; ABI primitive never masks.
+        rhs = wrap_expr(val_expr, ty, self.abi)
         km = self._known_mod(addr_node, const_addr)
-        if km is not None and (km & ((1 << sh) - 1)) != 0:
-            return f"M.wr_u_{unaligned_suffix(ty)}({addr_expr}, {rhs})"
-        return f"{view}[({addr_expr}) >> {sh}] = {rhs}"
+        op_prefix = "stu" if (sh > 0 and km is not None and (km & ((1 << sh) - 1)) != 0) else "st"
+        return self.abi.emit(f"{op_prefix}.{tkey}", a=addr_expr, v=rhs)
 
     def _emit_saddr(self, n: Node) -> str:
         if n.op == OP_UMUL and n.l is not None:
@@ -1230,7 +1035,7 @@ class PccirMaterializer:
         if n.op == OP_NAME:
             a = self._static_addr(n.name)
             if a is None:
-                raise ValueError(f"Unknown static object {n.name!r}")
+                raise AbiLinkError(f"Unknown static object '{n.name}'")
             return str(a + n.val)
         return self._emit_expr(n, n.ty)
 
@@ -1255,14 +1060,14 @@ class PccirMaterializer:
         if op == OP_NAME:
             a = self._static_addr(n.name)
             if a is None:
-                raise ValueError(f"Unknown static object {n.name!r}")
+                raise AbiLinkError(f"Unknown static object '{n.name}'")
             if is_sou(ty) or objbytes(ty) == 0:
                 return str(a + n.val)
             return self._emit_vload(ty, str(a + n.val), const_addr=a + n.val)
 
         if op == OP_TEMP:
             if n.rval in self.memtemps:
-                return self._emit_vload(ty, f"fb - {self.memtemps[n.rval]}")
+                return self._emit_vload(ty, f"fb - {self.memtemps[n.rval]}", const_addr=-self.memtemps[n.rval])
             return f"t{n.rval}"
 
         if op == OP_REG:
@@ -1274,18 +1079,17 @@ class PccirMaterializer:
                     lo = -n.val
                     if lo in self.loc_ty and lo not in self.lbad:
                         return f"l{lo}"
-                    return self._emit_vload(ty, f"fb - {lo}")
-                else:
-                    po = n.val
-                    if po in self.pty and po not in self.pbad:
-                        return f"p{po}"
-                    return self._emit_vload(ty, f"fb + {po}")
+                    return self._emit_vload(ty, f"fb - {lo}", const_addr=-lo)
+                po = n.val
+                if po in self.pty and po not in self.pbad:
+                    return f"p{po}"
+                return self._emit_vload(ty, f"fb + {po}", const_addr=po)
             return f"a{n.rval}"
 
         if op == OP_ADDROF:
             if n.l and n.l.op == OP_TEMP and n.l.rval in self.memtemps:
                 return f"(fb - {self.memtemps[n.l.rval]})"
-            raise ValueError(f"Unsupported ADDROF on op {n.l.op if n.l else None}")
+            raise AbiLinkError(f"Unsupported ADDROF on op {n.l.op if n.l else None}")
 
         if op == OP_UMUL:
             if n.l is None:
@@ -1298,17 +1102,13 @@ class PccirMaterializer:
             lo = is_slotminus(n.l)
             if lo is not None and lo in self.loc_ty and lo not in self.lbad:
                 return f"l{lo}"
-            addr = self._emit_expr(n.l, n.l.ty)
-            return self._emit_vload(ty, addr, addr_node=n.l)
+            return self._emit_vload(ty, self._emit_expr(n.l, n.l.ty), addr_node=n.l)
 
         if op == OP_STASG:
-            dst = self._emit_saddr(n.l)
-            src = self._emit_expr(n.r, n.r.ty)
-            return f"_stasg({dst}, {src}, {n.ssz})"
+            return self.abi.emit("mem.copy", d=self._emit_saddr(n.l), s=self._emit_expr(n.r, n.r.ty), k=str(n.ssz))
 
         if op == OP_STARG:
-            addr = self._emit_expr(n.l, n.l.ty)
-            return f"_stv({addr}, {n.ssz})"
+            return self.abi.emit("mem.slice", a=self._emit_expr(n.l, n.l.ty), k=str(n.ssz))
 
         if op in (OP_CALL, OP_UCALL, OP_STCALL, OP_USTCALL):
             args: List[Node] = []
@@ -1316,6 +1116,7 @@ class PccirMaterializer:
                 flatten_args(n.r, args)
             arg_strs = [self._emit_expr(a, a.ty) for a in args]
             if n.l and n.l.op == OP_ICON and n.l.name:
+                self._use_external(n.l.name)
                 callee = n.l.name
             else:
                 callee = f"_FTAB[{self._emit_expr(n.l, n.l.ty)}]"
@@ -1324,12 +1125,11 @@ class PccirMaterializer:
         if op == OP_UMINUS:
             inner = self._emit_expr(n.l, ty)
             if is_float(ty):
-                return f"f32(-({inner}))" if is_f32(ty) else f"(-({inner}))"
-            return wrap_expr(f"-({inner})", ty)
+                return self.abi.emit("flt.f32", v=f"-({inner})") if is_f32(ty) else f"(-({inner}))"
+            return wrap_expr(f"-({inner})", ty, self.abi)
 
         if op == OP_COMPL:
-            inner = self._emit_expr(n.l, ty)
-            return wrap_expr(f"~({inner})", ty)
+            return wrap_expr(f"~({self._emit_expr(n.l, ty)})", ty, self.abi)
 
         if op == OP_SCONV:
             src = n.l
@@ -1337,47 +1137,34 @@ class PccirMaterializer:
                 return "0"
             s_expr = self._emit_expr(src, src.ty)
             if is_float(ty):
-                if is_f32(ty):
-                    return f"f32({s_expr})"
-                return f"float({s_expr})"
+                return self.abi.emit("flt.f32", v=s_expr) if is_f32(ty) else f"float({s_expr})"
             if is_float(src.ty):
-                return wrap_expr(f"int({s_expr})", ty)
+                return wrap_expr(f"int({s_expr})", ty, self.abi)
             if tybase(ty) == T_BOOL and not is_pointer(ty):
                 return f"(1 if ({s_expr}) else 0)"
-            return wrap_expr(s_expr, ty)
+            return wrap_expr(s_expr, ty, self.abi)
 
         if op in (OP_PCONV, OP_FORCE):
             return self._emit_expr(n.l, ty)
 
         if op == OP_ASSIGN:
-            # Assignment used as an expression
             lhs, rhs = n.l, n.r
             r_expr = self._emit_expr(rhs, lhs.ty if lhs else ty)
             if lhs is None:
                 return r_expr
             if lhs.op == OP_TEMP and lhs.rval not in self.memtemps:
-                return f"(t{lhs.rval} := {wrap_expr(r_expr, lhs.ty)})"
+                return f"(t{lhs.rval} := {wrap_expr(r_expr, lhs.ty, self.abi)})"
             if lhs.op == OP_REG:
                 return f"(a{lhs.rval} := {r_expr})"
             if lhs.op == OP_UMUL and lhs.l is not None:
                 po = is_slotplus(lhs.l)
                 if po is not None and po in self.pty and po not in self.pbad:
-                    return f"(p{po} := {wrap_expr(r_expr, lhs.ty)})"
+                    return f"(p{po} := {wrap_expr(r_expr, lhs.ty, self.abi)})"
                 lo = is_slotminus(lhs.l)
                 if lo is not None and lo in self.loc_ty and lo not in self.lbad:
-                    return f"(l{lo} := {wrap_expr(r_expr, lhs.ty)})"
-            # Memory assignment as expression -> _asg(addr, val, sz, sgn)
-            lty = lhs.ty
-            if is_pointer(lty):
-                sz, sgn = 8, 0
-            elif is_f32(lty):
-                sz, sgn = -4, 0
-            elif is_float(lty):
-                sz, sgn = -8, 0
-            else:
-                sz, sgn = objbytes(lty), (0 if is_unsigned(lty) else 1)
-            addr = self._emit_saddr(lhs)
-            return f"_asg({addr}, {r_expr}, {sz}, {sgn})"
+                    return f"(l{lo} := {wrap_expr(r_expr, lhs.ty, self.abi)})"
+            tkey, _ = abi_type_key(lhs.ty)
+            return self.abi.emit(f"asg.{tkey}", a=self._emit_saddr(lhs), v=wrap_expr(r_expr, lhs.ty, self.abi))
 
         if op in BINARY_OPS:
             op_ty = n.l.ty if (op in COMPARE_OPS and n.l is not None) else ty
@@ -1398,29 +1185,27 @@ class PccirMaterializer:
                 return f"(1 if ({le}) {sym} ({re_}) else 0)"
 
             if is_f32(op_ty) and op in (OP_PLUS, OP_MINUS, OP_MUL, OP_DIV):
-                fn_name = {OP_PLUS: "fadd", OP_MINUS: "fsub", OP_MUL: "fmul", OP_DIV: "fdiv"}[op]
-                return f"{fn_name}({le}, {re_})"
+                key = {OP_PLUS: "flt.fadd", OP_MINUS: "flt.fsub", OP_MUL: "flt.fmul", OP_DIV: "flt.fdiv"}[op]
+                return self.abi.emit(key, a=le, b=re_)
 
             if is_float(op_ty):
                 if op == OP_DIV:
-                    return f"ddiv({le}, {re_})"
-                sym = OP_SYMBOLS[op]
-                return f"(({le}) {sym} ({re_}))"
+                    return self.abi.emit("flt.ddiv", a=le, b=re_)
+                return f"(({le}) {OP_SYMBOLS[op]} ({re_}))"
 
-            # Integer binary ops
             if op == OP_DIV:
                 if uns:
                     bits = tybits(op_ty)
                     mask = "_M64" if bits == 64 else ("_M32" if bits == 32 else f"0x{(1 << bits) - 1:x}")
                     return f"((({le}) & {mask}) // (({re_}) & {mask}))"
-                return wrap_expr(f"tdiv({le}, {re_})", op_ty)
+                return wrap_expr(self.abi.emit("int.tdiv", a=le, b=re_), op_ty, self.abi)
 
             if op == OP_MOD:
                 if uns:
                     bits = tybits(op_ty)
                     mask = "_M64" if bits == 64 else ("_M32" if bits == 32 else f"0x{(1 << bits) - 1:x}")
                     return f"((({le}) & {mask}) % (({re_}) & {mask}))"
-                return wrap_expr(f"tmod({le}, {re_})", op_ty)
+                return wrap_expr(self.abi.emit("int.tmod", a=le, b=re_), op_ty, self.abi)
 
             if op == OP_RS:
                 if uns:
@@ -1430,31 +1215,26 @@ class PccirMaterializer:
                 return f"(({le}) >> ({re_}))"
 
             if op == OP_LS:
-                return wrap_expr(f"({le}) << ({re_})", op_ty)
+                return wrap_expr(f"({le}) << ({re_})", op_ty, self.abi)
 
             sym = OP_SYMBOLS.get(op, "+")
-            if op in (OP_PLUS, OP_MINUS, OP_MUL):
-                return wrap_expr(f"({le}) {sym} ({re_})", op_ty)
-            if op in (OP_AND, OP_OR, OP_ER):
-                return wrap_expr(f"({le}) {sym} ({re_})", op_ty)
+            if op in (OP_PLUS, OP_MINUS, OP_MUL, OP_AND, OP_OR, OP_ER):
+                return wrap_expr(f"({le}) {sym} ({re_})", op_ty, self.abi)
             return f"(({le}) {sym} ({re_}))"
 
         return "0"
 
-    def _emit_stmt(self, n: Node, pad: str, out: List[str], in_dispatch: bool) -> bool:
-        """Emit a top-level statement. Returns True if control unconditionally transferred."""
+    def _emit_stmt(self, n: Node, pad: str, out: List[str]) -> bool:
         op = n.op
         if op == OP_GOTO:
-            target = n.l.val if n.l else 0
-            out.append(f"{pad}pc = {target}")
+            out.append(f"{pad}pc = {n.l.val if n.l else 0}")
             out.append(f"{pad}continue")
             return True
 
         if op == OP_CBRANCH:
             cond = self._emit_expr(n.l, n.l.ty if n.l else T_INT)
-            target = n.r.val if n.r else 0
             out.append(f"{pad}if {cond}:")
-            out.append(f"{pad}    pc = {target}")
+            out.append(f"{pad}    pc = {n.r.val if n.r else 0}")
             out.append(f"{pad}    continue")
             return False
 
@@ -1463,9 +1243,10 @@ class PccirMaterializer:
             r_expr = self._emit_expr(rhs, lhs.ty)
             if lhs.op == OP_TEMP:
                 if lhs.rval in self.memtemps:
-                    out.append(f"{pad}{self._emit_vstore(lhs.ty, f'fb - {self.memtemps[lhs.rval]}', r_expr)}")
+                    off = self.memtemps[lhs.rval]
+                    out.append(f"{pad}{self._emit_vstore(lhs.ty, f'fb - {off}', r_expr, const_addr=-off)}")
                 else:
-                    out.append(f"{pad}t{lhs.rval} = {wrap_expr(r_expr, lhs.ty)}")
+                    out.append(f"{pad}t{lhs.rval} = {wrap_expr(r_expr, lhs.ty, self.abi)}")
                 return False
             if lhs.op == OP_REG:
                 out.append(f"{pad}a{lhs.rval} = {r_expr}")
@@ -1473,52 +1254,49 @@ class PccirMaterializer:
             if lhs.op == OP_NAME:
                 a = self._static_addr(lhs.name)
                 if a is None:
-                    raise ValueError(f"Unknown static object {lhs.name!r}")
+                    raise AbiLinkError(f"Unknown static object '{lhs.name}'")
                 out.append(f"{pad}{self._emit_vstore(lhs.ty, str(a + lhs.val), r_expr, const_addr=a + lhs.val)}")
                 return False
             if lhs.op == OP_UMUL and lhs.l is not None:
                 po = is_slotplus(lhs.l)
                 if po is not None and po in self.pty and po not in self.pbad:
-                    out.append(f"{pad}p{po} = {wrap_expr(r_expr, lhs.ty)}")
+                    out.append(f"{pad}p{po} = {wrap_expr(r_expr, lhs.ty, self.abi)}")
                     return False
                 lo = is_slotminus(lhs.l)
                 if lo is not None and lo in self.loc_ty and lo not in self.lbad:
-                    out.append(f"{pad}l{lo} = {wrap_expr(r_expr, lhs.ty)}")
+                    out.append(f"{pad}l{lo} = {wrap_expr(r_expr, lhs.ty, self.abi)}")
                     return False
-                addr = self._emit_expr(lhs.l, lhs.l.ty)
-                out.append(f"{pad}{self._emit_vstore(lhs.ty, addr, r_expr, addr_node=lhs.l)}")
+                out.append(f"{pad}{self._emit_vstore(lhs.ty, self._emit_expr(lhs.l, lhs.l.ty), r_expr, addr_node=lhs.l)}")
                 return False
             if lhs.op == OP_OREG and lhs.rval == 5:
                 if lhs.val < 0:
                     lo = -lhs.val
                     if lo in self.loc_ty and lo not in self.lbad:
-                        out.append(f"{pad}l{lo} = {wrap_expr(r_expr, lhs.ty)}")
+                        out.append(f"{pad}l{lo} = {wrap_expr(r_expr, lhs.ty, self.abi)}")
                     else:
-                        out.append(f"{pad}{self._emit_vstore(lhs.ty, f'fb - {lo}', r_expr)}")
+                        out.append(f"{pad}{self._emit_vstore(lhs.ty, f'fb - {lo}', r_expr, const_addr=-lo)}")
                 else:
                     po = lhs.val
                     if po in self.pty and po not in self.pbad:
-                        out.append(f"{pad}p{po} = {wrap_expr(r_expr, lhs.ty)}")
+                        out.append(f"{pad}p{po} = {wrap_expr(r_expr, lhs.ty, self.abi)}")
                     else:
-                        out.append(f"{pad}{self._emit_vstore(lhs.ty, f'fb + {po}', r_expr)}")
+                        out.append(f"{pad}{self._emit_vstore(lhs.ty, f'fb + {po}', r_expr, const_addr=po)}")
                 return False
 
         if op == OP_STASG:
-            dst = self._emit_saddr(n.l)
-            src = self._emit_expr(n.r, n.r.ty)
-            out.append(f"{pad}_stasg({dst}, {src}, {n.ssz})")
+            out.append(f"{pad}{self.abi.emit('mem.copy', d=self._emit_saddr(n.l), s=self._emit_expr(n.r, n.r.ty), k=str(n.ssz))}")
             return False
 
-        # General expression statement (calls, etc.)
         out.append(f"{pad}{self._emit_expr(n, n.ty)}")
         return False
 
     def _emit_sj_assign(self, lhs: Node, val_expr: str, pad: str, out: List[str]) -> None:
         if lhs.op == OP_TEMP:
             if lhs.rval in self.memtemps:
-                out.append(f"{pad}{self._emit_vstore(lhs.ty, f'fb - {self.memtemps[lhs.rval]}', val_expr)}")
+                off = self.memtemps[lhs.rval]
+                out.append(f"{pad}{self._emit_vstore(lhs.ty, f'fb - {off}', val_expr, const_addr=-off)}")
             else:
-                out.append(f"{pad}t{lhs.rval} = {wrap_expr(val_expr, lhs.ty)}")
+                out.append(f"{pad}t{lhs.rval} = {wrap_expr(val_expr, lhs.ty, self.abi)}")
             return
         if lhs.op == OP_REG:
             out.append(f"{pad}a{lhs.rval} = {val_expr}")
@@ -1526,14 +1304,13 @@ class PccirMaterializer:
         if lhs.op == OP_UMUL and lhs.l is not None:
             po = is_slotplus(lhs.l)
             if po is not None and po in self.pty and po not in self.pbad:
-                out.append(f"{pad}p{po} = {wrap_expr(val_expr, lhs.ty)}")
+                out.append(f"{pad}p{po} = {wrap_expr(val_expr, lhs.ty, self.abi)}")
                 return
             lo = is_slotminus(lhs.l)
             if lo is not None and lo in self.loc_ty and lo not in self.lbad:
-                out.append(f"{pad}l{lo} = {wrap_expr(val_expr, lhs.ty)}")
+                out.append(f"{pad}l{lo} = {wrap_expr(val_expr, lhs.ty, self.abi)}")
                 return
-        addr = self._emit_saddr(lhs)
-        out.append(f"{pad}{self._emit_vstore(lhs.ty, addr, val_expr)}")
+        out.append(f"{pad}{self._emit_vstore(lhs.ty, self._emit_saddr(lhs), val_expr)}")
 
     def _emit_func(self, fn: FuncIR, out: List[str]) -> None:
         frame, psize, hasframe, heapframe = self._analyze_func(fn)
@@ -1542,27 +1319,20 @@ class PccirMaterializer:
             self.have_main = True
             self.main_np = len(self.poff)
 
-        # Signature
         sig_params = [f"p{off}=0" for off in self.poff]
         if fn.has_vararg:
             sig_params.append("*_va")
         out.append(f"\ndef {fn.name}({', '.join(sig_params)}):")
 
-        # Check if function has setjmp calls
         has_sj = any(kind == "stmt" and match_setjmp_stmt(obj) is not None for kind, obj in fn.items)
-
-        # Global SP needed if frame uses fast stack or function has setjmp
         if (hasframe and not heapframe) or has_sj:
             out.append("    global SP")
 
-        # Frame allocation
         if hasframe:
             total = frame + psize
             if heapframe:
-                if fn.has_vararg:
-                    out.append(f"    _hf = _malloc({total} + ((len(_va) * 8 + 15) & ~15))")
-                else:
-                    out.append(f"    _hf = _malloc({total})")
+                sz_expr = f"{total} + ((len(_va) * 8 + 15) & ~15)" if fn.has_vararg else str(total)
+                out.append(f"    _hf = {self.abi.emit('mem.alloc', n=sz_expr)}")
                 out.append("    if not _hf: raise MemoryError('out of memory')")
                 out.append(f"    fb = _hf + {frame}")
             else:
@@ -1570,17 +1340,16 @@ class PccirMaterializer:
                 if fn.has_vararg:
                     out.append(f"    _fsz = {total} + ((len(_va) * 8 + 15) & ~15)")
                     out.append("    _spn = _sp0 + _fsz")
+                    alloc_expr = self.abi.emit("mem.alloc", n="_fsz")
                 else:
                     out.append(f"    _spn = _sp0 + {total}")
+                    alloc_expr = self.abi.emit("mem.alloc", n=str(total))
                 out.append("    if _spn <= HP:")
                 out.append(f"        fb = _sp0 + {frame}")
                 out.append("        SP = _spn")
                 out.append("        _hf = 0")
                 out.append("    else:")
-                if fn.has_vararg:
-                    out.append("        _hf = _malloc(_fsz)")
-                else:
-                    out.append(f"        _hf = _malloc({total})")
+                out.append(f"        _hf = {alloc_expr}")
                 out.append("        if not _hf: raise MemoryError('out of memory')")
                 out.append(f"        fb = _hf + {frame}")
             out.append("    try:")
@@ -1588,50 +1357,41 @@ class PccirMaterializer:
         else:
             fp = "    "
 
-        # Init t0, a0, promoted locals
         out.append(f"{fp}t0 = 0")
         out.append(f"{fp}a0 = 0")
         for lo in sorted(self.loc_ty.keys()):
             if lo not in self.lbad:
                 out.append(f"{fp}l{lo} = 0")
 
-        # Wrap promoted params & spill bad params
         for off in self.poff:
             pty = self.pty[off]
             if off not in self.pbad:
                 if not is_pointer(pty) and not is_float(pty):
-                    out.append(f"{fp}p{off} = {wrap_expr(f'p{off}', pty)}")
+                    out.append(f"{fp}p{off} = {wrap_expr(f'p{off}', pty, self.abi)}")
             else:
-                if pty == -1:  # struct passed by value as bytes
+                if pty == -1:
                     sz = self.pw[off]
-                    out.append(f"{fp}M.buf[fb + {off} : fb + {off + sz}] = p{off}")
+                    out.append(f"{fp}{self.abi.emit('mem.put_bytes', a=f'fb + {off}', b=f'fb + {off + sz}', v=f'p{off}')}")
                 else:
                     out.append(f"{fp}{self._emit_vstore(pty, f'fb + {off}', f'p{off}', const_addr=off)}")
 
-        # Spill varargs
         if fn.has_vararg:
+            va_addr = f"fb + {fn.va_off} + _vi * 8"
             out.append(f"{fp}for _vi, _vv in enumerate(_va):")
             out.append(f"{fp}    if isinstance(_vv, float):")
-            out.append(f"{fp}        _std(M.buf, fb + {fn.va_off} + _vi * 8, _vv)")
+            out.append(f"{fp}        {self.abi.emit('stu.f64', a=va_addr, v='_vv')}")
             out.append(f"{fp}    elif isinstance(_vv, (bytes, bytearray)):")
-            out.append(f"{fp}        M.buf[fb + {fn.va_off} + _vi * 8 : fb + {fn.va_off} + _vi * 8 + len(_vv)] = _vv")
+            out.append(f"{fp}        {self.abi.emit('mem.put_bytes', a=va_addr, b=f'{va_addr} + len(_vv)', v='_vv')}")
             out.append(f"{fp}    else:")
-            out.append(f"{fp}        _st8(M.buf, fb + {fn.va_off} + _vi * 8, _vv & _M64)")
+            out.append(f"{fp}        {self.abi.emit('stu.u64', a=va_addr, v='_vv & _M64')}")
 
-        # Decide straight-line vs basic-block dispatcher
-        has_branch = any(
-            kind == "stmt" and obj.op in (OP_GOTO, OP_CBRANCH)
-            for kind, obj in fn.items
-        )
-        use_dispatch = has_branch or has_sj
-
-        if not use_dispatch:
+        has_branch = any(kind == "stmt" and obj.op in (OP_GOTO, OP_CBRANCH) for kind, obj in fn.items)
+        if not (has_branch or has_sj):
             for kind, obj in fn.items:
                 if kind == "stmt":
-                    self._emit_stmt(obj, fp, out, in_dispatch=False)
+                    self._emit_stmt(obj, fp, out)
             out.append(f"{fp}return a0")
         else:
-            # Partition items into basic blocks keyed by label
             blocks: List[Tuple[int, List[Node]]] = []
             cur_lbl = fn.entry_lbl
             cur_stmts: List[Node] = []
@@ -1647,13 +1407,11 @@ class PccirMaterializer:
                     cur_lbl = obj
                     started = True
                 else:
-                    if not started:
-                        started = True
+                    started = True
                     cur_stmts.append(obj)
             if started:
                 blocks.append((cur_lbl, cur_stmts))
 
-            # Split blocks on setjmp so each setjmp has a resume label
             if has_sj:
                 new_blocks: List[Tuple[int, List[Node]]] = []
                 next_synth = 900000
@@ -1661,8 +1419,7 @@ class PccirMaterializer:
                     part: List[Node] = []
                     cur_b_lbl = lbl
                     for st in stmts:
-                        m = match_setjmp_stmt(st)
-                        if m is not None:
+                        if match_setjmp_stmt(st) is not None:
                             part.append(st)
                             new_blocks.append((cur_b_lbl, part))
                             next_synth += 1
@@ -1711,7 +1468,7 @@ class PccirMaterializer:
                             out.append(f"{sp}continue")
                             terminated = True
                             break
-                        if self._emit_stmt(st, sp, out, in_dispatch=True):
+                        if self._emit_stmt(st, sp, out):
                             terminated = True
                             break
 
@@ -1723,7 +1480,7 @@ class PccirMaterializer:
 
             if has_sj:
                 ep = fp + "    "
-                out.append(f"{ep}except _LongJmp as _lj:")
+                out.append(f"{ep}except {self.abi.emit('sj.exc')} as _lj:")
                 out.append(f"{ep}    _sje = _sj.get(_lj.buf)")
                 out.append(f"{ep}    if _sje is None: raise")
                 out.append(f"{ep}    pc = _sje[0]")
@@ -1741,10 +1498,10 @@ class PccirMaterializer:
         if hasframe:
             out.append("    finally:")
             if heapframe:
-                out.append("        _free(_hf)")
+                out.append(f"        {self.abi.emit('mem.free', a='_hf')}")
             else:
                 out.append("        if _hf:")
-                out.append("            _free(_hf)")
+                out.append(f"            {self.abi.emit('mem.free', a='_hf')}")
                 out.append("        else:")
                 out.append("            SP = _sp0")
 
@@ -1752,18 +1509,36 @@ class PccirMaterializer:
         self._parse_all()
         self._measure_statics()
 
-        out: List[str] = [RUNTIME_HEADER]
-
+        fn_out: List[str] = []
         for fn in self.funcs:
-            self._emit_func(fn, out)
+            self._emit_func(fn, fn_out)
+
+        stat_out: List[str] = []
+        self._emit_statics(stat_out)
+
+        # Assemble final module: ABI init -> referenced external bindings -> functions -> statics -> FTAB -> main
+        out: List[str] = [
+            f"# generated by tinycc/tools/pccir_to_py.py (ABI v{self.abi.version})",
+            "import sys as _sys, os as _os",
+            "_sys.setrecursionlimit(100000)",
+            "_M32, _S32, _M64, _S64 = 0xffffffff, 0x80000000, 0xffffffffffffffff, 1 << 63",
+        ]
+        out.extend(self.abi.inits)
+
+        if self.used_ext_syms:
+            out.append("")
+            for sym in self.used_ext_syms:
+                out.append(self.abi.emit_symbol_binding(sym))
+
+        out.extend(fn_out)
 
         sp_init = (self.static_end + 63) & ~63
         out.append("\n# --- static data & hybrid stack ---")
         out.append(f"SP = {sp_init}")
         out.append(f"HP = SP + {FAST_STACK_BYTES}")
-        out.append("_reserve(HP)")
-        out.append("_heap.set_brk(HP)")
-        self._emit_statics(out)
+        out.append(self.abi.emit("mem.reserve", n="HP"))
+        out.append(self.abi.emit("mem.set_brk", n="HP"))
+        out.extend(stat_out)
 
         ftab_entries = ["None"] + self.deffn + self.extfn
         out.append(f"_FTAB = [{', '.join(ftab_entries)}]")
@@ -1772,13 +1547,13 @@ class PccirMaterializer:
             out.append("\nif __name__ == '__main__':")
             out.append("    try:")
             if self.main_np > 0:
-                out.append("        _argc, _argvp = _mkargv(_sys.argv)")
+                out.append(f"        _argc, _argvp = {self.abi.emit('mem.mkargv', v='_sys.argv')}")
                 args = ["_argc" if i == 0 else ("_argvp" if i == 1 else "0") for i in range(self.main_np)]
                 out.append(f"        _r = _main({', '.join(args)})")
             else:
                 out.append("        _r = _main()")
             out.append("    finally:")
-            out.append("        _io.close_files()")
+            out.append(f"        {self.abi.emit('mem.close')}")
             out.append("    if _os.environ.get('PCC_ECHO_RESULT'):")
             out.append("        print(_r, file=_sys.stderr)")
             out.append("    _sys.exit(_r & 0xffffffff)")
@@ -1786,12 +1561,12 @@ class PccirMaterializer:
         return "\n".join(out) + "\n"
 
 
-def materialize_pccir(text: str) -> str:
-    """Materialize textual .pccir into standalone Python source using LibPy."""
-    return PccirMaterializer(text).materialize()
+def materialize_pccir(text: str, abi: Optional[AbiSpec] = None) -> str:
+    """Materialize textual .pccir into standalone Python source using the ABI resource."""
+    return PccirMaterializer(text, abi or load_abi()).materialize()
 
 
-def materialize_elf(raw: bytes) -> str:
+def materialize_elf(raw: bytes, abi: Optional[AbiSpec] = None) -> str:
     """Decode ELF64 .pccir section and materialize into standalone Python source."""
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     from elf_ir import read_elf64_sections, decode_pccir_section
@@ -1799,24 +1574,34 @@ def materialize_elf(raw: bytes) -> str:
     secs = read_elf64_sections(raw)
     if ".pccir" not in secs:
         raise ValueError("ELF file has no .pccir section")
-    return materialize_pccir(decode_pccir_section(secs[".pccir"]))
+    return materialize_pccir(decode_pccir_section(secs[".pccir"]), abi=abi)
 
 
-def materialize_file(path: str) -> str:
+def materialize_file(path: str, abi: Optional[AbiSpec] = None) -> str:
     """Materialize either a .pccir text file or an ELF64 .o/exe with a .pccir section."""
     raw = open(path, "rb").read()
     if raw[:4] == b"\x7fELF":
-        return materialize_elf(raw)
-    return materialize_pccir(raw.decode("utf-8"))
+        return materialize_elf(raw, abi=abi)
+    return materialize_pccir(raw.decode("utf-8"), abi=abi)
 
 
 def main() -> None:
-    if len(sys.argv) > 1:
-        py_src = materialize_file(sys.argv[1])
-    else:
-        py_src = materialize_pccir(sys.stdin.read())
-    if len(sys.argv) > 2:
-        open(sys.argv[2], "w", encoding="utf-8").write(py_src)
+    args = sys.argv[1:]
+    abi_path: Optional[str] = None
+    while len(args) >= 2 and args[0] == "--abi":
+        abi_path = args[1]
+        args = args[2:]
+    try:
+        abi = load_abi(abi_path)
+        if len(args) >= 1:
+            py_src = materialize_file(args[0], abi=abi)
+        else:
+            py_src = materialize_pccir(sys.stdin.read(), abi=abi)
+    except AbiLinkError as err:
+        sys.stderr.write(f"pccir_to_py: ABI link error: {err}\n")
+        sys.exit(1)
+    if len(args) >= 2:
+        open(args[1], "w", encoding="utf-8").write(py_src)
     else:
         sys.stdout.write(py_src)
 

@@ -48,6 +48,7 @@ libpy_c.so: astir-tcc tools/gen_libpy_c.py
 test: pccir-tcc astir-tcc
 	$(PYTHON) tools/test_elf_ir.py
 	$(PYTHON) tools/test_vt_unaligned.py
+	$(PYTHON) tools/test_abi_link.py
 
 test-tests2: pccir-tcc
 	$(PYTHON) tools/test_tests2.py
