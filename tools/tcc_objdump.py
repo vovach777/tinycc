@@ -196,8 +196,14 @@ def format_disassembly(
 
         cur_ln: Optional[int] = None
         for ins in dis.get_instructions(c):
-            if ins.starts_line is not None and ins.starts_line != cur_ln:
-                cur_ln = ins.starts_line
+            # Python 3.13+: starts_line is bool, the number is in line_number;
+            # Python <= 3.12: starts_line is the line number or None.
+            if isinstance(ins.starts_line, bool):
+                ln = ins.line_number if ins.starts_line else None
+            else:
+                ln = ins.starts_line
+            if ln is not None and ln != cur_ln:
+                cur_ln = ln
                 if show_source:
                     c_txt = src_cache.get_line(c.co_filename, cur_ln)
                     if c_txt is not None:
