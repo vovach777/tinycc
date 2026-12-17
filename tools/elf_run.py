@@ -8,6 +8,7 @@ import sys
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import crt0
 from elf_ir import read_elf64_sections
 
 DT_NULL = 0
@@ -20,9 +21,38 @@ class FlatMemoryFabric:
 
     def __init__(self, initial_size: int = 1 << 20) -> None:
         self.mem = bytearray(initial_size)
+        self.buf = self.mem
         self.brk = 64  # reserve [0..63] so NULL (0) is never returned
         self.blocks: Dict[int, int] = {}  # ptr -> allocated size (aligned to 16)
         self.free_list: List[Tuple[int, int]] = []  # (ptr, size)
+
+    def reserve(self, n: int) -> None:
+        self._ensure(n)
+
+    def set_brk(self, n: int) -> None:
+        self.brk = max(self.brk, int(n))
+
+    def rd_i8(self, a: int) -> int: return struct.unpack_from("<b", self.mem, a)[0]
+    def rd_u8(self, a: int) -> int: return self.mem[a]
+    def rd_i16(self, a: int) -> int: return struct.unpack_from("<h", self.mem, a)[0]
+    def rd_u16(self, a: int) -> int: return struct.unpack_from("<H", self.mem, a)[0]
+    def rd_i32(self, a: int) -> int: return struct.unpack_from("<i", self.mem, a)[0]
+    def rd_u32(self, a: int) -> int: return struct.unpack_from("<I", self.mem, a)[0]
+    def rd_i64(self, a: int) -> int: return struct.unpack_from("<q", self.mem, a)[0]
+    def rd_u64(self, a: int) -> int: return struct.unpack_from("<Q", self.mem, a)[0]
+    def rd_f32(self, a: int) -> float: return struct.unpack_from("<f", self.mem, a)[0]
+    def rd_f64(self, a: int) -> float: return struct.unpack_from("<d", self.mem, a)[0]
+
+    def wr_i8(self, a: int, v: int) -> None: struct.pack_into("<b", self.mem, a, v)
+    def wr_u8(self, a: int, v: int) -> None: self.mem[a] = v
+    def wr_i16(self, a: int, v: int) -> None: struct.pack_into("<h", self.mem, a, v)
+    def wr_u16(self, a: int, v: int) -> None: struct.pack_into("<H", self.mem, a, v)
+    def wr_i32(self, a: int, v: int) -> None: struct.pack_into("<i", self.mem, a, v)
+    def wr_u32(self, a: int, v: int) -> None: struct.pack_into("<I", self.mem, a, v)
+    def wr_i64(self, a: int, v: int) -> None: struct.pack_into("<q", self.mem, a, v)
+    def wr_u64(self, a: int, v: int) -> None: struct.pack_into("<Q", self.mem, a, v)
+    def wr_f32(self, a: int, v: float) -> None: struct.pack_into("<f", self.mem, a, v)
+    def wr_f64(self, a: int, v: float) -> None: struct.pack_into("<d", self.mem, a, v)
 
     def _ensure(self, end: int) -> None:
         if end > len(self.mem):
@@ -117,8 +147,8 @@ class ElfLoader:
         self.search_dirs = search_dirs
         self.fabric = FlatMemoryFabric()
         self.loaded: Dict[str, int] = {}  # realpath -> handle
-        # handle -> (realpath, mod_exports, fini_fn, refcnt)
-        self.handles: Dict[int, Tuple[str, Dict[str, Any], Optional[Callable[[], Any]], int]] = {}
+        # handle -> (realpath, mod_exports, fini_fn, refcnt, mod_ns)
+        self.handles: Dict[int, Tuple[str, Dict[str, Any], Optional[Callable[[], Any]], int, Dict[str, Any]]] = {}
         self.load_order: List[int] = []
         self.next_handle = 1
         self.last_error: Optional[str] = None
@@ -150,6 +180,47 @@ class ElfLoader:
             "dlsym": self.dlsym,
             "dlclose": self.dlclose,
             "dlerror": self.dlerror,
+            # crt0 process-wide function-pointer registry & memory intrinsics
+            "_crt0": crt0,
+            "_FN": crt0._FN,
+            "CInvalidFnPtrError": crt0.CInvalidFnPtrError,
+            "_fn_to_addr": crt0.fn_to_addr,
+            "_addr_to_fn": crt0.addr_to_fn,
+            "_fn_call": crt0.fn_call,
+            "_fn_eq": crt0.fn_eq,
+            "ld_i8": self.fabric.rd_i8,
+            "ld_u8": self.fabric.rd_u8,
+            "ld_i16": self.fabric.rd_i16,
+            "ld_u16": self.fabric.rd_u16,
+            "ld_i32": self.fabric.rd_i32,
+            "ld_u32": self.fabric.rd_u32,
+            "ld_i64": self.fabric.rd_i64,
+            "ld_u64": self.fabric.rd_u64,
+            "ld_ptr": self.fabric.rd_u64,
+            "ld_f32": self.fabric.rd_f32,
+            "ld_f64": self.fabric.rd_f64,
+            "st_i8": self.fabric.wr_i8,
+            "st_u8": self.fabric.wr_u8,
+            "st_i16": self.fabric.wr_i16,
+            "st_u16": self.fabric.wr_u16,
+            "st_i32": self.fabric.wr_i32,
+            "st_u32": self.fabric.wr_u32,
+            "st_i64": self.fabric.wr_i64,
+            "st_u64": self.fabric.wr_u64,
+            "st_ptr": self.fabric.wr_u64,
+            "st_f32": self.fabric.wr_f32,
+            "st_f64": self.fabric.wr_f64,
+            "load_i8": self.fabric.rd_i8,
+            "load_u8": self.fabric.rd_u8,
+            "load_i16": self.fabric.rd_i16,
+            "load_u16": self.fabric.rd_u16,
+            "load_i32": self.fabric.rd_i32,
+            "load_u32": self.fabric.rd_u32,
+            "load_i64": self.fabric.rd_i64,
+            "load_u64": self.fabric.rd_u64,
+            "load_ptr": self.fabric.rd_u64,
+            "load_f32": self.fabric.rd_f32,
+            "load_f64": self.fabric.rd_f64,
         }
 
     def dlopen(self, path: str, flags: int = 0) -> int:
@@ -173,17 +244,27 @@ class ElfLoader:
         entry = self.handles.get(handle)
         if not entry:
             return -1
-        real, mod_exports, fini_fn, refcnt = entry
+        real, mod_exports, fini_fn, refcnt, mod_ns = entry
         refcnt -= 1
         if refcnt <= 0:
             if callable(fini_fn):
                 fini_fn()
+            crt0.fn_unregister_module(mod_ns)
             del self.handles[handle]
             self.loaded.pop(real, None)
             if handle in self.load_order:
                 self.load_order.remove(handle)
+            # Remove this module's exports from global ns (restoring earlier module's symbol if any)
+            for k, v in mod_exports.items():
+                if self.ns.get(k) is v:
+                    del self.ns[k]
+                    for prev_h in reversed(self.load_order):
+                        prev_exp = self.handles[prev_h][1]
+                        if k in prev_exp:
+                            self.ns[k] = prev_exp[k]
+                            break
         else:
-            self.handles[handle] = (real, mod_exports, fini_fn, refcnt)
+            self.handles[handle] = (real, mod_exports, fini_fn, refcnt, mod_ns)
         return 0
 
     def dlerror(self) -> Optional[str]:
@@ -203,8 +284,8 @@ class ElfLoader:
         real = os.path.realpath(path)
         if real in self.loaded:
             h = self.loaded[real]
-            r, mex, fini, cnt = self.handles[h]
-            self.handles[h] = (r, mex, fini, cnt + 1)
+            r, mex, fini, cnt, mns = self.handles[h]
+            self.handles[h] = (r, mex, fini, cnt + 1, mns)
             return h
 
         raw = open(real, "rb").read()
@@ -252,7 +333,7 @@ class ElfLoader:
         h = self.next_handle
         self.next_handle += 1
         self.loaded[real] = h
-        self.handles[h] = (real, mod_exports, fini_fn, 1)
+        self.handles[h] = (real, mod_exports, fini_fn, 1, mod_ns)
         self.load_order.append(h)
         return h
 

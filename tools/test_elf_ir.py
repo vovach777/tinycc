@@ -45,6 +45,21 @@ int main(void) {
 """
 
 
+
+def find_libpy_root() -> str:
+    """Resolve LibPy repository root: LIBPY_ROOT env var first, then sibling fallbacks."""
+    env_root = os.environ.get("LIBPY_ROOT")
+    if env_root:
+        cand = os.path.abspath(env_root)
+        if os.path.isdir(os.path.join(cand, "libpy")):
+            return cand
+    for rel in ("../libpy_repo", "../libpy"):
+        cand = os.path.abspath(rel)
+        if os.path.isdir(os.path.join(cand, "libpy")):
+            return cand
+    return ""
+
+
 def main() -> None:
     d = tempfile.mkdtemp(prefix="tcc_ast2ast_test_")
     try:
@@ -144,8 +159,8 @@ def main() -> None:
         print(f"PASS ASTIR __asm__(python) + include/libpy_asm.h: rc={rc_asm}")
 
         # 1d. Full ELF64 libpy.so (ET_DYN) + C libmath.so linked via DT_NEEDED
-        libpy_repo = os.path.abspath(os.path.join("..", "libpy_repo"))
-        if os.path.exists(os.path.join(libpy_repo, "libpy", "process.py")):
+        libpy_repo = find_libpy_root()
+        if libpy_repo and os.path.exists(os.path.join(libpy_repo, "libpy", "process.py")):
             libpy_so = os.path.join(d, "libpy.so")
             subprocess.check_call([sys.executable, "tools/build_libpy_so.py", libpy_repo, libpy_so, "./astir-tcc"])
             lp_c = os.path.join(d, "app_libpy.c")
@@ -218,10 +233,10 @@ def main() -> None:
         py_p = os.path.join(pccir_dir, "app_pccir.py")
         subprocess.check_call([sys.executable, "tools/pccir_to_py.py", elf_p, py_p])
         env_p = os.environ.copy()
-        for cand in ("../libpy_repo", "../libpy"):
-            if os.path.isdir(os.path.join(cand, "libpy")):
-                env_p["PYTHONPATH"] = os.path.abspath(cand)
-                break
+        if libpy_repo:
+            env_p["PYTHONPATH"] = libpy_repo + os.pathsep + os.path.dirname(os.path.abspath(__file__))
+        else:
+            env_p["PYTHONPATH"] = os.path.dirname(os.path.abspath(__file__))
         rc_p = subprocess.call([sys.executable, py_p], env=env_p)
         assert rc_p == 120, f"PCCIR expected rc=120, got {rc_p}"
         print(f"PASS PCCIR -> tools/pccir_to_py.py: rc={rc_p}")

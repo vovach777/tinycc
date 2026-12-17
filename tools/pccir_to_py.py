@@ -128,6 +128,17 @@ class AbiLinkError(Exception):
 
 
 @dataclass
+class IntrinsicMeta:
+    op: str
+    func_name: str
+    mode: str  # "inline" or "call"
+    pure: bool = False
+    const: bool = False
+    params: List[str] = field(default_factory=list)
+    template: str = ""
+
+
+@dataclass
 class AbiSpec:
     version: int = 0
     source_path: str = ""
@@ -135,6 +146,7 @@ class AbiSpec:
     ops: Dict[str, str] = field(default_factory=dict)
     syms: Dict[str, str] = field(default_factory=dict)  # c_name -> expr
     fns: Dict[str, str] = field(default_factory=dict)   # c_name -> single-line def
+    intrinsics: Dict[str, IntrinsicMeta] = field(default_factory=dict)
 
     def emit(self, key: str, **kwargs: str) -> str:
         tmpl = self.ops.get(key)
@@ -233,6 +245,152 @@ def load_abi(path: Optional[str] = None) -> AbiSpec:
 
     if spec.version <= 0:
         raise AbiLinkError(f"ABI resource {abi_path} missing '#pragma pyabi version <N>'")
+    return spec
+
+
+def find_default_crt0() -> Path:
+    env = os.environ.get("TCC_CRT0")
+    if env:
+        p = Path(env)
+        if p.is_file():
+            return p
+        raise AbiLinkError(f"TCC_CRT0={env!r} does not exist")
+    here = Path(__file__).resolve().parent / "crt0.py"
+    if here.is_file():
+        return here
+    raise AbiLinkError(f"Default crt0.py not found at {here} (set --crt0 or TCC_CRT0)")
+
+
+def _ast_inline_template(fn_node: ast.FunctionDef, params: List[str], path: str) -> str:
+    """Extract a single-expression or single-statement inline template from a crt0 function AST."""
+    body = fn_node.body
+    # Skip leading docstring if present
+    if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant) and isinstance(body[0].value.value, str):
+        body = body[1:]
+    if len(body) != 1:
+        raise AbiLinkError(
+            f"{path}:{fn_node.lineno}: @intrinsic(..., mode='inline') function '{fn_node.name}' "
+            f"must have a single statement body (got {len(body)})"
+        )
+    stmt = body[0]
+    if isinstance(stmt, ast.Return):
+        if stmt.value is None:
+            raise AbiLinkError(f"{path}:{fn_node.lineno}: inline '{fn_node.name}' has bare return")
+        target_ast: ast.AST = stmt.value
+    elif isinstance(stmt, (ast.Assign, ast.Expr)):
+        target_ast = stmt
+    else:
+        raise AbiLinkError(
+            f"{path}:{fn_node.lineno}: inline '{fn_node.name}' body must be return/assign/expr"
+        )
+
+    param_set = set(params)
+    # Substitute parameter identifiers with unique sentinel tokens, unparse, then map to %<param>
+    sentinels = {p: f"__CRT0_PARAM_{i}_{p}__" for i, p in enumerate(params)}
+
+    class _ParamReplacer(ast.NodeTransformer):
+        def visit_Name(self, node: ast.Name) -> ast.AST:
+            if node.id in param_set:
+                return ast.copy_location(ast.Name(id=sentinels[node.id], ctx=node.ctx), node)
+            return node
+
+    # Clone via ast.parse(ast.unparse(...)) to avoid mutating caller AST
+    cloned = ast.parse(ast.unparse(target_ast), mode="eval" if isinstance(stmt, ast.Return) else "exec")
+    node_root = cloned.body if isinstance(stmt, ast.Return) else cloned.body[0]
+    transformed = _ParamReplacer().visit(node_root)
+    ast.fix_missing_locations(transformed)
+    tmpl = ast.unparse(transformed)
+
+    # Replace sentinels with %param (parenthesize when operand of >> / + / - / * etc.)
+    for p, sent in sentinels.items():
+        # Parenthesize parameter inside binary ops to preserve precedence safely
+        tmpl = re.sub(rf"\b{re.escape(sent)}\b(?=\s*(?:>>|<<|\+|-|\*|/|&|\||\^))", f"(%{p})", tmpl)
+        tmpl = re.sub(rf"(>>|<<|[+\-*/&|^])(\s*)\b{re.escape(sent)}\b", rf"\1\2(%{p})", tmpl)
+        tmpl = tmpl.replace(sent, f"%{p}")
+    return tmpl
+
+
+def load_crt0(crt0_path: Optional[str] = None, sym_abi_path: Optional[str] = None) -> AbiSpec:
+    """Load intrinsics statically from crt0.py decorators (@intrinsic, @pure, @const) via AST."""
+    cpath = Path(crt0_path) if crt0_path else find_default_crt0()
+    if not cpath.is_file():
+        raise AbiLinkError(f"crt0 resource not found: {cpath}")
+
+    tree = ast.parse(cpath.read_text(encoding="utf-8"), filename=str(cpath))
+    spec = AbiSpec(source_path=str(cpath))
+
+    # Read CRT0_ABI_VERSION and CRT0_INIT statically
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            tname = node.targets[0].id
+            if tname == "CRT0_ABI_VERSION":
+                spec.version = int(ast.literal_eval(node.value))
+            elif tname == "CRT0_INIT":
+                inits = ast.literal_eval(node.value)
+                if not isinstance(inits, list) or not all(isinstance(s, str) for s in inits):
+                    raise AbiLinkError(f"{cpath}:{node.lineno}: CRT0_INIT must be a list of strings")
+                spec.inits.extend(inits)
+
+    if spec.version <= 0:
+        raise AbiLinkError(f"{cpath}: missing CRT0_ABI_VERSION")
+
+    # Inspect @intrinsic / @pure / @const decorators on top-level functions
+    for node in tree.body:
+        if not isinstance(node, ast.FunctionDef):
+            continue
+        op_key: Optional[str] = None
+        mode = "inline"
+        is_pure = False
+        is_const = False
+        for dec in node.decorator_list:
+            if isinstance(dec, ast.Name):
+                if dec.id == "pure":
+                    is_pure = True
+                elif dec.id == "const":
+                    is_const = True
+                    is_pure = True
+            elif isinstance(dec, ast.Call) and isinstance(dec.func, ast.Name) and dec.func.id == "intrinsic":
+                if not dec.args:
+                    raise AbiLinkError(f"{cpath}:{node.lineno}: @intrinsic requires op key")
+                op_key = str(ast.literal_eval(dec.args[0]))
+                for kw in dec.keywords:
+                    val = ast.literal_eval(kw.value)
+                    if kw.arg == "mode":
+                        mode = str(val)
+                    elif kw.arg == "pure":
+                        is_pure = is_pure or bool(val)
+                    elif kw.arg == "const":
+                        is_const = is_const or bool(val)
+                        is_pure = is_pure or is_const
+        if op_key is None:
+            continue
+        if mode not in ("inline", "call"):
+            raise AbiLinkError(f"{cpath}:{node.lineno}: invalid mode {mode!r} on '{node.name}'")
+
+        params = [a.arg for a in node.args.args]
+        if mode == "inline":
+            tmpl = _ast_inline_template(node, params, str(cpath))
+        else:
+            arg_list = ", ".join(f"%{p}" for p in params)
+            tmpl = f"_crt0.{node.name}({arg_list})"
+
+        spec.ops[op_key] = tmpl
+        spec.intrinsics[op_key] = IntrinsicMeta(
+            op=op_key,
+            func_name=node.name,
+            mode=mode,
+            pure=is_pure,
+            const=is_const,
+            params=params,
+            template=tmpl,
+        )
+
+    spec.ops.setdefault("sj.exc", "_LongJmp")
+
+    # Load C external symbol bindings (libc/libm/stdio) from ABI header if available
+    sym_abi = load_abi(sym_abi_path) if sym_abi_path else load_abi()
+    spec.syms.update(sym_abi.syms)
+    spec.fns.update(sym_abi.fns)
     return spec
 
 
@@ -789,10 +947,14 @@ class PccirMaterializer:
                 ukey = _WIDTH_TO_UTYPE.get(w, "u64")
                 if d.sym:
                     t = self._static_addr(d.sym)
-                    val = self._fn_id(d.sym) if (d.sym in self.deffn_set or t is None) else (t + d.val)
+                    if d.sym in self.deffn_set or t is None:
+                        self._use_external(d.sym)
+                        val_expr = self.abi.emit("fn.to_addr", f=d.sym)
+                    else:
+                        val_expr = str(t + d.val)
                 else:
-                    val = d.val & ((1 << (8 * w)) - 1) if w < 8 else (d.val & 0xFFFFFFFFFFFFFFFF)
-                out.append(self.abi.emit(f"stu.{ukey}", a=str(a), v=str(val)))
+                    val_expr = str(d.val & ((1 << (8 * w)) - 1) if w < 8 else (d.val & 0xFFFFFFFFFFFFFFFF))
+                out.append(self.abi.emit(f"stu.{ukey}", a=str(a), v=val_expr))
                 obj[2] += w
             elif d.kind == "BYTE":
                 bs = _parse_oct_bytes(d.rest)
@@ -1049,7 +1211,8 @@ class PccirMaterializer:
             if n.name:
                 a = self._static_addr(n.name)
                 if n.name in self.deffn_set or a is None:
-                    return str(self._fn_id(n.name))
+                    self._use_external(n.name)
+                    return self.abi.emit("fn.to_addr", f=n.name)
                 return str(a + n.val)
             if is_unsigned(ty):
                 bits = tybits(ty)
@@ -1119,7 +1282,7 @@ class PccirMaterializer:
                 self._use_external(n.l.name)
                 callee = n.l.name
             else:
-                callee = f"_FTAB[{self._emit_expr(n.l, n.l.ty)}]"
+                callee = self.abi.emit("fn.resolve", a=self._emit_expr(n.l, n.l.ty))
             return f"{callee}({', '.join(arg_strs)})"
 
         if op == OP_UMINUS:
@@ -1540,8 +1703,7 @@ class PccirMaterializer:
         out.append(self.abi.emit("mem.set_brk", n="HP"))
         out.extend(stat_out)
 
-        ftab_entries = ["None"] + self.deffn + self.extfn
-        out.append(f"_FTAB = [{', '.join(ftab_entries)}]")
+        # No per-module _FTAB: function pointers use process-wide crt0._FN via id(f)
 
         if self.have_main:
             out.append("\nif __name__ == '__main__':")
@@ -1562,8 +1724,8 @@ class PccirMaterializer:
 
 
 def materialize_pccir(text: str, abi: Optional[AbiSpec] = None) -> str:
-    """Materialize textual .pccir into standalone Python source using the ABI resource."""
-    return PccirMaterializer(text, abi or load_abi()).materialize()
+    """Materialize textual .pccir into standalone Python source using crt0.py or an explicit ABI."""
+    return PccirMaterializer(text, abi or load_crt0()).materialize()
 
 
 def materialize_elf(raw: bytes, abi: Optional[AbiSpec] = None) -> str:
@@ -1588,11 +1750,18 @@ def materialize_file(path: str, abi: Optional[AbiSpec] = None) -> str:
 def main() -> None:
     args = sys.argv[1:]
     abi_path: Optional[str] = None
-    while len(args) >= 2 and args[0] == "--abi":
-        abi_path = args[1]
+    crt0_path: Optional[str] = None
+    while len(args) >= 2 and args[0] in ("--abi", "--crt0"):
+        if args[0] == "--abi":
+            abi_path = args[1]
+        else:
+            crt0_path = args[1]
         args = args[2:]
     try:
-        abi = load_abi(abi_path)
+        if abi_path is not None:
+            abi = load_abi(abi_path)
+        else:
+            abi = load_crt0(crt0_path)
         if len(args) >= 1:
             py_src = materialize_file(args[0], abi=abi)
         else:

@@ -205,6 +205,12 @@ def decode_astir_section(sec: bytes) -> str:
             elif tag == 0x1B:  # AIR_RAISE
                 eidx, p = _read_uleb(payload, p)
                 lines.append(f"  RAISE {strtab[eidx]}")
+            elif tag == 0x1C:  # AIR_PY_TOP
+                sidx, p = _read_uleb(payload, p)
+                lines.append(f"PYTOP {strtab[sidx]}")
+            elif tag == 0x1D:  # AIR_PY_STMT
+                sidx, p = _read_uleb(payload, p)
+                lines.append(f"  PYSTMT {strtab[sidx]}")
             else:
                 raise ValueError(f"Unknown AIR tag 0x{tag:02x}")
     return "\n".join(lines) + ("\n" if lines else "")

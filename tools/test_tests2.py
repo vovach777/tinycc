@@ -45,7 +45,7 @@ def main() -> int:
     tcc_inc = ROOT / "include"
     libpy_inc = libpy_root / "libpy" / "include"
     env = os.environ.copy()
-    env["PYTHONPATH"] = str(libpy_root.resolve())
+    env["PYTHONPATH"] = str(libpy_root.resolve()) + os.pathsep + str(Path(__file__).resolve().parent)
 
     passed = 0
     failed = []

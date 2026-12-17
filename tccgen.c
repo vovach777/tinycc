@@ -3568,6 +3568,10 @@ error:
         gen_op(TOK_SHR);
     }
 done:
+#ifdef TCC_TARGET_ASTIR
+    if (!nocode_wanted)
+        astir_on_cast(&orig_src_type, type);
+#endif
 #ifdef TCC_TARGET_PCCIR
     if (!nocode_wanted && (type->t & VT_BTYPE) == VT_PTR) {
         CType *dpt = pointed_type(type);

@@ -114,7 +114,11 @@
 #pragma pyabi op mem.put_raw   "M.buf[%a:%b] = bytes(%v)"
 #pragma pyabi op mem.close     "_io.close_files()"
 #pragma pyabi op mem.mkargv    "_mkargv(%v)"
+#pragma pyabi init "import crt0 as _crt0"
 #pragma pyabi op sj.exc        "_LongJmp"
+#pragma pyabi op fn.to_addr    "_crt0.fn_to_addr(%f)"
+#pragma pyabi op fn.from_addr  "_crt0.addr_to_fn(%a)"
+#pragma pyabi op fn.resolve    "_crt0.fn_resolve(%a)"
 
 /* --- Arithmetic / float helper ops --- */
 #pragma pyabi op flt.f32   "f32(%v)"

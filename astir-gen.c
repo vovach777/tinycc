@@ -153,6 +153,17 @@ static int astir_is_float_ty(const char *ty)
     return ty[0] == 'f';
 }
 
+static int is_func_type(const CType *ct)
+{
+    return ct && (ct->t & VT_BTYPE) == VT_FUNC;
+}
+
+static int is_fnptr_type(const CType *ct)
+{
+    return ct && (ct->t & VT_BTYPE) == VT_PTR && ct->ref &&
+           (ct->ref->type.t & VT_BTYPE) == VT_FUNC;
+}
+
 /* ---------- Real local/param table (the ONLY materialized variables) ---------- */
 
 typedef struct {
@@ -372,11 +383,26 @@ static char *sv_to_expr(SValue *sv, char *ty_out, int ty_sz)
                 }
             }
         }
-        return astr_fmt("%s", get_tok_str(sv->sym->v, NULL));
+        {
+            const char *sname = get_tok_str(sv->sym->v, NULL);
+            if (sv->sym && is_func_type(&sv->sym->type))
+                return astr_fmt("%s", sname);
+            char *addr = sv->c.i ? astr_fmt("(%s + %lld)", sname, (long long)sv->c.i)
+                                 : astr_fmt("%s", sname);
+            char *res;
+            if (is_fnptr_type(&sv->type) || is_func_type(&sv->type))
+                res = astr_fmt("_addr_to_fn(ld_u64(%s))", addr);
+            else
+                res = astr_fmt("ld_%s(%s)", ty, addr);
+            tcc_free(addr);
+            return res;
+        }
     }
     if (v < VT_CONST && (fr & VT_LVAL)) {
         clear_reg_has_call(v);
-        return astr_fmt("load_%s(%s)", ty, get_reg_expr(v));
+        if (is_fnptr_type(&sv->type) || is_func_type(&sv->type))
+            return astr_fmt("_addr_to_fn(ld_u64(%s))", get_reg_expr(v));
+        return astr_fmt("ld_%s(%s)", ty, get_reg_expr(v));
     }
     if (v == VT_CMP) {
         return astr_fmt("%s", cmp_expr ? cmp_expr : "0");
@@ -468,7 +494,10 @@ ST_FUNC int gtst(int inv, int t)
     } else {
         char ty[16];
         char *e = sv_to_expr(vtop, ty, sizeof(ty));
-        asb_printf(&func_body, "  COND (%s != 0)\n", e);
+        if (is_fnptr_type(&vtop->type) || is_func_type(&vtop->type))
+            asb_printf(&func_body, "  COND bool(%s)\n", e);
+        else
+            asb_printf(&func_body, "  COND (%s != 0)\n", e);
         tcc_free(e);
     }
     (void)inv;
@@ -498,10 +527,18 @@ ST_FUNC void store(int r, SValue *sv)
         asb_printf(&func_body, "  SET %s:%s = %s\n", name, ty, val);
     } else if (v == VT_CONST && (fr & VT_SYM)) {
         const char *name = get_tok_str(sv->sym->v, NULL);
-        snapshot_dependent_regs(name, r);
-        asb_printf(&func_body, "  SET %s:%s = %s\n", name, ty, val);
+        char *addr = sv->c.i ? astr_fmt("(%s + %lld)", name, (long long)sv->c.i)
+                             : astr_fmt("%s", name);
+        if (is_fnptr_type(&sv->type))
+            asb_printf(&func_body, "  STORE u64 [%s] = _fn_to_addr(%s)\n", addr, val);
+        else
+            asb_printf(&func_body, "  STORE %s [%s] = %s\n", ty, addr, val);
+        tcc_free(addr);
     } else if (v < VT_CONST) {
-        asb_printf(&func_body, "  STORE %s [%s] = %s\n", ty, get_reg_expr(v), val);
+        if (is_fnptr_type(&sv->type))
+            asb_printf(&func_body, "  STORE u64 [%s] = _fn_to_addr(%s)\n", get_reg_expr(v), val);
+        else
+            asb_printf(&func_body, "  STORE %s [%s] = %s\n", ty, get_reg_expr(v), val);
     }
 }
 
@@ -533,9 +570,15 @@ static void gen_binop_common(int op, int is_fp)
 
     /* Comparisons -> store directly into cmp_expr and set VT_CMP */
     if (op >= TOK_ULT && op <= TOK_GT) {
-        const char *cs = cmp_op_str(op, 0);
+        int fn_cmp = is_fnptr_type(&vtop[0].type) || is_func_type(&vtop[0].type) ||
+                     is_fnptr_type(&vtop[1].type) || is_func_type(&vtop[1].type);
         tcc_free(cmp_expr);
-        cmp_expr = astr_fmt("(%s %s %s)", e1, cs, e2);
+        if (fn_cmp && (op == TOK_EQ || op == TOK_NE)) {
+            cmp_expr = astr_fmt("(_fn_eq(%s, %s) %s 0)", e1, e2, op == TOK_EQ ? "!=" : "==");
+        } else {
+            const char *cs = cmp_op_str(op, 0);
+            cmp_expr = astr_fmt("(%s %s %s)", e1, cs, e2);
+        }
         tcc_free(e1);
         tcc_free(e2);
         vset_VT_CMP(op);
@@ -631,6 +674,34 @@ ST_FUNC void gen_cvt_ftof(int t)
     { int hc = get_reg_has_call(r); char *ce = astr_fmt("%s(%s)", ty, get_reg_expr(r)); clear_reg_has_call(r); set_reg(r, ce, ty, hc); }
 }
 
+ST_FUNC void astir_on_cast(const CType *src_ty, const CType *dst_ty)
+{
+    int src_fn = is_fnptr_type(src_ty) || is_func_type(src_ty);
+    int dst_fn = is_fnptr_type(dst_ty) || is_func_type(dst_ty);
+    if (src_fn == dst_fn)
+        return;
+    if ((dst_ty->t & VT_BTYPE) == VT_VOID)
+        return;
+    /* Constant 0 -> fnptr is None (NULL) */
+    if (!src_fn && dst_fn && (vtop->r & (VT_VALMASK | VT_LVAL | VT_SYM)) == VT_CONST && vtop->c.i == 0) {
+        gv(RC_INT);
+        int r = vtop->r & VT_VALMASK;
+        set_reg(r, astr_fmt("None"), "ptr", 0);
+        return;
+    }
+    char ty[16];
+    char *e = sv_to_expr(vtop, ty, sizeof(ty));
+    int has_call = ((vtop->r & VT_VALMASK) < VT_CONST) ? get_reg_has_call(vtop->r & VT_VALMASK) : 0;
+    gv(RC_INT);
+    int r = vtop->r & VT_VALMASK;
+    if (src_fn && !dst_fn) {
+        set_reg(r, astr_fmt("_fn_to_addr(%s)", e), astir_ty(dst_ty), has_call);
+    } else {
+        set_reg(r, astr_fmt("_addr_to_fn(%s)", e), "ptr", has_call);
+    }
+    tcc_free(e);
+}
+
 ST_FUNC void ggoto(void) { }
 ST_FUNC int gfunc_sret(CType *vt, int variadic, CType *ret, int *align, int *regsize)
 {
@@ -649,16 +720,38 @@ ST_FUNC void gfunc_call(int nb_args)
         put_extern_sym(fn_sv->sym, NULL, 0, 0);
     int is_void = (strcmp(ret_ty, "void") == 0);
     char fn_ty[16];
+    int direct_fn = ((fn_sv->r & VT_VALMASK) == VT_CONST && (fn_sv->r & VT_SYM) &&
+                     !(fn_sv->r & VT_LVAL) && is_func_type(&fn_sv->type));
+    int is_variadic = (fn_sv->type.ref && fn_sv->type.ref->f.func_type == FUNC_ELLIPSIS);
+    int fixed_params = 0;
+    if (is_variadic && fn_sv->type.ref) {
+        Sym *ps;
+        for (ps = fn_sv->type.ref->next; ps; ps = ps->next)
+            fixed_params++;
+    }
     char *fn_expr = sv_to_expr(fn_sv, fn_ty, sizeof(fn_ty));
 
-    asb_printf(&call_sb, "%s(", fn_expr);
+    if (direct_fn) {
+        asb_printf(&call_sb, "%s(", fn_expr);
+    } else {
+        asb_printf(&call_sb, "_fn_call(%s", fn_expr);
+        if (nb_args > 0)
+            asb_append(&call_sb, ", ", 2);
+    }
     tcc_free(fn_expr);
     for (i = nb_args - 1; i >= 0; i--) {
         char aty[16];
-        char *ae = sv_to_expr(vtop - i, aty, sizeof(aty));
+        int arg_idx = (nb_args - 1) - i;
+        SValue *asv = vtop - i;
+        char *ae = sv_to_expr(asv, aty, sizeof(aty));
         if (i < nb_args - 1)
             asb_append(&call_sb, ", ", 2);
-        asb_append(&call_sb, ae, (int)strlen(ae));
+        if (is_variadic && arg_idx >= fixed_params &&
+            (is_fnptr_type(&asv->type) || is_func_type(&asv->type))) {
+            asb_printf(&call_sb, "_fn_to_addr(%s)", ae);
+        } else {
+            asb_append(&call_sb, ae, (int)strlen(ae));
+        }
         tcc_free(ae);
     }
     asb_append(&call_sb, ")", 1);
@@ -933,10 +1026,12 @@ typedef struct {
     char *expr;
 } AstirAsmOp;
 
-static void astir_parse_asm_operands(AstirAsmOp *ops, int *nops, int max_ops)
+static void astir_parse_asm_operands(AstirAsmOp *ops, int *nops, int max_ops, int is_input)
 {
     while (tok != ':' && tok != ')' && tok != TOK_EOF) {
         char sym_name[64];
+        CString *cstr;
+        int is_imm_constraint = 0;
         sym_name[0] = '\0';
         if (tok == '[') {
             next();
@@ -945,13 +1040,27 @@ static void astir_parse_asm_operands(AstirAsmOp *ops, int *nops, int max_ops)
             skip(']');
         }
         /* Constraint string (e.g. "=r", "+r", "r", "i", "m") */
-        parse_mult_str("asm constraint");
+        cstr = parse_mult_str("asm constraint");
+        if (cstr && cstr->data && (strchr((const char *)cstr->data, 'i') || strchr((const char *)cstr->data, 'n')))
+            is_imm_constraint = 1;
         skip('(');
         gexpr();
         if (*nops < max_ops) {
             char ty[16];
+            int fr = vtop->r;
+            int v = fr & VT_VALMASK;
             snprintf(ops[*nops].name, sizeof(ops[*nops].name), "%s", sym_name);
-            ops[*nops].expr = sv_to_expr(vtop, ty, sizeof(ty));
+            char *raw_e = sv_to_expr(vtop, ty, sizeof(ty));
+            /* Materialize non-constant input operands once into a temporary (like native TCC) */
+            if (is_input && !is_imm_constraint && !nocode_wanted &&
+                !(v == VT_CONST && !(fr & VT_LVAL))) {
+                int tid = ++tmp_seq;
+                asb_printf(&func_body, "  SET _asm_in_%d:%s = %s\n", tid, ty, raw_e);
+                tcc_free(raw_e);
+                ops[*nops].expr = astr_fmt("_asm_in_%d", tid);
+            } else {
+                ops[*nops].expr = raw_e;
+            }
             (*nops)++;
         }
         vpop();
@@ -1052,10 +1161,10 @@ ST_FUNC void asm_instr(void)
     if (tok == ':') {
         is_extended = 1;
         next(); /* outputs */
-        astir_parse_asm_operands(ops, &nops, 32);
+        astir_parse_asm_operands(ops, &nops, 32, 0);
         if (tok == ':') {
             next(); /* inputs */
-            astir_parse_asm_operands(ops, &nops, 32);
+            astir_parse_asm_operands(ops, &nops, 32, 1);
         }
         if (tok == ':') {
             next(); /* clobbers (ignored in ASTIR) */
@@ -1612,9 +1721,8 @@ static void astir_materialize_to_pycode(TCCState *s1)
                 int tidx = (int)air_rd_uleb(air_sec->data, &p, end);
                 int aidx = (int)air_rd_uleb(air_sec->data, &p, end);
                 int vidx = (int)air_rd_uleb(air_sec->data, &p, end);
-                (void)tidx;
                 py_indent(cur_out, depth);
-                asb_append(cur_out, "_store(", 7);
+                asb_printf(cur_out, "st_%s(", strtab[tidx]);
                 py_append_expr(cur_out, strtab[aidx]);
                 asb_append(cur_out, ", ", 2);
                 py_append_expr(cur_out, strtab[vidx]);
@@ -1672,6 +1780,91 @@ static void astir_materialize_to_pycode(TCCState *s1)
         for (i = 0; i <= scount; i++)
             tcc_free(strtab[i]);
         tcc_free(strtab);
+    }
+
+    /* Materialize .data / .bss globals and .rela.data relocations (including fnptr tables) */
+    {
+        Section *dsec = NULL, *bsec = NULL, *tsec = NULL, *stsec = s1->symtab;
+        int sec_i;
+        for (sec_i = 1; sec_i < s1->nb_sections; sec_i++) {
+            Section *sc = s1->sections[sec_i];
+            if (!sc) continue;
+            if (strcmp(sc->name, ".data") == 0) dsec = sc;
+            else if (strcmp(sc->name, ".bss") == 0) bsec = sc;
+            else if (strcmp(sc->name, ".text") == 0) tsec = sc;
+        }
+        int has_data = (dsec && dsec->data && dsec->data_offset > 0);
+        int has_bss = (bsec && bsec->data_offset > 0);
+        if (has_data || has_bss) {
+            asb_printf(&py, "# --- global data & relocations ---\n");
+            if (has_data) {
+                unsigned long dlen = dsec->data_offset;
+                int any_nz = 0;
+                unsigned long bi;
+                for (bi = 0; bi < dlen; bi++) {
+                    if (dsec->data[bi] != 0) { any_nz = 1; break; }
+                }
+                asb_printf(&py, "_astir_data = builtin_malloc(%lu)\n", dlen);
+                if (any_nz) {
+                    asb_printf(&py, "builtin_mem[_astir_data:_astir_data+%lu] = bytes([", dlen);
+                    for (bi = 0; bi < dlen; bi++) {
+                        if (bi) asb_append(&py, ",", 1);
+                        asb_printf(&py, "%u", (unsigned)dsec->data[bi]);
+                    }
+                    asb_append(&py, "])\n", 3);
+                }
+            }
+            if (has_bss) {
+                asb_printf(&py, "_astir_bss = builtin_malloc(%lu)\n", (unsigned long)bsec->data_offset);
+            }
+            if (stsec && stsec->data && stsec->link && stsec->link->data) {
+                ElfW(Sym) *syms = (ElfW(Sym) *)stsec->data;
+                int nsyms = (int)(stsec->data_offset / sizeof(ElfW(Sym)));
+                const char *strs = (const char *)stsec->link->data;
+                int si;
+                for (si = 1; si < nsyms; si++) {
+                    ElfW(Sym) *es = &syms[si];
+                    int st_type = ELFW(ST_TYPE)(es->st_info);
+                    const char *sname = strs + es->st_name;
+                    if (!sname || !sname[0] || st_type == STT_SECTION || st_type == STT_FILE || st_type == STT_FUNC)
+                        continue;
+                    if (sname[0] == 'L' && sname[1] == '.')
+                        continue;
+                    if (has_data && es->st_shndx == dsec->sh_num) {
+                        asb_printf(&py, "%s = _astir_data + %lu\n", sname, (unsigned long)es->st_value);
+                    } else if (has_bss && es->st_shndx == bsec->sh_num) {
+                        asb_printf(&py, "%s = _astir_bss + %lu\n", sname, (unsigned long)es->st_value);
+                    }
+                }
+                if (has_data && dsec->reloc && dsec->reloc->data) {
+                    Section *rsec = dsec->reloc;
+                    ElfW_Rel *rel, *rel_end;
+                    rel_end = (ElfW_Rel *)(rsec->data + rsec->data_offset);
+                    for (rel = (ElfW_Rel *)rsec->data; rel < rel_end; rel++) {
+                        int sym_idx = ELFW(R_SYM)(rel->r_info);
+                        if (sym_idx <= 0 || sym_idx >= nsyms)
+                            continue;
+                        ElfW(Sym) *tsym = &syms[sym_idx];
+                        const char *tname = strs + tsym->st_name;
+                        int ttype = ELFW(ST_TYPE)(tsym->st_info);
+                        if (!tname || !tname[0])
+                            continue;
+                        if (ttype == STT_FUNC || (tsec && tsym->st_shndx == tsec->sh_num)) {
+                            asb_printf(&py, "st_u64(_astir_data + %lu, _fn_to_addr(%s))\n",
+                                       (unsigned long)rel->r_offset, tname);
+                        } else if (has_data && tsym->st_shndx == dsec->sh_num) {
+                            asb_printf(&py, "st_u64(_astir_data + %lu, _astir_data + %lu + %lld)\n",
+                                       (unsigned long)rel->r_offset, (unsigned long)tsym->st_value,
+                                       (long long)rel->r_addend);
+                        } else if (has_bss && tsym->st_shndx == bsec->sh_num) {
+                            asb_printf(&py, "st_u64(_astir_data + %lu, _astir_bss + %lu + %lld)\n",
+                                       (unsigned long)rel->r_offset, (unsigned long)tsym->st_value,
+                                       (long long)rel->r_addend);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     if (py.len > 0) {
