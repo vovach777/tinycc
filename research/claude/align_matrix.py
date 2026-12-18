@@ -129,6 +129,34 @@ case("v2_hint_returns_T", "int f(void){ static int x=5; int __unaligned *u=&x; i
 case("v2_hint_bad_N", "int f(void){ static int x=5; int *p=&x; int *q=__builtin_assume_aligned(p,2); return *q; }", "err")
 case("v2_ptr_field_in_pack1", "struct __attribute__((packed)) P{char c; int *p;}; int f(void){ static int x=41; static struct P s; s.p=&x; return *s.p; }")
 
+# --- residue model (v7, 2-bit residue under poison, native compare) ---
+RS = r"""struct V { int x; double d; } __attribute__((aligned(32)));
+#pragma pack(push, 16)
+struct W { char c; struct V v; };
+#pragma pack(pop)
+#pragma pack(push, 4)
+struct W4 { char c; struct V v; }; struct P4 { int a; long long b; };
+#pragma pack(pop)
+#pragma pack(push, 2)
+struct P2 { char a; unsigned short u16; int b; long long c; };
+#pragma pack(pop)
+static struct W w; static struct W4 w4; static struct P2 p2; static struct P4 p4;
+"""
+case("r_alignof_wv",  RS + "int f(void){ return __alignof__(w.v); }")
+case("r_alignof_w4v", RS + "int f(void){ return __alignof__(w4.v); }")
+case("r_alignof_p2b", RS + "int f(void){ return __alignof__(p2.b); }")
+case("r_alignof_p2c", RS + "int f(void){ return __alignof__(p2.c); }")
+case("r_alignof_p4b", RS + "int f(void){ return __alignof__(p4.b); }")
+case("r_overaligned_pack16_fast", RS + "int f(void){ w.v.x = 5; return w.v.x; }", path="fast")
+case("r_overaligned_pack4_slow",  RS + "int f(void){ w4.v.d = 2.5; return (int)(w4.v.d*2); }", path="slow")
+case("r_u16_cast_clean", RS + "int f(void){ unsigned short *h=(unsigned short*)&p2.b; h[0]=7; h[1]=1; return h[0]+h[1]; }", path="fast")
+case("r_u32_cast_clean", RS + "int f(void){ unsigned *h=(unsigned*)&p4.b; h[0]=9; h[1]=0; return h[0]; }", path="fast")
+case("r_int_field_slow", RS + "int f(void){ p2.b = 77; return p2.b; }", path="slow")
+case("r_int_cast_p4_err", RS + "int f(void){ int *q=(int*)&p2.b; return *q; }", expect="err")
+case("r_typeof_wv_ok", RS + "int f(void){ __typeof__(&w.v) pv = &w.v; pv->x = 3; return pv->x; }", path="fast")
+case("r_wv_decl_p4_err", RS + "int f(void){ struct V *pv = &w.v; return pv->x; }", expect="err")
+case("r_is_aligned_fold2", RS + "int f(void){ return __builtin_is_aligned(&p2.b, 2); }", run=False)
+
 
 def sh(cmd, cwd=None):
     return subprocess.run(cmd, cwd=cwd, env=ENV, capture_output=True, text=True, timeout=120)
