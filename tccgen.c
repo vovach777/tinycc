@@ -3055,8 +3055,8 @@ static void set_void_ptr_align(CType *pt, int align)
     if (align <= 1) {
         k = 0;
     } else {
-        if (align > 16)
-            align = 16;
+        if (align > 16384)
+            align = 16384;
         k = exact_log2p1(align);
     }
     if (pt->ref->a.aligned == k)
@@ -3189,8 +3189,8 @@ static int combine_types(CType *dest, SValue *op1, SValue *op2, int op)
                  || pt->ref != type.ref->type.ref)
                     type.ref = sym_push(SYM_FIELD, pt, 0, type.ref->c);
                 if (op == '?' && (pointed_type(&type)->t & VT_BTYPE) == VT_VOID) {
-                    int a1 = is_null_pointer(op1) ? 16 : ptr_provenance_align(type1);
-                    int a2 = is_null_pointer(op2) ? 16 : ptr_provenance_align(type2);
+                    int a1 = is_null_pointer(op1) ? 16384 : ptr_provenance_align(type1);
+                    int a2 = is_null_pointer(op2) ? 16384 : ptr_provenance_align(type2);
                     int ma = (a1 < a2) ? a1 : a2;
                     set_void_ptr_align(&type, ma);
                 }
@@ -3732,7 +3732,7 @@ done:
             int src_bt = orig_src_type.t & VT_BTYPE;
             if (src_bt == VT_PTR) {
                 if (orig_is_const && orig_const_val == 0) {
-                    eff_a = 16;
+                    eff_a = 16384;
                 } else {
                     eff_a = ptr_provenance_align(&orig_src_type);
                 }
@@ -3741,10 +3741,10 @@ done:
             } else if (is_integer_btype(src_bt)) {
                 if (orig_is_const) {
                     if (orig_const_val == 0) {
-                        eff_a = 16;
+                        eff_a = 16384;
                     } else {
                         uint64_t lsb = orig_const_val & (0ULL - orig_const_val);
-                        eff_a = (lsb >= 16) ? 16 : (int)lsb;
+                        eff_a = (lsb >= 16384) ? 16384 : (int)lsb;
                     }
                 } else {
                     eff_a = 1;
@@ -3943,7 +3943,7 @@ static void verify_assign_cast(CType *dt)
                 tcc_error(
                     "assignment discards alignment (%d < %d) from pointer target type; "
                     "TinyCC is a single-pass compiler and cannot rewrite variable types retroactively - "
-                    "declare with __typeof__(...) or __unaligned, or use __builtin_unsafe_align_cast",
+                    "declare with __typeof__(...) or __unaligned, or use __builtin_require_aligned / __builtin_assume_aligned",
                     sa, da);
         }
         if (is_compatible_types(type1, type2))
@@ -6242,62 +6242,105 @@ ST_FUNC void unary(void)
         vpush(&type);
         CODE_OFF();
         break;
-    case TOK_builtin_is_aligned_p:
+    case TOK_builtin_assume_aligned:
+    case TOK_builtin_require_aligned:
+    case TOK_builtin_is_aligned:
         {
-            CType target_t, ret_t;
-            int al = 1;
-            parse_builtin_params(0, "te");
-            target_t = vtop[-1].type;
-            if (!is_integer_btype(vtop->type.t & VT_BTYPE)
-                && (vtop->type.t & VT_BTYPE) != VT_PTR)
-                tcc_error("__builtin_is_aligned_p expects a pointer or integer expression");
-            if ((vtop->type.t & VT_BTYPE) == VT_PTR)
-                vtop->type.t &= ~(VT_ARRAY | VT_VLA);
-            gen_cast_s(VT_SIZE_T);
-            if ((target_t.t & VT_BTYPE) != VT_VOID) {
-                if (type_size(&target_t, &al) < 0 || al < 1)
-                    al = 1;
+            int tok1 = tok;
+            int src_is_ptr, src_a = 1, src_quals = 0;
+            int64_t n_val, mis_val = 0;
+            uint64_t eff_n;
+            CType ret_void_ptr;
+
+            next();
+            skip('(');
+            expr_eq();
+            src_is_ptr = ((vtop->type.t & VT_BTYPE) == VT_PTR);
+            if (!src_is_ptr && !is_integer_btype(vtop->type.t & VT_BTYPE))
+                tcc_error("alignment builtin expects a pointer or integer expression");
+            if (is_null_pointer(vtop)) {
+                src_a = 16384;
+            } else if (src_is_ptr) {
+                CType *pt = pointed_type(&vtop->type);
+                while (pt->t & VT_ARRAY_MASK)
+                    pt = pointed_type(pt);
+                src_quals = pt->t & (VT_CONSTANT | VT_VOLATILE);
+                src_a = ptr_provenance_align(&vtop->type);
+            } else if ((vtop->r & (VT_VALMASK | VT_LVAL | VT_SYM)) == VT_CONST) {
+                uint64_t cv = (uint64_t)vtop->c.i;
+                if (cv == 0) {
+                    src_a = 16384;
+                } else {
+                    uint64_t lsb = cv & (0ULL - cv);
+                    src_a = (lsb >= 16384ULL) ? 16384 : (int)lsb;
+                }
             }
-            ret_t.t = VT_BOOL;
-            ret_t.ref = NULL;
-            vswap();
-            vpop();
-            vpush_typed_helper_func(TOK___tcc_align_check, &ret_t);
-            vswap();
-            vpushi(al);
-            gfunc_call(2);
-            vpushi(0);
-            vtop->type = ret_t;
-            vtop->r = REG_IRET;
-        }
-        break;
-    case TOK_builtin_unsafe_align_cast:
-        {
-            CType dst_t;
-            int al = 1;
-            parse_builtin_params(0, "te");
-            dst_t = vtop[-1].type;
-            if ((dst_t.t & VT_BTYPE) != VT_PTR)
-                tcc_error("__builtin_unsafe_align_cast expects a pointer type");
-            if (!is_integer_btype(vtop->type.t & VT_BTYPE)
-                && (vtop->type.t & VT_BTYPE) != VT_PTR)
-                tcc_error("__builtin_unsafe_align_cast expects a pointer or integer expression");
-            if ((vtop->type.t & VT_BTYPE) == VT_PTR)
+            if (src_is_ptr)
                 vtop->type.t &= ~(VT_ARRAY | VT_VLA);
-            gen_cast_s(VT_SIZE_T);
-            al = ptr_provenance_align(&dst_t);
-            if (al < 1)
-                al = 1;
-            vswap();
-            vpop();
-            vpush_typed_helper_func(TOK___tcc_align_cast, &dst_t);
-            vswap();
-            vpushi(al);
-            gfunc_call(2);
-            vpushi(0);
-            vtop->type = dst_t;
-            vtop->type.t &= ~(VT_QUAL | VT_RALIGN_MASK | VT_ARRAY | VT_TLS);
-            vtop->r = REG_IRET;
+
+            skip(',');
+            n_val = expr_const64();
+            if (n_val <= 0 || ((uint64_t)n_val & ((uint64_t)n_val - 1)) != 0)
+                tcc_error("alignment argument must be a positive power of two");
+
+            if (tok1 == TOK_builtin_assume_aligned && tok == ',') {
+                next();
+                mis_val = expr_const64();
+                if (mis_val < 0 || mis_val >= n_val)
+                    tcc_error("misalignment argument must be in range [0, alignment)");
+            }
+            skip(')');
+
+            if (mis_val == 0) {
+                eff_n = (uint64_t)n_val;
+            } else {
+                uint64_t m_lsb = (uint64_t)mis_val & (0ULL - (uint64_t)mis_val);
+                eff_n = (m_lsb < (uint64_t)n_val) ? m_lsb : (uint64_t)n_val;
+            }
+
+            if (tok1 == TOK_builtin_is_aligned) {
+                CType ret_t;
+                ret_t.t = VT_BOOL;
+                ret_t.ref = NULL;
+                if ((uint64_t)src_a >= (uint64_t)n_val) {
+                    /* Fold to 1 while preserving side effects of p */
+                    vpop();
+                    vpushi(1);
+                    vtop->type = ret_t;
+                } else {
+                    gen_cast_s(VT_SIZE_T);
+                    vpush_typed_helper_func(TOK___tcc_align_check, &ret_t);
+                    vswap();
+                    vpushll(n_val);
+                    gfunc_call(2);
+                    vpushi(0);
+                    vtop->type = ret_t;
+                    vtop->r = REG_IRET;
+                }
+            } else {
+                int stored_n = (eff_n > 16384ULL) ? 16384 : (int)eff_n;
+                int res_a = (src_a > stored_n) ? src_a : stored_n;
+                ret_void_ptr.t = VT_VOID | src_quals;
+                ret_void_ptr.ref = NULL;
+                mk_pointer(&ret_void_ptr);
+                set_void_ptr_align(&ret_void_ptr, res_a);
+
+                if (tok1 == TOK_builtin_assume_aligned
+                    || (uint64_t)src_a >= (uint64_t)n_val) {
+                    /* assume: never checks; require with A >= N: folds away check */
+                    gen_cast(&ret_void_ptr);
+                    vtop->type = ret_void_ptr;
+                } else {
+                    gen_cast_s(VT_SIZE_T);
+                    vpush_typed_helper_func(TOK___tcc_align_cast, &ret_void_ptr);
+                    vswap();
+                    vpushll(n_val);
+                    gfunc_call(2);
+                    vpushi(0);
+                    vtop->type = ret_void_ptr;
+                    vtop->r = REG_IRET;
+                }
+            }
         }
         break;
     case TOK_builtin_frame_address:

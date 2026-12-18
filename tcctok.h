@@ -175,8 +175,9 @@
      DEF(TOK_builtin_return_address, "__builtin_return_address")
      DEF(TOK_builtin_expect, "__builtin_expect")
      DEF(TOK_builtin_unreachable, "__builtin_unreachable")
-     DEF(TOK_builtin_is_aligned_p, "__builtin_is_aligned_p")
-     DEF(TOK_builtin_unsafe_align_cast, "__builtin_unsafe_align_cast")
+     DEF(TOK_builtin_assume_aligned, "__builtin_assume_aligned")
+     DEF(TOK_builtin_require_aligned, "__builtin_require_aligned")
+     DEF(TOK_builtin_is_aligned, "__builtin_is_aligned")
      /*DEF(TOK_builtin_va_list, "__builtin_va_list")*/
 #if defined TCC_TARGET_PE && defined TCC_TARGET_X86_64
      DEF(TOK_builtin_va_start, "__builtin_va_start")

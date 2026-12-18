@@ -768,13 +768,13 @@ def mem_mkargv(v: List[str]) -> Tuple[int, int]:
 
 
 class CAlignError(RuntimeError):
-    """Raised when __builtin_unsafe_align_cast fails a runtime alignment check."""
+    """Raised when __builtin_require_aligned fails a runtime alignment check."""
 
     def __init__(self, addr: int, align: int) -> None:
         self.addr = addr
         self.align = align
         super().__init__(
-            f"Unaligned pointer in __builtin_unsafe_align_cast: addr=0x{addr:x} is not aligned to {align}"
+            f"Unaligned pointer in __builtin_require_aligned: addr=0x{addr:x} is not aligned to {align}"
         )
 
 
