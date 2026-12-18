@@ -1509,11 +1509,12 @@ ST_FUNC int get_reg(int rc)
     for(p=vstack;p<=vtop;p++) {
         /* look at second register (if long long) */
         r = p->r2;
-        if (r < VT_CONST && (reg_classes[r] & rc))
-            goto save_found;
+        if (r < VT_CONST && (reg_classes[r] & rc)) {
+            save_reg(r); /* was: goto save_found */
+            return r;
+        }
         r = p->r & VT_VALMASK;
         if (r < VT_CONST && (reg_classes[r] & rc)) {
-        save_found:
             save_reg(r);
             return r;
         }
@@ -1546,7 +1547,6 @@ static int get_temp_local_var(int size,int align, int *r2)
 	if(!(used & 1<<i)
 	 && temp_var->size>=size
 	 && temp_var->align>=align) {
-ret_tmp:
 	    *r2 = (VT_CONST + 1) + i;
 	    return temp_var->location;
 	}
@@ -1558,7 +1558,8 @@ ret_tmp:
 	temp_var->size=size;
 	temp_var->align=align;
 	nb_temp_local_vars++;
-	goto ret_tmp;
+	*r2 = (VT_CONST + 1) + i; /* was: goto ret_tmp */
+	return temp_var->location;
     }
     *r2 = VT_CONST;
     return loc;
@@ -2368,6 +2369,19 @@ static void gen_opic(int op)
     uint64_t l2 = c2 ? value64(v2->c.i, v2->type.t) : 0;
     int shm = (t1 == VT_LLONG) ? 63 : 31;
     int r;
+/* was: label 'general_case' inside the last else-branch */
+#define TAIL_general_case do { \
+                /* call low level op generator */ \
+                if (t1 == VT_LLONG || t2 == VT_LLONG || \
+                    (PTR_SIZE == 8 && (t1 == VT_PTR || t2 == VT_PTR))) \
+                    gen_opl(op); \
+                else \
+                    gen_opi(op); \
+            } while (0)
+#define TAIL_nonconst do { \
+            if (vtop->r == VT_CONST) \
+                vtop->r |= VT_NONCONST; /* is const, but only by optimization */ \
+        } while (0)
 
     if (c1 && c2) {
         switch(op) {
@@ -2387,7 +2401,9 @@ static void gen_opic(int op)
             if (l2 == 0) {
                 if (CONST_WANTED && !NOEVAL_WANTED)
                     tcc_error("division by zero in constant");
-                goto general_case;
+                TAIL_general_case;
+                TAIL_nonconst;
+                return;
             }
             switch(op) {
             default: l1 = gen_opic_sdiv(l1, l2); break;
@@ -2416,7 +2432,9 @@ static void gen_opic(int op)
         case TOK_LAND: l1 = l1 && l2; break;
         case TOK_LOR: l1 = l1 || l2; break;
         default:
-            goto general_case;
+            TAIL_general_case;
+            TAIL_nonconst;
+            return;
         }
         v1->c.i = value64(l1, v1->type.t);
         v1->r |= v2->r & VT_NONCONST;
@@ -2460,21 +2478,22 @@ static void gen_opic(int op)
                 if (op == TOK_UMOD) {
                     vtop->c.i = l2 - 1;
                     op = '&';
-                    goto general_case;
+                    /* was: goto general_case */
+                } else {
+                    while (l2) {
+                        l2 >>= 1;
+                        n++;
+                    }
+                    vtop->c.i = n;
+                    if (op == '*')
+                        op = TOK_SHL;
+                    else if (op == TOK_PDIV)
+                        op = TOK_SAR;
+                    else
+                        op = TOK_SHR;
                 }
-                while (l2) {
-                    l2 >>= 1;
-                    n++;
-                }
-                vtop->c.i = n;
-                if (op == '*')
-                    op = TOK_SHL;
-                else if (op == TOK_PDIV)
-                    op = TOK_SAR;
-                else
-                    op = TOK_SHR;
             }
-            goto general_case;
+            TAIL_general_case;
         } else if (c2 && (op == '+' || op == '-') &&
                    (r = vtop[-1].r & (VT_VALMASK | VT_LVAL | VT_SYM),
                     r == (VT_CONST | VT_SYM) || r == VT_LOCAL)) {
@@ -2484,22 +2503,19 @@ static void gen_opic(int op)
 	    l2 += vtop[-1].c.i;
 	    /* The backends can't always deal with addends to symbols
 	       larger than +-1<<31.  Don't construct such.  */
-	    if ((int)l2 != l2)
-	        goto general_case;
-            vtop--;
-            vtop->c.i = l2;
+	    if ((int)l2 != l2) {
+	        TAIL_general_case;
+	    } else {
+                vtop--;
+                vtop->c.i = l2;
+            }
         } else {
-        general_case:
-                /* call low level op generator */
-                if (t1 == VT_LLONG || t2 == VT_LLONG ||
-                    (PTR_SIZE == 8 && (t1 == VT_PTR || t2 == VT_PTR)))
-                    gen_opl(op);
-                else
-                    gen_opi(op);
+            TAIL_general_case;
         }
-        if (vtop->r == VT_CONST)
-            vtop->r |= VT_NONCONST; /* is const, but only by optimization */
+        TAIL_nonconst;
     }
+#undef TAIL_general_case
+#undef TAIL_nonconst
 }
 
 #if defined TCC_TARGET_X86_64 || defined TCC_TARGET_I386 || defined TCC_TARGET_ARM64
@@ -2554,6 +2570,14 @@ static void gen_opif(int op)
 #endif
     long double f1, f2;
 
+/* was: label 'general_case' inside the else-branch */
+#define TAIL_general_case do { \
+        if (op == TOK_NEG) { \
+            gen_negf(op); \
+        } else { \
+            gen_opf(op); \
+        } \
+    } while (0)
     v1 = vtop - 1;
     v2 = vtop;
     if (op == TOK_NEG)
@@ -2577,7 +2601,7 @@ static void gen_opif(int op)
         /* NOTE: we only do constant propagation if finite number (not
            NaN or infinity) (ANSI spec) */
         if (!(ieee_finite(f1) || !ieee_finite(f2)) && !CONST_WANTED)
-            goto general_case;
+            { TAIL_general_case; return; }
         switch(op) {
         case '+': f1 += f2; break;
         case '-': f1 -= f2; break;
@@ -2588,7 +2612,7 @@ static void gen_opif(int op)
 		/* If not in initializer we need to potentially generate
 		   FP exceptions at runtime, otherwise we want to fold.  */
                 if (!CONST_WANTED)
-                    goto general_case;
+                    { TAIL_general_case; return; }
                 /* the run-time result of 0.0/0.0 on x87, also of other compilers
                    when used to compile the f1 /= f2 below, would be -nan */
                 x1.f = f1, x2.f = f2;
@@ -2627,7 +2651,7 @@ static void gen_opif(int op)
             i = f1 > f2;
 	    goto make_int;
         default:
-            goto general_case;
+            { TAIL_general_case; return; }
         }
         vtop--;
     unary_result:
@@ -2640,13 +2664,9 @@ static void gen_opif(int op)
             v1->c.ld = f1;
         }
     } else {
-    general_case:
-        if (op == TOK_NEG) {
-            gen_negf(op);
-        } else {
-            gen_opf(op);
-        }
+        TAIL_general_case;
     }
+#undef TAIL_general_case
 }
 
 /* print a type. If 'varstr' is not NULL, then the variable is also
@@ -3070,6 +3090,7 @@ ST_FUNC void gen_op(int op)
     int t1, t2, bt1, bt2, t;
     CType type1, combtype;
     int op_class = op;
+#define TAIL_op_err tcc_error("invalid operand types for binary operation")
 
     if (op == TOK_SHR || op == TOK_SAR || op == TOK_SHL)
         op_class = SHIFT_OP;
@@ -3095,18 +3116,17 @@ redo:
 	}
 	goto redo;
     } else if (!combine_types(&combtype, vtop - 1, vtop, op_class)) {
-op_err:
-        tcc_error("invalid operand types for binary operation");
-    } else if (bt1 == VT_PTR || bt2 == VT_PTR) {
+        TAIL_op_err;
+    } else if ((bt1 == VT_PTR || bt2 == VT_PTR)
+               /* relational op on pointers: handled as std_op below
+                  (was: goto std_op into the else-branch) */
+               && op_class != CMP_OP) {
         /* at least one operand is a pointer */
-        /* relational op: must be both pointers */
         int align;
-        if (op_class == CMP_OP)
-            goto std_op;
         /* if both pointers, then it must be the '-' op */
         if (bt1 == VT_PTR && bt2 == VT_PTR) {
             if (op != '-')
-                goto op_err;
+                TAIL_op_err;
             vpush_type_size(pointed_type(&vtop[-1].type), &align);
             vtop->type.t &= ~VT_UNSIGNED;
             vrott(3);
@@ -3117,7 +3137,7 @@ op_err:
         } else {
             /* exactly one pointer : must be '+' or '-'. */
             if (op != '-' && op != '+')
-                goto op_err;
+                TAIL_op_err;
             /* Put pointer as first operand */
             if (bt2 == VT_PTR) {
                 vswap();
@@ -3157,9 +3177,8 @@ op_err:
         if (is_float(combtype.t)
             && op != '+' && op != '-' && op != '*' && op != '/'
             && op_class != CMP_OP) {
-            goto op_err;
+            TAIL_op_err;
         }
-    std_op:
         t = t2 = combtype.t;
         /* special case for shifts and long long: we keep the shift as
            an integer */
@@ -3311,12 +3330,11 @@ again:
             goto done;
         }
         if (sbt_bt == VT_VOID) {
-error:
             cast_error(&vtop->type, type);
         }
 
         if (df && !sf && !is_integer_btype(sbt_bt))
-            goto error;
+            cast_error(&vtop->type, type); /* was: goto error (noreturn tail) */
         c = (vtop->r & (VT_VALMASK | VT_LVAL | VT_SYM)) == VT_CONST;
         if (c) {
             /* constant case: we can do it now */
@@ -3417,7 +3435,7 @@ error:
         ds = btype_size(dbt_bt);
         ss = btype_size(sbt_bt);
         if (ds == 0 || ss == 0)
-            goto error;
+            cast_error(&vtop->type, type); /* was: goto error (noreturn tail) */
 
         /* same size and no sign conversion needed */
         if (ds == ss && ds >= 4)
@@ -3691,7 +3709,7 @@ static void verify_assign_cast(CType *dt)
         else if (sbt == VT_FUNC)
             type2 = st; /* a function is implicitly a function pointer */
         else
-            goto error;
+            cast_error(st, dt); /* was: goto error (noreturn tail) */
         if (is_compatible_types(type1, type2))
             break;
         for (qualwarn = lvl = 0;; ++lvl) {
@@ -3738,13 +3756,12 @@ static void verify_assign_cast(CType *dt)
     case VT_DOUBLE:
     case VT_LDOUBLE:
         if (sbt == VT_PTR || sbt == VT_FUNC)
-            goto error;
+            cast_error(st, dt); /* was: goto error (noreturn tail) */
         /* XXX: more tests */
         break;
     case VT_STRUCT:
     case_VT_STRUCT:
         if (!is_compatible_unqualified_types(dt, st)) {
-    error:
             cast_error(st, dt);
         }
         break;
@@ -4334,18 +4351,22 @@ static void struct_layout(CType *type, AttributeDef *ad)
                    - an individual alignment was given
                    - it would overflow its base type container and
                      there is no packing */
+                /* was: label 'new_field' inside the first branch */
+#define TAIL_new_field do { \
+		    c = (c + ((bit_pos + 7) >> 3) + align - 1) & -align; \
+		    bit_pos = 0; \
+                } while (0)
                 if (bit_size == 0) {
-            new_field:
-		    c = (c + ((bit_pos + 7) >> 3) + align - 1) & -align;
-		    bit_pos = 0;
+                    TAIL_new_field;
                 } else if (f->a.aligned) {
-                    goto new_field;
+                    TAIL_new_field;
                 } else if (!packed) {
                     int a8 = align * 8;
 	            int ofs = ((c * 8 + bit_pos) % a8 + bit_size + a8 - 1) / a8;
                     if (ofs > size / align)
-                        goto new_field;
+                        TAIL_new_field;
                 }
+#undef TAIL_new_field
 
                 /* in pcc mode, long long bitfields have type int if they fit */
                 if (size == 8 && bit_size <= 32)
@@ -4816,13 +4837,13 @@ static int parse_btype(CType *type, AttributeDef *ad, int ignore_label)
         basic_type1:
             if (u == VT_SHORT || u == VT_LONG) {
                 if (st != -1 || (bt != -1 && bt != VT_INT))
-                    tmbt: tcc_error("too many basic types");
+                    tcc_error("too many basic types");
                 st = u;
             } else {
                 if (bt != -1 || (st != -1 && u != VT_INT))
-                    goto tmbt;
+                    tcc_error("too many basic types"); /* was: goto tmbt */
                 if ((t & VT_DEFSIGN) && (u == VT_VOID || u > VT_LLONG))
-                    goto tmbt;
+                    tcc_error("too many basic types"); /* was: goto tmbt */
                 bt = u;
             }
             if (u != VT_INT)
@@ -5202,6 +5223,20 @@ static int post_type(CType *type, AttributeDef *ad, int storage, int td)
     } else if (tok == '[') {
 	int saved_nocode_wanted = nocode_wanted;
         int array_qualifiers = 0;
+/* was: label 'check' inside the else-branch, entered from the while loop
+   (followed there by 'break', which reaches the same skip(']')) */
+#define TAIL_check do { \
+            if ((vtop->r & (VT_VALMASK | VT_LVAL | VT_SYM)) == VT_CONST) { \
+                n = vtop->c.i; \
+                if (n < 0) \
+                    tcc_error("invalid array size"); \
+            } else { \
+                if (!is_integer_btype(vtop->type.t & VT_BTYPE)) \
+                    tcc_error("size of variable length array should be an integer"); \
+                n = 0; \
+                t1 = VT_VLA; \
+            } \
+        } while (0)
         /* array definition */
         next();
         n = -1;
@@ -5239,7 +5274,7 @@ static int post_type(CType *type, AttributeDef *ad, int storage, int td)
 	        gexpr();
 		end_macro();
 		next();
-		goto check;
+		TAIL_check;
             }
             break;
 
@@ -5254,17 +5289,7 @@ static int post_type(CType *type, AttributeDef *ad, int storage, int td)
 		nocode_wanted = 0;
 		gexpr();
 	    }
-check:
-            if ((vtop->r & (VT_VALMASK | VT_LVAL | VT_SYM)) == VT_CONST) {
-                n = vtop->c.i;
-                if (n < 0)
-                    tcc_error("invalid array size");
-            } else {
-                if (!is_integer_btype(vtop->type.t & VT_BTYPE))
-                    tcc_error("size of variable length array should be an integer");
-                n = 0;
-                t1 = VT_VLA;
-            }
+            TAIL_check;
         }
         skip(']');
         /* parse next post type */
@@ -5317,6 +5342,11 @@ check:
     return 1;
 }
 
+#define TAIL_abstract do { \
+	if (!(td & TYPE_ABSTRACT)) \
+	  expect("identifier"); \
+	*v = 0; \
+    } while (0)
 /* Parse a type declarator (except basic type), and return the type
    in 'type'. 'td' is a bitmask indicating which kind of type decl is
    expected. 'type' should contain the basic type. 'ad' is the
@@ -5380,18 +5410,17 @@ static CType *type_decl(CType *type, AttributeDef *ad, int *v, int td)
 	    parse_attribute(ad);
 	    post = type_decl(type, ad, v, td);
 	    skip(')');
-	} else
-	  goto abstract;
+	} else {
+	  TAIL_abstract; /* was: goto abstract */
+	}
     } else if (tok >= TOK_IDENT && (td & TYPE_DIRECT)) {
 	/* type identifier */
 	*v = tok;
 	next();
     } else {
-  abstract:
-	if (!(td & TYPE_ABSTRACT))
-	  expect("identifier");
-	*v = 0;
+	TAIL_abstract;
     }
+#undef TAIL_abstract
     post_type(post, ad, post != ret ? 0 : storage,
               td & ~(TYPE_DIRECT|TYPE_ABSTRACT));
     parse_attribute(ad);
@@ -6300,9 +6329,8 @@ special_math_val:
                 if ((vtop->type.t & (VT_BTYPE | VT_ARRAY)) == VT_PTR) {
                     vtop->type = *pointed_type(&vtop->type);
                     if ((vtop->type.t & VT_BTYPE) != VT_FUNC)
-                        goto error_func;
+                        expect("function pointer"); /* was: goto error_func */
                 } else {
-                error_func:
                     expect("function pointer");
                 }
             } else {
@@ -7122,12 +7150,14 @@ static void block_cleanup(struct scope *o)
             gsym(pcl->jnext);
             try_call_scope_cleanup(o->cl.s);
             pcl->jnext = gjmp(0);
-            if (!o->cl.n)
-                goto remove_pending;
-            g->c = o->cl.n;
-            pg = &g->prev;
+            if (!o->cl.n) {
+                *pg = g->prev; /* was: goto remove_pending */
+                sym_free(g);
+            } else {
+                g->c = o->cl.n;
+                pg = &g->prev;
+            }
         } else {
-    remove_pending:
             *pg = g->prev;
             sym_free(g);
         }
@@ -7262,13 +7292,49 @@ static void block(int flags)
     int a, b, c, d, e, t;
     struct scope o;
     Sym *s;
+/* was: label 'expr' inside the last else-branch */
+#define TAIL_expr do { \
+                if (flags & STMT_EXPR) { \
+                    vpop(); \
+                    gexpr(); \
+                } else { \
+                    gexpr(); \
+                    vpop(); \
+                } \
+                skip(';'); \
+            } while (0)
+#define TAIL_block_end do { \
+    if (debug_modes) \
+        tcc_tcov_check_line (tcc_state, 0), tcc_tcov_block_end (tcc_state, 0); \
+    } while (0)
+/* was: label 'block_after_label' inside the label-statement branch */
+#define TAIL_block_after_label do { \
+            /* Accept attributes after labels (e.g. 'unused') */ \
+            parse_attribute(NULL); \
+ \
+            if (debug_modes) \
+                tcc_tcov_reset_ind(tcc_state); \
+            vla_restore(cur_scope->vla.loc); \
+ \
+            if (tok != '}') { \
+                if (0 == (flags & STMT_COMPOUND)) \
+                    goto again; \
+                /* C23: insert implicit null-statement whithin compound statement */ \
+            } else { \
+                /* we accept this, but it is a mistake */ \
+                tcc_warning_c(warn_all)("deprecated use of label at end of compound statement"); \
+            } \
+        } while (0)
 
 again:
     t = tok;
     /* If the token carries a value, next() might destroy it. Only with
        invalid code such as f(){"123"4;} */
-    if (TOK_HAS_VALUE(t))
-        goto expr;
+    if (TOK_HAS_VALUE(t)) {
+        TAIL_expr; /* was: goto expr */
+        TAIL_block_end;
+        return;
+    }
     next();
 
     if (debug_modes)
@@ -7496,7 +7562,7 @@ again:
             cr->ind = gind();
         cr->line = file->line_num;
         skip(':');
-        goto block_after_label;
+        TAIL_block_after_label;
 
     } else if (t == TOK_DEFAULT) {
         if (!cur_switch)
@@ -7505,7 +7571,7 @@ again:
             tcc_error("too many 'default'");
         cur_switch->def_sym = cur_switch->nocode_wanted ? -1 : gind();
         skip(':');
-        goto block_after_label;
+        TAIL_block_after_label;
 
     } else if (t == TOK_GOTO) {
         vla_restore(cur_scope->vla.locorig);
@@ -7570,41 +7636,20 @@ again:
             s->jind = gind();
             s->cleanupstate = cur_scope->cl.s;
 
-    block_after_label:
-            /* Accept attributes after labels (e.g. 'unused') */
-            parse_attribute(NULL);
-
-            if (debug_modes)
-                tcc_tcov_reset_ind(tcc_state);
-            vla_restore(cur_scope->vla.loc);
-
-            if (tok != '}') {
-                if (0 == (flags & STMT_COMPOUND))
-                    goto again;
-                /* C23: insert implicit null-statement whithin compound statement */
-            } else {
-                /* we accept this, but it is a mistake */
-                tcc_warning_c(warn_all)("deprecated use of label at end of compound statement");
-            }
+            TAIL_block_after_label;
         } else {
             /* expression case */
             if (t != ';') {
                 unget_tok(t);
-    expr:
-                if (flags & STMT_EXPR) {
-                    vpop();
-                    gexpr();
-                } else {
-                    gexpr();
-                    vpop();
-                }
-                skip(';');
+                TAIL_expr;
             }
         }
     }
 
-    if (debug_modes)
-        tcc_tcov_check_line (tcc_state, 0), tcc_tcov_block_end (tcc_state, 0);
+    TAIL_block_end;
+#undef TAIL_expr
+#undef TAIL_block_end
+#undef TAIL_block_after_label
 }
 
 /* This skips over a stream of tokens containing balanced {} and ()
