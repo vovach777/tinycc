@@ -2516,7 +2516,7 @@ static int layout_sections(TCCState *s1, int *sec_order, struct dyn_inf *d)
         d->ehfr = phnum++;
     if (d->relro)
         d->relro = phnum++;
-    if (s1->seen_execstack)
+    if (s1->seen_execstack || s1->elf_stack_size)
         execstack = phnum++;
     d->phnum = phnum;
     d->phdr = tcc_mallocz(phnum * sizeof(ElfW(Phdr)));
@@ -2637,6 +2637,7 @@ static int layout_sections(TCCState *s1, int *sec_order, struct dyn_inf *d)
     if (execstack) {
         ph = fill_phdr(&d->phdr[execstack], PT_GNU_STACK, NULL);
         ph->p_flags = PF_R | PF_W | (s1->seen_execstack & SHF_EXECINSTR ? PF_X : 0);
+        ph->p_memsz = s1->elf_stack_size;
         ph->p_align = 16;
     }
     if (phfill) {

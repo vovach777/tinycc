@@ -788,11 +788,12 @@ def match_setjmp_stmt(n: Optional[Node]) -> Optional[Tuple[Optional[Node], Node]
 # ---------- Dumb ABI-Driven Materializer ----------
 
 class PccirMaterializer:
-    def __init__(self, text: str, abi: AbiSpec):
+    def __init__(self, text: str, abi: AbiSpec, stack_bytes: int = FAST_STACK_BYTES):
         if "~" in text:
             text = _LOCAL_SYM_RE.sub(r"_u0_\1", text)
         self.lines = text.splitlines()
         self.abi = abi
+        self.stack_bytes = stack_bytes or FAST_STACK_BYTES
 
         self.deffn: List[str] = []
         self.deffn_set: Set[str] = set()
@@ -1940,10 +1941,12 @@ class PccirMaterializer:
 
         sp_init = (self.static_end + 63) & ~63
         out.append("\n# --- static data & hybrid stack ---")
-        out.append(f"SP = {sp_init}")
-        out.append(f"HP = SP + {FAST_STACK_BYTES}")
-        out.append(self.abi.emit("mem.reserve", n="HP"))
-        out.append(self.abi.emit("mem.set_brk", n="HP"))
+        out.append(self.abi.emit("mem.reserve", n=str(sp_init)))
+        out.append(self.abi.emit("mem.set_brk", n=str(sp_init)))
+        out.append(f"_STACK_SZ = globals().get('_STACK_SIZE', {self.stack_bytes}) or {self.stack_bytes}")
+        out.append(f"_STACK_BASE = {self.abi.emit('mem.alloc', n='_STACK_SZ')}")
+        out.append("SP = _STACK_BASE")
+        out.append("HP = SP + _STACK_SZ")
         out.extend(stat_out)
 
         # No per-module _FTAB: function pointers use process-wide crt0._FN via id(f)
@@ -1966,20 +1969,21 @@ class PccirMaterializer:
         return "\n".join(out) + "\n"
 
 
-def materialize_pccir(text: str, abi: Optional[AbiSpec] = None) -> str:
+def materialize_pccir(text: str, abi: Optional[AbiSpec] = None, stack_bytes: int = FAST_STACK_BYTES) -> str:
     """Materialize textual .pccir into standalone Python source using crt0.py or an explicit ABI."""
-    return PccirMaterializer(text, abi or load_crt0()).materialize()
+    return PccirMaterializer(text, abi or load_crt0(), stack_bytes=stack_bytes).materialize()
 
 
 def materialize_elf(raw: bytes, abi: Optional[AbiSpec] = None) -> str:
     """Decode ELF64 .pccir section and materialize into standalone Python source."""
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-    from elf_ir import read_elf64_sections, decode_pccir_section
+    from elf_ir import read_elf64_sections, read_elf64_stack_size, decode_pccir_section
 
     secs = read_elf64_sections(raw)
     if ".pccir" not in secs:
         raise ValueError("ELF file has no .pccir section")
-    return materialize_pccir(decode_pccir_section(secs[".pccir"]), abi=abi)
+    stack_sz = read_elf64_stack_size(raw) or FAST_STACK_BYTES
+    return materialize_pccir(decode_pccir_section(secs[".pccir"]), abi=abi, stack_bytes=stack_sz)
 
 
 def materialize_file(path: str, abi: Optional[AbiSpec] = None) -> str:

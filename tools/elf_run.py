@@ -7,12 +7,14 @@ import struct
 import sys
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+sys.setrecursionlimit(max(sys.getrecursionlimit(), 100000))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import crt0
-from elf_ir import read_elf64_sections
+from elf_ir import read_elf64_sections, read_elf64_stack_size
 
 DT_NULL = 0
 DT_NEEDED = 1
+FAST_STACK_BYTES = 16384
 
 
 def read_dt_needed(secs: Dict[str, bytes]) -> List[str]:
@@ -180,6 +182,9 @@ class ElfLoader:
             if callable(fini_fn):
                 fini_fn()
             crt0.fn_unregister_module(mod_ns)
+            _sb = mod_ns.get("_STACK_BASE")
+            if isinstance(_sb, int) and _sb > 0:
+                crt0._heap.free(_sb)
             del self.handles[handle]
             self.loaded.pop(real, None)
             if handle in self.load_order:
@@ -232,7 +237,9 @@ class ElfLoader:
         if not pycode:
             raise ValueError(f"ELF file {path} has no materialized .pycode section")
 
+        stack_sz = read_elf64_stack_size(raw) or FAST_STACK_BYTES
         mod_ns: Dict[str, Any] = dict(self.ns)
+        mod_ns["_STACK_SIZE"] = stack_sz
         before_keys = set(mod_ns.keys())
         code_obj = crt0.compile_c_py(pycode.decode("utf-8"), real)
         exec(code_obj, mod_ns)
@@ -255,7 +262,7 @@ class ElfLoader:
             mod_exports = {
                 k: mod_ns[k]
                 for k in (set(mod_ns.keys()) - before_keys)
-                if k not in ("__elf_init__", "__elf_fini__", "__elf_exports__")
+                if k not in ("__elf_init__", "__elf_fini__", "__elf_exports__", "SP", "HP", "_STACK_BASE", "_STACK_SIZE", "_STACK_SZ")
             }
 
         self.ns.update(mod_exports)

@@ -768,6 +768,7 @@ struct TCCState {
     unsigned char reverse_funcargs; /* if true, evaluate last function arg first */
     unsigned char gnu89_inline; /* treat 'extern inline' like 'static inline' */
     unsigned char unwind_tables; /* create eh_frame section */
+    unsigned char astir_stack_mirror; /* -fastir-stack-mirror: keep &local in Py local + mirror to stack */
 
     /* warning switches */
     unsigned char warn_none;
@@ -948,6 +949,7 @@ struct TCCState {
 
     addr_t tls_start, tls_end;
     int seen_execstack;
+    unsigned long elf_stack_size; /* -Wl,-stack=N -> PT_GNU_STACK.p_memsz */
 
 #ifdef TCC_TARGET_RISCV64
     struct pcrel_hi { addr_t addr, val; } **pcrel_hi_entries;

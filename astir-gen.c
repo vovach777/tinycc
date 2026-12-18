@@ -2110,6 +2110,61 @@ static void scan_expr_for_addr(const char *e, AddrVar *av, int *nav, int max_av)
 
 static AddrVar *cur_av = NULL;
 static int cur_nav = 0;
+static int cur_mirror = 0;
+
+static unsigned long long expr_addr_mask(const char *e)
+{
+    int in_str = 0;
+    char qch = 0;
+    const char *p = e;
+    unsigned long long mask = 0;
+    if (!e || cur_nav <= 0) return 0;
+    while (*p) {
+        if (in_str) {
+            if (*p == '\\' && p[1]) p += 2;
+            else { if (*p == qch) in_str = 0; p++; }
+            continue;
+        }
+        if (*p == '"' || *p == '\'') { in_str = 1; qch = *p++; continue; }
+        if (memcmp(p, "addr(", 5) == 0 && (p == e || !is_ident_ch(p[-1]))) {
+            const char *ns = p + 5;
+            const char *ne = ns;
+            const char *endp;
+            while (*ne && is_ident_ch(*ne)) ne++;
+            endp = ne;
+            if (*endp == ':') {
+                endp++;
+                while (*endp && is_ident_ch(*endp)) endp++;
+            }
+            if (*endp == ')' && ne > ns) {
+                int idx = find_addr_var(cur_av, cur_nav, ns, (int)(ne - ns));
+                if (idx >= 0 && idx < 64 && astir_is_scalar_ty(cur_av[idx].ty))
+                    mask |= (1ULL << idx);
+                p = endp + 1;
+                continue;
+            }
+        }
+        p++;
+    }
+    return mask;
+}
+
+static void py_emit_mirror_sync(AStrBuf *out, int depth, int in_for_step,
+                                unsigned long long mask, int is_reload, int skip_idx)
+{
+    int i;
+    if (!mask) return;
+    for (i = 0; i < cur_nav && i < 64; i++) {
+        if (!(mask & (1ULL << i)) || i == skip_idx)
+            continue;
+        if (!in_for_step)
+            py_indent(out, depth);
+        if (!is_reload)
+            asb_printf(out, "st_%s(_af + %d, %s)\n", cur_av[i].ty, cur_av[i].off, cur_av[i].name);
+        else
+            asb_printf(out, "%s = ld_%s(_af + %d)\n", cur_av[i].name, cur_av[i].ty, cur_av[i].off);
+    }
+}
 
 /* Translate C logical ops (&&, ||) in an expression to Python (and, or) */
 static void py_append_expr(AStrBuf *out, const char *e)
@@ -2168,7 +2223,7 @@ static void py_append_expr(AStrBuf *out, const char *e)
             const char *ne = p;
             while (*ne && is_ident_ch(*ne)) ne++;
             int idx = (*ne != '(') ? find_addr_var(cur_av, cur_nav, p, (int)(ne - p)) : -1;
-            if (idx >= 0 && astir_is_scalar_ty(cur_av[idx].ty)) {
+            if (!cur_mirror && idx >= 0 && astir_is_scalar_ty(cur_av[idx].ty)) {
                 asb_printf(out, "ld_%s(_af + %d)", cur_av[idx].ty, cur_av[idx].off);
             } else {
                 asb_append(out, p, (int)(ne - p));
@@ -2200,7 +2255,12 @@ static void astir_materialize_to_pycode(TCCState *s1)
         return;
 
     memset(&py, 0, sizeof(py));
+    cur_mirror = s1->astir_stack_mirror ? 1 : 0;
     asb_printf(&py, "# materialized by astir-tcc (.pycode)\n");
+    asb_printf(&py, "_STACK_SZ = globals().get('_STACK_SIZE', 16384) or 16384\n");
+    asb_printf(&py, "_STACK_BASE = builtin_malloc(_STACK_SZ)\n");
+    asb_printf(&py, "SP = _STACK_BASE\n");
+    asb_printf(&py, "HP = SP + _STACK_SZ\n");
 
     pos = 0;
     total = (int)air_sec->data_offset;
@@ -2305,18 +2365,42 @@ static void astir_materialize_to_pycode(TCCState *s1)
                 cur_av = func_av;
                 cur_nav = func_nav;
                 if (func_nav > 0) {
-                    py_indent(&py, 1);
-                    asb_printf(&py, "_af = builtin_malloc(%d)\n", func_nav * 8);
-                    py_indent(&py, 1);
-                    asb_printf(&py, "try:\n");
+                    int fsz = func_nav * 8;
+                    py_indent(&py, 1); asb_printf(&py, "global SP\n");
+                    py_indent(&py, 1); asb_printf(&py, "_sp0 = SP\n");
+                    py_indent(&py, 1); asb_printf(&py, "_spn = _sp0 + %d\n", fsz);
+                    py_indent(&py, 1); asb_printf(&py, "if _spn <= HP:\n");
+                    py_indent(&py, 2); asb_printf(&py, "_af = _sp0\n");
+                    py_indent(&py, 2); asb_printf(&py, "SP = _spn\n");
+                    py_indent(&py, 2); asb_printf(&py, "_hf = 0\n");
+                    py_indent(&py, 1); asb_printf(&py, "else:\n");
+                    py_indent(&py, 2); asb_printf(&py, "_hf = builtin_malloc(%d)\n", fsz);
+                    py_indent(&py, 2); asb_printf(&py, "if not _hf: raise MemoryError('out of memory')\n");
+                    py_indent(&py, 2); asb_printf(&py, "_af = _hf\n");
+                    py_indent(&py, 1); asb_printf(&py, "try:\n");
                     depth = 2;
                     func_has_stmt = 0;
-                    for (i = 0; i < np_rec; i++) {
-                        int ai = find_addr_var(func_av, func_nav, strtab[p_names[i]], (int)strlen(strtab[p_names[i]]));
-                        if (ai >= 0 && astir_is_scalar_ty(func_av[ai].ty)) {
-                            py_indent(&py, 2);
-                            asb_printf(&py, "st_%s(_af + %d, %s)\n", func_av[ai].ty, func_av[ai].off, strtab[p_names[i]]);
-                            func_has_stmt = 1;
+                    if (!cur_mirror) {
+                        for (i = 0; i < np_rec; i++) {
+                            int ai = find_addr_var(func_av, func_nav, strtab[p_names[i]], (int)strlen(strtab[p_names[i]]));
+                            if (ai >= 0 && astir_is_scalar_ty(func_av[ai].ty)) {
+                                py_indent(&py, 2);
+                                asb_printf(&py, "st_%s(_af + %d, %s)\n", func_av[ai].ty, func_av[ai].off, strtab[p_names[i]]);
+                                func_has_stmt = 1;
+                            }
+                        }
+                    } else {
+                        for (i = 0; i < func_nav; i++) {
+                            int is_p = 0, j;
+                            if (!astir_is_scalar_ty(func_av[i].ty)) continue;
+                            for (j = 0; j < np_rec; j++) {
+                                if (strcmp(func_av[i].name, strtab[p_names[j]]) == 0) { is_p = 1; break; }
+                            }
+                            if (!is_p) {
+                                py_indent(&py, 2);
+                                asb_printf(&py, "%s = 0\n", func_av[i].name);
+                                func_has_stmt = 1;
+                            }
                         }
                     }
                 } else {
@@ -2333,10 +2417,11 @@ static void astir_materialize_to_pycode(TCCState *s1)
                         asb_printf(&py, "pass\n");
                     }
                     if (func_nav > 0) {
-                        py_indent(&py, 1);
-                        asb_printf(&py, "finally:\n");
-                        py_indent(&py, 2);
-                        asb_printf(&py, "builtin_free(_af)\n");
+                        py_indent(&py, 1); asb_printf(&py, "finally:\n");
+                        py_indent(&py, 2); asb_printf(&py, "if _hf:\n");
+                        py_indent(&py, 3); asb_printf(&py, "builtin_free(_hf)\n");
+                        py_indent(&py, 2); asb_printf(&py, "else:\n");
+                        py_indent(&py, 3); asb_printf(&py, "SP = _sp0\n");
                     }
                     asb_printf(&py, "\n");
                     in_func = 0;
@@ -2510,10 +2595,12 @@ static void astir_materialize_to_pycode(TCCState *s1)
                 int tidx = (int)air_rd_uleb(air_sec->data, &p, end);
                 int eidx = (int)air_rd_uleb(air_sec->data, &p, end);
                 int avi = (cur_nav > 0) ? find_addr_var(cur_av, cur_nav, strtab[nidx], (int)strlen(strtab[nidx])) : -1;
+                unsigned long long mm = cur_mirror ? expr_addr_mask(strtab[eidx]) : 0;
                 (void)tidx;
+                if (mm) py_emit_mirror_sync(cur_out, depth, in_for_step, mm, 0, -1);
                 if (!in_for_step)
                     py_indent(cur_out, depth);
-                if (avi >= 0 && astir_is_scalar_ty(cur_av[avi].ty)) {
+                if (!cur_mirror && avi >= 0 && astir_is_scalar_ty(cur_av[avi].ty)) {
                     asb_printf(cur_out, "st_%s(_af + %d, ", cur_av[avi].ty, cur_av[avi].off);
                     py_append_expr(cur_out, strtab[eidx]);
                     asb_append(cur_out, ")\n", 2);
@@ -2522,16 +2609,22 @@ static void astir_materialize_to_pycode(TCCState *s1)
                     py_append_expr(cur_out, strtab[eidx]);
                     asb_append(cur_out, "\n", 1);
                 }
+                if (mm) py_emit_mirror_sync(cur_out, depth, in_for_step, mm, 1, avi);
                 if (!in_for_step) { if (sp > 0) stk[sp - 1].has_body_stmt = 1; func_has_stmt = 1; }
             } else if (tag == AIR_CALL) {
                 int eidx = (int)air_rd_uleb(air_sec->data, &p, end);
+                unsigned long long mm = cur_mirror ? expr_addr_mask(strtab[eidx]) : 0;
+                if (mm) py_emit_mirror_sync(cur_out, depth, in_for_step, mm, 0, -1);
                 if (!in_for_step)
                     py_indent(cur_out, depth);
                 py_append_expr(cur_out, strtab[eidx]);
                 asb_append(cur_out, "\n", 1);
+                if (mm) py_emit_mirror_sync(cur_out, depth, in_for_step, mm, 1, -1);
                 if (!in_for_step) { if (sp > 0) stk[sp - 1].has_body_stmt = 1; func_has_stmt = 1; }
             } else if (tag == AIR_RETURN) {
                 int eidx = (int)air_rd_uleb(air_sec->data, &p, end);
+                unsigned long long mm = (cur_mirror && eidx) ? expr_addr_mask(strtab[eidx]) : 0;
+                if (mm) py_emit_mirror_sync(&py, depth, 0, mm, 0, -1);
                 py_indent(&py, depth);
                 if (eidx) {
                     asb_append(&py, "return ", 7);
@@ -2545,6 +2638,8 @@ static void astir_materialize_to_pycode(TCCState *s1)
                 int tidx = (int)air_rd_uleb(air_sec->data, &p, end);
                 int aidx = (int)air_rd_uleb(air_sec->data, &p, end);
                 int vidx = (int)air_rd_uleb(air_sec->data, &p, end);
+                unsigned long long mm = cur_mirror ? (expr_addr_mask(strtab[aidx]) | expr_addr_mask(strtab[vidx])) : 0;
+                if (mm) py_emit_mirror_sync(cur_out, depth, in_for_step, mm, 0, -1);
                 py_indent(cur_out, depth);
                 if (strtab[tidx][0] == 'u' && strtab[tidx][1] == ':')
                     asb_printf(cur_out, "stu_%s(", strtab[tidx] + 2);
@@ -2554,6 +2649,7 @@ static void astir_materialize_to_pycode(TCCState *s1)
                 asb_append(cur_out, ", ", 2);
                 py_append_expr(cur_out, strtab[vidx]);
                 asb_append(cur_out, ")\n", 2);
+                if (mm) py_emit_mirror_sync(cur_out, depth, in_for_step, mm, 1, -1);
                 { if (sp > 0) stk[sp - 1].has_body_stmt = 1; func_has_stmt = 1; }
             } else if (tag == AIR_TRY_BEGIN) {
                 if (sp < 256) {

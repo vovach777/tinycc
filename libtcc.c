@@ -1488,6 +1488,10 @@ static int tcc_set_linker(TCCState *s, const char *optarg)
         } else if (link_option(&o, "single_module")) {
             ignoring = 1;
 #endif
+        } else if (link_option(&o, "stack=")) {
+            s->elf_stack_size = strtoul(o.arg, &end, 0);
+            if (o.arg[0] == '\0' || *end != '\0')
+                goto err;
         } else if (link_option(&o, "as-needed")) {
             ignoring = 1;
         } else if (link_option(&o, "O")) {
@@ -1700,6 +1704,7 @@ static const FlagDef options_f[] = {
     { offsetof(TCCState, reverse_funcargs), 0, "reverse-funcargs" },
     { offsetof(TCCState, gnu89_inline), 0, "gnu89-inline" },
     { offsetof(TCCState, unwind_tables), 0, "asynchronous-unwind-tables" },
+    { offsetof(TCCState, astir_stack_mirror), 0, "astir-stack-mirror" },
     { 0, 0, NULL }
 };
 

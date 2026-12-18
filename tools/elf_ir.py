@@ -16,6 +16,27 @@ AIR_MARK_NAMES = [
 ]
 
 
+PT_GNU_STACK = 0x6474E551
+
+
+def read_elf64_stack_size(data: bytes) -> int:
+    if len(data) < 64 or data[:4] != b"\x7fELF" or data[4] != 2 or data[5] != 1:
+        return 0
+    e_phoff = struct.unpack_from("<Q", data, 32)[0]
+    e_phentsize, e_phnum = struct.unpack_from("<HH", data, 54)
+    if e_phoff == 0 or e_phnum == 0 or e_phentsize < 56:
+        return 0
+    for i in range(e_phnum):
+        hdr = e_phoff + i * e_phentsize
+        if hdr + 56 > len(data):
+            break
+        p_type = struct.unpack_from("<I", data, hdr)[0]
+        if p_type == PT_GNU_STACK:
+            p_memsz = struct.unpack_from("<Q", data, hdr + 40)[0]
+            return int(p_memsz)
+    return 0
+
+
 def read_elf64_sections(data: bytes) -> Dict[str, bytes]:
     if len(data) < 64 or data[:4] != b"\x7fELF" or data[4] != 2 or data[5] != 1:
         raise ValueError("Not a 64-bit little-endian ELF file")
