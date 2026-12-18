@@ -518,9 +518,10 @@ ST_FUNC int gtst(int inv, int t)
 
 ST_FUNC void load(int r, SValue *sv)
 {
+    int hc = ((sv->r & VT_VALMASK) < VT_CONST) ? get_reg_has_call(sv->r & VT_VALMASK) : 0;
     char ty[16];
     char *e = sv_to_expr(sv, ty, sizeof(ty));
-    set_reg(r, e, ty, 0);
+    set_reg(r, e, ty, hc);
 }
 
 ST_FUNC void store(int r, SValue *sv)
@@ -564,7 +565,7 @@ static void gen_binop_common(int op, int is_fp)
     char *e1, *e2;
     int r1, has_call = 0;
 
-    if ((vtop[-1].r & VT_VALMASK) >= VT_CONST) {
+    if ((vtop[-1].r & VT_VALMASK) >= VT_CONST || (vtop[-1].r & VT_LVAL)) {
         vswap();
         gv(is_fp ? RC_FLOAT : RC_INT);
         vswap();
