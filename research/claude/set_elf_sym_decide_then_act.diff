@@ -1,0 +1,67 @@
+--- /tmp/abi/eap/tccelf.c	2026-12-18 03:12:31.486066638 +0300
++++ tccelf.c	2026-12-18 18:22:32.172261210 +0300
+@@ -724,11 +724,13 @@
+     sym_type = ELFW(ST_TYPE)(info);
+     sym_vis = ELFW(ST_VISIBILITY)(other);
+ 
++    enum { ACT_NONE, ACT_PATCH, ACT_DEF } act = ACT_NONE;
+     if (sym_bind != STB_LOCAL) {
+         /* we search global or weak symbols */
+         sym_index = find_elf_sym(s, name);
+         if (!sym_index)
+-            goto do_def;
++            act = ACT_DEF;
++        else {
+         esym = &((ElfW(Sym) *)s->data)[sym_index];
+         if (esym->st_value == value && esym->st_size == size && esym->st_info == info
+             && esym->st_other == other && esym->st_shndx == shndx)
+@@ -752,7 +754,7 @@
+                    corresponding symbol is already defined */
+             } else if (sym_bind == STB_GLOBAL && esym_bind == STB_WEAK) {
+                 /* global overrides weak, so patch */
+-                goto do_patch;
++                act = ACT_PATCH;
+             } else if (sym_bind == STB_WEAK && esym_bind == STB_GLOBAL) {
+                 /* weak is ignored if already global */
+             } else if (sym_bind == STB_WEAK && esym_bind == STB_WEAK) {
+@@ -763,13 +765,13 @@
+                 /* we accept that two DLL define the same symbol */
+             } else if (!IS_BSS(s1, shndx) && IS_BSS(s1, esym->st_shndx)) {
+                 /* data symbol gets precedence over common/bss */
+-                goto do_patch;
++                act = ACT_PATCH;
+             } else if (IS_BSS(s1, shndx)) {
+                 /* data symbol keeps precedence over common/bss */
+ 	    } else if (esym->st_other & ST_ASM_SET) {
+ 		/* If the existing symbol came from an asm .set
+ 		   we can override.  */
+-		goto do_patch;
++		act = ACT_PATCH;
+             } else {
+ #if 0
+                 printf("new_bind=%x new_shndx=%x new_vis=%x old_bind=%x old_shndx=%x old_vis=%x\n",
+@@ -779,14 +781,17 @@
+             }
+         } else {
+             esym->st_other = other;
+-        do_patch:
+-            esym->st_info = ELFW(ST_INFO)(sym_bind, sym_type);
+-            esym->st_shndx = shndx;
+-            esym->st_value = value;
+-            esym->st_size = size;
++            act = ACT_PATCH;
+         }
+-    } else {
+-    do_def:
++        }
++    } else
++        act = ACT_DEF;
++    if (act == ACT_PATCH) {
++        esym->st_info = ELFW(ST_INFO)(sym_bind, sym_type);
++        esym->st_shndx = shndx;
++        esym->st_value = value;
++        esym->st_size = size;
++    } else if (act == ACT_DEF) {
+         sym_index = put_elf_sym(s, value, size,
+                                 ELFW(ST_INFO)(sym_bind, sym_type), other,
+                                 shndx, name);
