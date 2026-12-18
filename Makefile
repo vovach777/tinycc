@@ -64,6 +64,7 @@ test: pccir-tcc astir-tcc libpy_c.so libpy_c.a
 	$(PYTHON) tools/test_astir_bugs_b9_b11.py
 	$(PYTHON) tools/test_pccir_static_align.py
 	$(PYTHON) tools/test_runtime_d13_d14.py
+	python3 tools/test_astir_nested_goto.py
 
 test-tests2: pccir-tcc
 	$(PYTHON) tools/test_tests2.py

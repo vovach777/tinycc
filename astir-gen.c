@@ -601,6 +601,7 @@ ST_FUNC void store(int r, SValue *sv)
         const char *name = lookup_slot(sv->c.i, ty);
         snapshot_dependent_regs(name, r);
         asb_printf(&func_body, "  SET %s:%s = %s\n", name, ty, val);
+        set_reg(r, astr_fmt("%s", name), ty, 0);
     } else if (v == VT_CONST && (fr & VT_SYM)) {
         int unal = astir_is_unaligned(sv, ty);
         const char *pfx = unal ? "u:" : "";
@@ -894,26 +895,117 @@ ST_FUNC void gfunc_prolog(Sym *func_sym)
 }
 
 typedef struct {
+    int parent;
+    int is_loop;
+    int hdr_line;
+    int stmt_end;
+    int paired_then;
+} GotoBlock;
+
+typedef struct {
     char name[128];
     int line_idx;
-    int depth;
+    int blk_id;
     int has_fwd;
+    int fwd_start;
+    int fwd_crosses_loop;
+    int fwd_span_idx;
     int has_bwd;
+    int bwd_end;
+    int bwd_crosses_loop;
+    int bwd_span_idx;
 } GotoLabelInfo;
+
+typedef struct {
+    int line_idx;
+    int blk_id;
+    int lbl_idx;
+    int is_fwd;
+    int crosses_loop;
+} GotoStmtInfo;
+
+typedef struct {
+    int lbl_idx;
+    int blk_id;
+    int is_fwd;
+    int start_line;
+    int end_line;
+    int p; /* 2 * start_line */
+    int q; /* is_fwd ? 2 * end_line : 2 * end_line + 1 */
+    int use_try;
+    int has_outer_bc;
+    int eb_id;
+} GotoSpan;
+
+static int astir_blk_is_ancestor(const GotoBlock *blocks, int anc, int desc)
+{
+    int b = desc;
+    while (b >= 0) {
+        if (b == anc)
+            return 1;
+        b = blocks[b].parent;
+    }
+    return 0;
+}
+
+static void astir_stmt_range_in_blk(const GotoBlock *blocks, int target_blk,
+                                    int line_idx, int line_blk_id,
+                                    int *out_start, int *out_end)
+{
+    int b;
+    if (line_blk_id == target_blk) {
+        *out_start = line_idx;
+        *out_end = line_idx;
+        return;
+    }
+    b = line_blk_id;
+    while (b >= 0 && blocks[b].parent != target_blk)
+        b = blocks[b].parent;
+    if (b >= 0) {
+        *out_start = blocks[b].hdr_line;
+        *out_end = blocks[b].stmt_end;
+    } else {
+        *out_start = line_idx;
+        *out_end = line_idx;
+    }
+}
+
+static int astir_line_trim(const char *line, int len, const char **out_s)
+{
+    while (len > 0 && (*line == ' ' || *line == '\t')) {
+        line++;
+        len--;
+    }
+    *out_s = line;
+    return len;
+}
 
 static void astir_lower_gotos(const char *body, int body_len, AStrBuf *out)
 {
     const char **lines = NULL;
     int *lens = NULL;
+    int *line_blk = NULL;
     int nlines = 0, cap = 0;
     const char *p = body, *nl;
-    GotoLabelInfo lbls[64];
-    int nlbls = 0;
-    int depth = 0;
-    int has_any_goto = 0;
-    int i, j;
-    int bwd_open = 0;
-    int bwd_stack[64];
+
+    GotoBlock *blocks = NULL;
+    int nblocks = 0, blocks_cap = 0;
+    int *bstack = NULL, bsp = 0, bstack_cap = 0;
+    int *hstack = NULL, hsp = 0, hstack_cap = 0;
+
+    GotoLabelInfo *lbls = NULL;
+    int nlbls = 0, lbls_cap = 0;
+    GotoStmtInfo *gotos = NULL;
+    int ngotos = 0, gotos_cap = 0;
+    int *goto_at_line = NULL;
+
+    GotoSpan *spans = NULL;
+    int nspans = 0, spans_cap = 0;
+    int *order = NULL;
+    int *open_spans = NULL, osp = 0, open_cap = 0;
+    int *to_open = NULL, n_to_open = 0, to_open_cap = 0;
+
+    int i, j, k, next_eb_id = 0;
 
     if (!body || body_len <= 0)
         return;
@@ -939,123 +1031,522 @@ static void astir_lower_gotos(const char *body, int body_len, AStrBuf *out)
         p = nl + 1;
     }
 
-    /* Pass 1: collect labels & their nesting depth */
-    depth = 0;
+    line_blk = tcc_malloc(nlines * sizeof(int));
+    goto_at_line = tcc_malloc(nlines * sizeof(int));
+    for (i = 0; i < nlines; i++)
+        goto_at_line[i] = -1;
+
+    /* Root block 0: function body */
+    blocks_cap = 32;
+    blocks = tcc_malloc(blocks_cap * sizeof(GotoBlock));
+    blocks[0].parent = -1;
+    blocks[0].is_loop = 0;
+    blocks[0].hdr_line = 0;
+    blocks[0].stmt_end = nlines - 1;
+    blocks[0].paired_then = -1;
+    nblocks = 1;
+
+    bstack_cap = 32;
+    bstack = tcc_malloc(bstack_cap * sizeof(int));
+    bstack[bsp++] = 0;
+
+    hstack_cap = 32;
+    hstack = tcc_malloc(hstack_cap * sizeof(int));
+
+    /* Pass 1: build block tree and collect all @LABELs (dynamic, no 64 limit) */
     for (i = 0; i < nlines; i++) {
-        const char *ls = lines[i];
-        int l = lens[i];
-        while (l > 0 && (*ls == ' ' || *ls == '\t')) { ls++; l--; }
-        if (l > 7 && memcmp(ls, "@LABEL ", 7) == 0) {
-            if (nlbls < 64) {
-                int nl_len = l - 7;
-                if (nl_len >= 127) nl_len = 127;
-                memset(&lbls[nlbls], 0, sizeof(GotoLabelInfo));
-                memcpy(lbls[nlbls].name, ls + 7, nl_len);
-                lbls[nlbls].name[nl_len] = 0;
-                lbls[nlbls].line_idx = i;
-                lbls[nlbls].depth = depth;
-                nlbls++;
+        const char *ls;
+        int l = astir_line_trim(lines[i], lens[i], &ls);
+        int cur_blk = bstack[bsp - 1];
+        line_blk[i] = cur_blk;
+
+        if ((l == 8 && memcmp(ls, "@IF_COND", 8) == 0) ||
+            (l == 9 && memcmp(ls, "@IF_BEGIN", 9) == 0) ||
+            (l == 11 && memcmp(ls, "@WHILE_COND", 11) == 0) ||
+            (l == 12 && memcmp(ls, "@WHILE_BEGIN", 12) == 0) ||
+            (l == 9 && memcmp(ls, "@FOR_COND", 9) == 0) ||
+            (l == 10 && memcmp(ls, "@FOR_BEGIN", 10) == 0)) {
+            if (hsp >= hstack_cap) {
+                hstack_cap *= 2;
+                hstack = tcc_realloc(hstack, hstack_cap * sizeof(int));
             }
+            hstack[hsp++] = i;
         } else if (l == 8 && memcmp(ls, "@IF_THEN", 8) == 0) {
-            depth++;
+            int hdr = (hsp > 0) ? hstack[--hsp] : i;
+            if (nblocks >= blocks_cap) {
+                blocks_cap *= 2;
+                blocks = tcc_realloc(blocks, blocks_cap * sizeof(GotoBlock));
+            }
+            blocks[nblocks].parent = cur_blk;
+            blocks[nblocks].is_loop = 0;
+            blocks[nblocks].hdr_line = hdr;
+            blocks[nblocks].stmt_end = i;
+            blocks[nblocks].paired_then = -1;
+            if (bsp >= bstack_cap) {
+                bstack_cap *= 2;
+                bstack = tcc_realloc(bstack, bstack_cap * sizeof(int));
+            }
+            bstack[bsp++] = nblocks;
+            nblocks++;
+        } else if (l == 8 && memcmp(ls, "@IF_ELSE", 8) == 0) {
+            if (bsp > 1) {
+                int then_blk = bstack[--bsp];
+                int par_blk = bstack[bsp - 1];
+                blocks[then_blk].stmt_end = i;
+                if (nblocks >= blocks_cap) {
+                    blocks_cap *= 2;
+                    blocks = tcc_realloc(blocks, blocks_cap * sizeof(GotoBlock));
+                }
+                blocks[nblocks].parent = par_blk;
+                blocks[nblocks].is_loop = 0;
+                blocks[nblocks].hdr_line = blocks[then_blk].hdr_line;
+                blocks[nblocks].stmt_end = i;
+                blocks[nblocks].paired_then = then_blk;
+                bstack[bsp++] = nblocks;
+                nblocks++;
+            }
         } else if (l == 7 && memcmp(ls, "@IF_END", 7) == 0) {
-            depth--;
-        } else if (l == 11 && memcmp(ls, "@WHILE_BODY", 11) == 0) {
-            depth++;
-        } else if (l == 10 && memcmp(ls, "@WHILE_END", 10) == 0) {
-            depth--;
-        } else if (l == 9 && memcmp(ls, "@FOR_BODY", 9) == 0) {
-            depth++;
-        } else if (l == 8 && memcmp(ls, "@FOR_END", 8) == 0) {
-            depth--;
+            if (bsp > 1) {
+                int top_blk = bstack[--bsp];
+                blocks[top_blk].stmt_end = i;
+                if (blocks[top_blk].paired_then >= 0)
+                    blocks[blocks[top_blk].paired_then].stmt_end = i;
+            }
+        } else if ((l == 11 && memcmp(ls, "@WHILE_BODY", 11) == 0) ||
+                   (l == 9 && memcmp(ls, "@FOR_BODY", 9) == 0)) {
+            int hdr = (hsp > 0) ? hstack[--hsp] : i;
+            if (nblocks >= blocks_cap) {
+                blocks_cap *= 2;
+                blocks = tcc_realloc(blocks, blocks_cap * sizeof(GotoBlock));
+            }
+            blocks[nblocks].parent = cur_blk;
+            blocks[nblocks].is_loop = 1;
+            blocks[nblocks].hdr_line = hdr;
+            blocks[nblocks].stmt_end = i;
+            blocks[nblocks].paired_then = -1;
+            if (bsp >= bstack_cap) {
+                bstack_cap *= 2;
+                bstack = tcc_realloc(bstack, bstack_cap * sizeof(int));
+            }
+            bstack[bsp++] = nblocks;
+            nblocks++;
+        } else if ((l == 10 && memcmp(ls, "@WHILE_END", 10) == 0) ||
+                   (l == 8 && memcmp(ls, "@FOR_END", 8) == 0)) {
+            if (bsp > 1) {
+                int top_blk = bstack[--bsp];
+                blocks[top_blk].stmt_end = i;
+            }
+        } else if (l == 9 && memcmp(ls, "@DO_BEGIN", 9) == 0) {
+            if (nblocks >= blocks_cap) {
+                blocks_cap *= 2;
+                blocks = tcc_realloc(blocks, blocks_cap * sizeof(GotoBlock));
+            }
+            blocks[nblocks].parent = cur_blk;
+            blocks[nblocks].is_loop = 1;
+            blocks[nblocks].hdr_line = i;
+            blocks[nblocks].stmt_end = i;
+            blocks[nblocks].paired_then = -1;
+            if (bsp >= bstack_cap) {
+                bstack_cap *= 2;
+                bstack = tcc_realloc(bstack, bstack_cap * sizeof(int));
+            }
+            bstack[bsp++] = nblocks;
+            nblocks++;
+        } else if (l == 7 && memcmp(ls, "@DO_END", 7) == 0) {
+            if (bsp > 1) {
+                int top_blk = bstack[--bsp];
+                blocks[top_blk].stmt_end = i;
+            }
+        } else if (l > 7 && memcmp(ls, "@LABEL ", 7) == 0) {
+            int nl_len = l - 7;
+            if (nl_len >= 127) nl_len = 127;
+            if (nlbls >= lbls_cap) {
+                lbls_cap = lbls_cap ? lbls_cap * 2 : 32;
+                lbls = tcc_realloc(lbls, lbls_cap * sizeof(GotoLabelInfo));
+            }
+            memset(&lbls[nlbls], 0, sizeof(GotoLabelInfo));
+            memcpy(lbls[nlbls].name, ls + 7, nl_len);
+            lbls[nlbls].name[nl_len] = 0;
+            lbls[nlbls].line_idx = i;
+            lbls[nlbls].blk_id = cur_blk;
+            lbls[nlbls].fwd_start = nlines;
+            lbls[nlbls].bwd_end = -1;
+            lbls[nlbls].fwd_span_idx = -1;
+            lbls[nlbls].bwd_span_idx = -1;
+            nlbls++;
         }
     }
 
-    /* Pass 2: classify each @GOTO as forward or backward */
+    /* Pass 2: collect and validate all @GOTOs */
     for (i = 0; i < nlines; i++) {
-        const char *ls = lines[i];
-        int l = lens[i];
-        while (l > 0 && (*ls == ' ' || *ls == '\t')) { ls++; l--; }
+        const char *ls;
+        int l = astir_line_trim(lines[i], lens[i], &ls);
         if (l > 6 && memcmp(ls, "@GOTO ", 6) == 0) {
             char gname[128];
             int gl = l - 6;
+            int found = -1;
             if (gl >= 127) gl = 127;
             memcpy(gname, ls + 6, gl);
             gname[gl] = 0;
-            has_any_goto = 1;
             for (j = 0; j < nlbls; j++) {
                 if (strcmp(lbls[j].name, gname) == 0) {
-                    if (lbls[j].depth > 0)
-                        tcc_error("astir: jump-into-block goto '%s' is not supported", gname);
-                    if (i < lbls[j].line_idx)
-                        lbls[j].has_fwd = 1;
-                    else
-                        lbls[j].has_bwd = 1;
+                    found = j;
+                    break;
+                }
+            }
+            if (found < 0)
+                tcc_error("astir: undefined label '%s'", gname);
+            if (!astir_blk_is_ancestor(blocks, lbls[found].blk_id, line_blk[i]))
+                tcc_error("astir: jump into block for goto '%s' is not supported", gname);
+
+            {
+                int b = line_blk[i], crosses_loop = 0;
+                int s_start, s_end;
+                int is_fwd = (i < lbls[found].line_idx) ? 1 : 0;
+                while (b >= 0 && b != lbls[found].blk_id) {
+                    if (blocks[b].is_loop)
+                        crosses_loop = 1;
+                    b = blocks[b].parent;
+                }
+                astir_stmt_range_in_blk(blocks, lbls[found].blk_id, i, line_blk[i], &s_start, &s_end);
+                if (ngotos >= gotos_cap) {
+                    gotos_cap = gotos_cap ? gotos_cap * 2 : 32;
+                    gotos = tcc_realloc(gotos, gotos_cap * sizeof(GotoStmtInfo));
+                }
+                gotos[ngotos].line_idx = i;
+                gotos[ngotos].blk_id = line_blk[i];
+                gotos[ngotos].lbl_idx = found;
+                gotos[ngotos].is_fwd = is_fwd;
+                gotos[ngotos].crosses_loop = crosses_loop;
+                goto_at_line[i] = ngotos;
+                ngotos++;
+
+                if (is_fwd) {
+                    lbls[found].has_fwd = 1;
+                    if (s_start < lbls[found].fwd_start)
+                        lbls[found].fwd_start = s_start;
+                    lbls[found].fwd_crosses_loop |= crosses_loop;
+                } else {
+                    lbls[found].has_bwd = 1;
+                    if (s_end > lbls[found].bwd_end)
+                        lbls[found].bwd_end = s_end;
+                    lbls[found].bwd_crosses_loop |= crosses_loop;
+                }
+            }
+        }
+    }
+
+    /* Pass 3: create spans for active labels */
+    for (j = 0; j < nlbls; j++) {
+        if (lbls[j].has_fwd) {
+            if (nspans >= spans_cap) {
+                spans_cap = spans_cap ? spans_cap * 2 : 32;
+                spans = tcc_realloc(spans, spans_cap * sizeof(GotoSpan));
+            }
+            spans[nspans].lbl_idx = j;
+            spans[nspans].blk_id = lbls[j].blk_id;
+            spans[nspans].is_fwd = 1;
+            spans[nspans].start_line = lbls[j].fwd_start;
+            spans[nspans].end_line = lbls[j].line_idx;
+            spans[nspans].p = 2 * lbls[j].fwd_start;
+            spans[nspans].q = 2 * lbls[j].line_idx;
+            spans[nspans].use_try = lbls[j].fwd_crosses_loop;
+            spans[nspans].has_outer_bc = 0;
+            spans[nspans].eb_id = -1;
+            lbls[j].fwd_span_idx = nspans;
+            nspans++;
+        }
+        if (lbls[j].has_bwd) {
+            if (nspans >= spans_cap) {
+                spans_cap = spans_cap ? spans_cap * 2 : 32;
+                spans = tcc_realloc(spans, spans_cap * sizeof(GotoSpan));
+            }
+            spans[nspans].lbl_idx = j;
+            spans[nspans].blk_id = lbls[j].blk_id;
+            spans[nspans].is_fwd = 0;
+            spans[nspans].start_line = lbls[j].line_idx;
+            spans[nspans].end_line = lbls[j].bwd_end;
+            spans[nspans].p = 2 * lbls[j].line_idx;
+            spans[nspans].q = 2 * lbls[j].bwd_end + 1;
+            spans[nspans].use_try = lbls[j].bwd_crosses_loop;
+            spans[nspans].has_outer_bc = 0;
+            spans[nspans].eb_id = -1;
+            lbls[j].bwd_span_idx = nspans;
+            nspans++;
+        }
+    }
+
+    /* Pass 4: resolve partial overlaps in the same block so all spans are strictly nested */
+    {
+        int changed = 1;
+        while (changed) {
+            changed = 0;
+            for (i = 0; i < nspans; i++) {
+                for (j = 0; j < nspans; j++) {
+                    if (i == j || spans[i].blk_id != spans[j].blk_id)
+                        continue;
+                    if (spans[i].p < spans[j].p && spans[j].p < spans[i].q && spans[i].q < spans[j].q) {
+                        if (spans[j].is_fwd) {
+                            spans[j].p = spans[i].p;
+                            spans[j].start_line = spans[i].start_line;
+                            spans[j].use_try = 1;
+                            changed = 1;
+                        } else if (!spans[i].is_fwd) {
+                            spans[i].q = spans[j].q;
+                            spans[i].end_line = spans[j].end_line;
+                            changed = 1;
+                        } else {
+                            tcc_error("astir: jump into backward-goto loop for goto '%s' is not supported",
+                                      lbls[spans[i].lbl_idx].name);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /* Pass 5: check for outer-targeting @BREAK/@CONTINUE inside each span */
+    for (i = 0; i < nspans; i++) {
+        int last_l = spans[i].is_fwd ? (spans[i].end_line - 1) : spans[i].end_line;
+        for (k = spans[i].start_line; k <= last_l; k++) {
+            const char *ls;
+            int l = astir_line_trim(lines[k], lens[k], &ls);
+            if ((l == 6 && memcmp(ls, "@BREAK", 6) == 0) ||
+                (l == 9 && memcmp(ls, "@CONTINUE", 9) == 0)) {
+                int b = line_blk[k], inner_loop = 0;
+                while (b >= 0 && b != spans[i].blk_id) {
+                    if (blocks[b].is_loop) {
+                        inner_loop = 1;
+                        break;
+                    }
+                    b = blocks[b].parent;
+                }
+                if (!inner_loop) {
+                    spans[i].has_outer_bc = 1;
                     break;
                 }
             }
         }
     }
 
-    if (has_any_goto) {
-        for (j = nlbls - 1; j >= 0; j--) {
-            if (lbls[j].has_fwd)
-                asb_printf(out, "  @TRY_BEGIN\n");
+    /* Pass 6: decide use_try bottom-up (smallest spans first) */
+    if (nspans > 0) {
+        order = tcc_malloc(nspans * sizeof(int));
+        for (i = 0; i < nspans; i++)
+            order[i] = i;
+        for (i = 0; i < nspans; i++) {
+            for (j = i + 1; j < nspans; j++) {
+                int len_i = spans[order[i]].q - spans[order[i]].p;
+                int len_j = spans[order[j]].q - spans[order[j]].p;
+                if (len_j < len_i) {
+                    int tmp = order[i];
+                    order[i] = order[j];
+                    order[j] = tmp;
+                }
+            }
+        }
+        for (k = 0; k < nspans; k++) {
+            int si = order[k];
+            int crosses_synth = 0;
+            for (i = 0; i < ngotos; i++) {
+                int gpos;
+                if (gotos[i].lbl_idx != spans[si].lbl_idx || gotos[i].is_fwd != spans[si].is_fwd)
+                    continue;
+                gpos = 2 * gotos[i].line_idx;
+                for (j = 0; j < nspans; j++) {
+                    if (j == si || spans[j].blk_id != spans[si].blk_id)
+                        continue;
+                    if (spans[j].p >= spans[si].p && spans[j].q <= spans[si].q) {
+                        if ((!spans[j].is_fwd || !spans[j].use_try) &&
+                            gpos >= spans[j].p && gpos < spans[j].q) {
+                            crosses_synth = 1;
+                            break;
+                        }
+                    }
+                }
+                if (crosses_synth)
+                    break;
+            }
+            if (spans[si].is_fwd) {
+                if (spans[si].has_outer_bc || crosses_synth)
+                    spans[si].use_try = 1;
+            } else {
+                if (crosses_synth)
+                    spans[si].use_try = 1;
+                if (spans[si].has_outer_bc)
+                    spans[si].eb_id = next_eb_id++;
+            }
         }
     }
 
-    /* Pass 3: emit lowered body */
+    /* Pass 7: emit lowered body */
     for (i = 0; i < nlines; i++) {
-        const char *ls = lines[i];
-        int l = lens[i];
-        while (l > 0 && (*ls == ' ' || *ls == '\t')) { ls++; l--; }
+        const char *ls;
+        int l = astir_line_trim(lines[i], lens[i], &ls);
 
-        if (l > 7 && memcmp(ls, "@LABEL ", 7) == 0) {
-            char lname[128];
-            int ll = l - 7;
-            if (ll >= 127) ll = 127;
-            memcpy(lname, ls + 7, ll);
-            lname[ll] = 0;
-            for (j = 0; j < nlbls; j++) {
-                if (strcmp(lbls[j].name, lname) == 0) {
-                    if (lbls[j].has_fwd) {
-                        asb_printf(out, "  EXCEPT _G_%s\n", lname);
-                        asb_printf(out, "  @TRY_END\n");
-                    }
-                    if (lbls[j].has_bwd && bwd_open < 64) {
-                        asb_printf(out, "  @WHILE_COND\n");
-                        asb_printf(out, "  COND True\n");
-                        asb_printf(out, "  @WHILE_BODY\n");
-                        asb_printf(out, "  @TRY_BEGIN\n");
-                        bwd_stack[bwd_open++] = j;
-                    }
-                    break;
+        /* Step A: close forward spans ending before line i (q == 2 * i) */
+        while (osp > 0 && spans[open_spans[osp - 1]].q == 2 * i) {
+            int si = open_spans[--osp];
+            if (spans[si].use_try) {
+                asb_printf(out, "  EXCEPT _G_%s\n", lbls[spans[si].lbl_idx].name);
+                asb_printf(out, "  @TRY_END\n");
+            } else {
+                asb_printf(out, "  @BREAK\n");
+                asb_printf(out, "  @WHILE_END\n");
+            }
+        }
+
+        /* Step B: open spans starting before line i (p == 2 * i), widest (largest q) first */
+        n_to_open = 0;
+        for (j = 0; j < nspans; j++) {
+            if (spans[j].p == 2 * i) {
+                if (n_to_open >= to_open_cap) {
+                    to_open_cap = to_open_cap ? to_open_cap * 2 : 16;
+                    to_open = tcc_realloc(to_open, to_open_cap * sizeof(int));
+                }
+                to_open[n_to_open++] = j;
+            }
+        }
+        for (j = 0; j < n_to_open; j++) {
+            for (k = j + 1; k < n_to_open; k++) {
+                if (spans[to_open[k]].q > spans[to_open[j]].q) {
+                    int tmp = to_open[j];
+                    to_open[j] = to_open[k];
+                    to_open[k] = tmp;
                 }
             }
-        } else if (l > 6 && memcmp(ls, "@GOTO ", 6) == 0) {
-            char gname[128];
-            int gl = l - 6;
-            if (gl >= 127) gl = 127;
-            memcpy(gname, ls + 6, gl);
-            gname[gl] = 0;
-            asb_printf(out, "  RAISE _G_%s\n", gname);
+        }
+        for (j = 0; j < n_to_open; j++) {
+            int si = to_open[j];
+            if (osp >= open_cap) {
+                open_cap = open_cap ? open_cap * 2 : 32;
+                open_spans = tcc_realloc(open_spans, open_cap * sizeof(int));
+            }
+            open_spans[osp++] = si;
+            if (spans[si].is_fwd) {
+                if (spans[si].use_try) {
+                    asb_printf(out, "  @TRY_BEGIN\n");
+                } else {
+                    asb_printf(out, "  @WHILE_COND\n");
+                    asb_printf(out, "  COND True\n");
+                    asb_printf(out, "  @WHILE_BODY\n");
+                }
+            } else {
+                if (spans[si].eb_id >= 0)
+                    asb_printf(out, "  SET _eb_%d:i32 = 0\n", spans[si].eb_id);
+                asb_printf(out, "  @WHILE_COND\n");
+                asb_printf(out, "  COND True\n");
+                asb_printf(out, "  @WHILE_BODY\n");
+                if (spans[si].use_try)
+                    asb_printf(out, "  @TRY_BEGIN\n");
+            }
+        }
+
+        /* Step C: emit line i */
+        if (l > 7 && memcmp(ls, "@LABEL ", 7) == 0) {
+            /* stripped */
+        } else if (goto_at_line[i] >= 0) {
+            int gi = goto_at_line[i];
+            int li = gotos[gi].lbl_idx;
+            int si = gotos[gi].is_fwd ? lbls[li].fwd_span_idx : lbls[li].bwd_span_idx;
+            if (spans[si].use_try) {
+                asb_printf(out, "  RAISE _G_%s\n", lbls[li].name);
+            } else if (gotos[gi].is_fwd) {
+                asb_printf(out, "  @BREAK\n");
+            } else {
+                asb_printf(out, "  @CONTINUE\n");
+            }
+        } else if ((l == 6 && memcmp(ls, "@BREAK", 6) == 0) ||
+                   (l == 9 && memcmp(ls, "@CONTINUE", 9) == 0)) {
+            int is_brk = (l == 6);
+            int target_eb = -1;
+            for (j = osp - 1; j >= 0; j--) {
+                int si = open_spans[j];
+                if (!spans[si].is_fwd && spans[si].eb_id >= 0) {
+                    int b = line_blk[i], inner_loop = 0;
+                    while (b >= 0 && b != spans[si].blk_id) {
+                        if (blocks[b].is_loop) {
+                            inner_loop = 1;
+                            break;
+                        }
+                        b = blocks[b].parent;
+                    }
+                    if (!inner_loop && b == spans[si].blk_id) {
+                        target_eb = spans[si].eb_id;
+                        break;
+                    }
+                }
+            }
+            if (target_eb >= 0) {
+                asb_printf(out, "  SET _eb_%d:i32 = %d\n", target_eb, is_brk ? 1 : 2);
+                asb_printf(out, "  @BREAK\n");
+            } else {
+                asb_append(out, lines[i], lens[i]);
+                asb_append(out, "\n", 1);
+            }
         } else {
             asb_append(out, lines[i], lens[i]);
             asb_append(out, "\n", 1);
         }
-    }
 
-    while (bwd_open > 0) {
-        int idx = bwd_stack[--bwd_open];
-        asb_printf(out, "  @BREAK\n");
-        asb_printf(out, "  EXCEPT _G_%s\n", lbls[idx].name);
-        asb_printf(out, "  @CONTINUE\n");
-        asb_printf(out, "  @TRY_END\n");
-        asb_printf(out, "  @WHILE_END\n");
+        /* Step D: close backward spans ending after line i (q == 2 * i + 1) */
+        while (osp > 0 && spans[open_spans[osp - 1]].q == 2 * i + 1) {
+            int si = open_spans[--osp];
+            if (spans[si].use_try) {
+                asb_printf(out, "  @BREAK\n");
+                asb_printf(out, "  EXCEPT _G_%s\n", lbls[spans[si].lbl_idx].name);
+                asb_printf(out, "  @CONTINUE\n");
+                asb_printf(out, "  @TRY_END\n");
+                asb_printf(out, "  @WHILE_END\n");
+            } else {
+                asb_printf(out, "  @BREAK\n");
+                asb_printf(out, "  @WHILE_END\n");
+            }
+            if (spans[si].eb_id >= 0) {
+                int parent_eb = -1;
+                for (j = osp - 1; j >= 0; j--) {
+                    int psi = open_spans[j];
+                    if (spans[psi].blk_id == spans[si].blk_id && !spans[psi].is_fwd && spans[psi].eb_id >= 0) {
+                        parent_eb = spans[psi].eb_id;
+                        break;
+                    }
+                }
+                if (parent_eb >= 0) {
+                    asb_printf(out, "  @IF_COND\n");
+                    asb_printf(out, "  COND i32(_eb_%d != 0)\n", spans[si].eb_id);
+                    asb_printf(out, "  @IF_THEN\n");
+                    asb_printf(out, "  SET _eb_%d:i32 = _eb_%d\n", parent_eb, spans[si].eb_id);
+                    asb_printf(out, "  @BREAK\n");
+                    asb_printf(out, "  @IF_END\n");
+                } else {
+                    asb_printf(out, "  @IF_COND\n");
+                    asb_printf(out, "  COND i32(_eb_%d == 1)\n", spans[si].eb_id);
+                    asb_printf(out, "  @IF_THEN\n");
+                    asb_printf(out, "  @BREAK\n");
+                    asb_printf(out, "  @IF_END\n");
+                    asb_printf(out, "  @IF_COND\n");
+                    asb_printf(out, "  COND i32(_eb_%d == 2)\n", spans[si].eb_id);
+                    asb_printf(out, "  @IF_THEN\n");
+                    asb_printf(out, "  @CONTINUE\n");
+                    asb_printf(out, "  @IF_END\n");
+                }
+            }
+        }
     }
 
     tcc_free(lines);
     tcc_free(lens);
+    tcc_free(line_blk);
+    tcc_free(goto_at_line);
+    tcc_free(blocks);
+    tcc_free(bstack);
+    tcc_free(hstack);
+    tcc_free(lbls);
+    tcc_free(gotos);
+    tcc_free(spans);
+    tcc_free(order);
+    tcc_free(open_spans);
+    tcc_free(to_open);
 }
 
 ST_FUNC void tcc_debug_line(TCCState *s1)
@@ -1718,7 +2209,7 @@ static void astir_materialize_to_pycode(TCCState *s1)
         int p, end, scount, i;
         char **strtab;
         int depth = 0;
-        PyBlockFrame stk[64];
+        PyBlockFrame stk[256];
         int sp = 0;
         int in_for_step = 0;
         int in_func = 0;
@@ -1866,7 +2357,7 @@ static void astir_materialize_to_pycode(TCCState *s1)
                     continue;
 
                 if (strcmp(mname, "IF_COND") == 0 || strcmp(mname, "IF_BEGIN") == 0) {
-                    if (sp < 64) {
+                    if (sp < 256) {
                         memset(&stk[sp], 0, sizeof(PyBlockFrame));
                         stk[sp].kind = 1;
                         snprintf(stk[sp].cond, sizeof(stk[sp].cond), "True");
@@ -1905,7 +2396,7 @@ static void astir_materialize_to_pycode(TCCState *s1)
                         sp--;
                     }
                 } else if (strcmp(mname, "WHILE_COND") == 0 || strcmp(mname, "WHILE_BEGIN") == 0) {
-                    if (sp < 64) {
+                    if (sp < 256) {
                         memset(&stk[sp], 0, sizeof(PyBlockFrame));
                         stk[sp].kind = 2;
                         snprintf(stk[sp].cond, sizeof(stk[sp].cond), "True");
@@ -1933,7 +2424,7 @@ static void astir_materialize_to_pycode(TCCState *s1)
                     }
                 } else if (strcmp(mname, "FOR_COND") == 0 || strcmp(mname, "FOR_BEGIN") == 0) {
                     in_for_step = 0;
-                    if (sp < 64) {
+                    if (sp < 256) {
                         memset(&stk[sp], 0, sizeof(PyBlockFrame));
                         stk[sp].kind = 3;
                         snprintf(stk[sp].cond, sizeof(stk[sp].cond), "True");
@@ -2065,7 +2556,7 @@ static void astir_materialize_to_pycode(TCCState *s1)
                 asb_append(cur_out, ")\n", 2);
                 { if (sp > 0) stk[sp - 1].has_body_stmt = 1; func_has_stmt = 1; }
             } else if (tag == AIR_TRY_BEGIN) {
-                if (sp < 64) {
+                if (sp < 256) {
                     memset(&stk[sp], 0, sizeof(PyBlockFrame));
                     stk[sp].kind = 5;
                     sp++;
