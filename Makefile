@@ -45,7 +45,10 @@ libpy.so: astir-tcc tools/build_libpy_so.py tools/py2o.py
 libpy_c.so: astir-tcc tools/gen_libpy_c.py
 	$(PYTHON) tools/gen_libpy_c.py $(LIBPY_DIR) $@ ./astir-tcc
 
-test: pccir-tcc astir-tcc
+libpy_c.a: astir-tcc tools/gen_libpy_c.py
+	$(PYTHON) tools/gen_libpy_c.py $(LIBPY_DIR) $@ ./astir-tcc
+
+test: pccir-tcc astir-tcc libpy_c.so libpy_c.a
 	$(PYTHON) tools/test_elf_ir.py
 	$(PYTHON) tools/test_vt_unaligned.py
 	$(PYTHON) tools/test_abi_link.py
@@ -60,9 +63,10 @@ test: pccir-tcc astir-tcc
 	$(PYTHON) tools/test_align_model_v2.py
 	$(PYTHON) tools/test_astir_bugs_b9_b11.py
 	$(PYTHON) tools/test_pccir_static_align.py
+	$(PYTHON) tools/test_runtime_d13_d14.py
 
 test-tests2: pccir-tcc
 	$(PYTHON) tools/test_tests2.py
 
 clean:
-	rm -f pccir-tcc astir-tcc libpy.so libpy_c.so config.h tccdefs_.h
+	rm -f pccir-tcc astir-tcc libpy.so libpy_c.so libpy_c.a config.h tccdefs_.h

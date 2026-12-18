@@ -44,7 +44,10 @@ def find_so(name: str, search_dirs: List[str]) -> str:
 
 class ElfLoader:
     def __init__(self, search_dirs: List[str]) -> None:
-        self.search_dirs = search_dirs
+        self.search_dirs = list(search_dirs)
+        _repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        if _repo_root not in self.search_dirs:
+            self.search_dirs.append(_repo_root)
         self.loaded: Dict[str, int] = {}  # realpath -> handle
         # handle -> (realpath, mod_exports, fini_fn, refcnt, mod_ns)
         self.handles: Dict[int, Tuple[str, Dict[str, Any], Optional[Callable[[], Any]], int, Dict[str, Any]]] = {}
@@ -276,6 +279,9 @@ def main() -> None:
     if env_ld:
         search_dirs.extend(p for p in env_ld.split(":") if p)
     search_dirs.append(".")
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if repo_root not in search_dirs:
+        search_dirs.append(repo_root)
 
     loader = ElfLoader(search_dirs)
     loader.load_elf(exe_path)

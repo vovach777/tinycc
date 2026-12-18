@@ -275,6 +275,16 @@ static const char *lookup_slot(long long off, const char *fallback_ty)
     return register_slot(off, NULL, fallback_ty ? fallback_ty : "i64", off > 0);
 }
 
+static const char *lookup_slot_ty(long long off, const char *fallback_ty)
+{
+    int i;
+    for (i = 0; i < nb_cur_locals; i++) {
+        if (cur_locals[i].off == off)
+            return cur_locals[i].ty;
+    }
+    return fallback_ty ? fallback_ty : "i64";
+}
+
 ST_FUNC void astir_record_local(long long off, const char *name, CType *type)
 {
     register_slot(off, name, astir_ty(type), 0);
@@ -417,7 +427,9 @@ static char *sv_to_expr(SValue *sv, char *ty_out, int ty_sz)
         return astr_fmt("%s", lookup_slot(sv->c.i, ty));
     }
     if (v == VT_LOCAL && !(fr & VT_LVAL)) {
-        return astr_fmt("addr(%s)", lookup_slot(sv->c.i, ty));
+        const char *sname = lookup_slot(sv->c.i, ty);
+        const char *sty = lookup_slot_ty(sv->c.i, ty);
+        return astr_fmt("addr(%s:%s)", sname, sty);
     }
     if (v == VT_CONST && (fr & VT_LVAL) && (fr & VT_SYM)) {
         /* Check if this is an anonymous float/double literal in read-only .data.ro/.rodata! */
@@ -1508,6 +1520,106 @@ static void py_indent(AStrBuf *out, int depth)
         asb_append(out, "    ", 4);
 }
 
+typedef struct {
+    char name[96];
+    char ty[16];
+    int off;
+} AddrVar;
+
+static int astir_is_scalar_ty(const char *ty)
+{
+    if (!ty || !ty[0]) return 0;
+    return strcmp(ty, "i8") == 0 || strcmp(ty, "u8") == 0 ||
+           strcmp(ty, "i16") == 0 || strcmp(ty, "u16") == 0 ||
+           strcmp(ty, "i32") == 0 || strcmp(ty, "u32") == 0 ||
+           strcmp(ty, "i64") == 0 || strcmp(ty, "u64") == 0 ||
+           strcmp(ty, "f32") == 0 || strcmp(ty, "f64") == 0 ||
+           strcmp(ty, "ptr") == 0;
+}
+
+static int is_ident_ch(char c)
+{
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9') || c == '_';
+}
+
+static int find_addr_var(const AddrVar *av, int nav, const char *name, int nlen)
+{
+    int i;
+    for (i = 0; i < nav; i++) {
+        if ((int)strlen(av[i].name) == nlen && memcmp(av[i].name, name, nlen) == 0)
+            return i;
+    }
+    return -1;
+}
+
+static void add_addr_var(AddrVar *av, int *nav, int max_av, const char *name, int nlen, const char *ty, int tlen)
+{
+    int idx = find_addr_var(av, *nav, name, nlen);
+    if (idx >= 0) {
+        if (tlen > 0 && tlen < 15) {
+            char tb[16];
+            memcpy(tb, ty, tlen);
+            tb[tlen] = 0;
+            if (astir_is_scalar_ty(tb) && !astir_is_scalar_ty(av[idx].ty))
+                snprintf(av[idx].ty, sizeof(av[idx].ty), "%s", tb);
+        }
+        return;
+    }
+    if (*nav >= max_av || nlen <= 0 || nlen >= 95)
+        return;
+    idx = (*nav)++;
+    memcpy(av[idx].name, name, nlen);
+    av[idx].name[nlen] = 0;
+    if (tlen > 0 && tlen < 15) {
+        memcpy(av[idx].ty, ty, tlen);
+        av[idx].ty[tlen] = 0;
+    } else {
+        snprintf(av[idx].ty, sizeof(av[idx].ty), "i64");
+    }
+    av[idx].off = idx * 8;
+}
+
+static void scan_expr_for_addr(const char *e, AddrVar *av, int *nav, int max_av)
+{
+    int in_str = 0;
+    char qch = 0;
+    const char *p = e;
+    if (!e) return;
+    while (*p) {
+        if (in_str) {
+            if (*p == '\\' && p[1]) p += 2;
+            else { if (*p == qch) in_str = 0; p++; }
+            continue;
+        }
+        if (*p == '"' || *p == '\'') {
+            in_str = 1; qch = *p++; continue;
+        }
+        if (memcmp(p, "addr(", 5) == 0 && (p == e || !is_ident_ch(p[-1]))) {
+            const char *ns = p + 5;
+            const char *ne = ns;
+            while (*ne && is_ident_ch(*ne)) ne++;
+            const char *ts = NULL, *te = NULL;
+            const char *endp = ne;
+            if (*endp == ':') {
+                ts = endp + 1;
+                te = ts;
+                while (*te && is_ident_ch(*te)) te++;
+                endp = te;
+            }
+            if (*endp == ')' && ne > ns) {
+                add_addr_var(av, nav, max_av, ns, (int)(ne - ns), ts, ts ? (int)(te - ts) : 0);
+                p = endp + 1;
+                continue;
+            }
+        }
+        p++;
+    }
+}
+
+static AddrVar *cur_av = NULL;
+static int cur_nav = 0;
+
 /* Translate C logical ops (&&, ||) in an expression to Python (and, or) */
 static void py_append_expr(AStrBuf *out, const char *e)
 {
@@ -1541,6 +1653,36 @@ static void py_append_expr(AStrBuf *out, const char *e)
         } else if (p[0] == '|' && p[1] == '|') {
             asb_append(out, " or ", 4);
             p += 2;
+        } else if (cur_nav > 0 && memcmp(p, "addr(", 5) == 0 && (p == e || !is_ident_ch(p[-1]))) {
+            const char *ns = p + 5;
+            const char *ne = ns;
+            while (*ne && is_ident_ch(*ne)) ne++;
+            const char *endp = ne;
+            if (*endp == ':') {
+                endp++;
+                while (*endp && is_ident_ch(*endp)) endp++;
+            }
+            if (*endp == ')' && ne > ns) {
+                int idx = find_addr_var(cur_av, cur_nav, ns, (int)(ne - ns));
+                if (idx >= 0) {
+                    asb_printf(out, "(_af + %d)", cur_av[idx].off);
+                    p = endp + 1;
+                    continue;
+                }
+            }
+            asb_append(out, p, 1);
+            p++;
+        } else if (cur_nav > 0 && is_ident_ch(*p) && !(*p >= '0' && *p <= '9') &&
+                   (p == e || (!is_ident_ch(p[-1]) && p[-1] != '.'))) {
+            const char *ne = p;
+            while (*ne && is_ident_ch(*ne)) ne++;
+            int idx = (*ne != '(') ? find_addr_var(cur_av, cur_nav, p, (int)(ne - p)) : -1;
+            if (idx >= 0 && astir_is_scalar_ty(cur_av[idx].ty)) {
+                asb_printf(out, "ld_%s(_af + %d)", cur_av[idx].ty, cur_av[idx].off);
+            } else {
+                asb_append(out, p, (int)(ne - p));
+            }
+            p = ne;
         } else {
             asb_append(out, p, 1);
             p++;
@@ -1581,6 +1723,8 @@ static void astir_materialize_to_pycode(TCCState *s1)
         int in_for_step = 0;
         int in_func = 0;
         int func_has_stmt = 0;
+        AddrVar func_av[64];
+        int func_nav = 0;
 
         if (memcmp(air_sec->data + pos, "AIR\x01", 4) != 0)
             break;
@@ -1621,30 +1765,93 @@ static void astir_materialize_to_pycode(TCCState *s1)
                 int nidx = (int)air_rd_uleb(air_sec->data, &p, end);
                 int ridx = (int)air_rd_uleb(air_sec->data, &p, end);
                 int nparams = (int)air_rd_uleb(air_sec->data, &p, end);
+                int p_names[64], np_rec = 0;
                 (void)ridx;
                 asb_printf(&py, "def %s(", strtab[nidx]);
                 for (i = 0; i < nparams; i++) {
                     int pn = (int)air_rd_uleb(air_sec->data, &p, end);
                     int pt = (int)air_rd_uleb(air_sec->data, &p, end);
-                    (void)pt;
+                    (void)pt; if (np_rec < 64) { p_names[np_rec++] = pn; }
                     if (i > 0) asb_append(&py, ", ", 2);
                     asb_append(&py, strtab[pn], (int)strlen(strtab[pn]));
                 }
                 asb_printf(&py, "):\n");
-                depth = 1;
+                /* Pass 1: whole-function scan for addr(local) (D13) */
+                func_nav = 0;
+                {
+                    int sp_scan = p;
+                    while (sp_scan < end) {
+                        unsigned char stag = air_sec->data[sp_scan++];
+                        if (stag == AIR_FUNC_END) break;
+                        else if (stag == AIR_FUNC_BEGIN) break;
+                        else if (stag == AIR_MARK) {
+                            int mid = air_sec->data[sp_scan++];
+                            if (mid == 0) (void)air_rd_uleb(air_sec->data, &sp_scan, end);
+                        } else if (stag == AIR_COND || stag == AIR_CALL || stag == AIR_RETURN || stag == AIR_PY_STMT) {
+                            int eidx = (int)air_rd_uleb(air_sec->data, &sp_scan, end);
+                            if (eidx) scan_expr_for_addr(strtab[eidx], func_av, &func_nav, 64);
+                        } else if (stag == AIR_SET) {
+                            int sn = (int)air_rd_uleb(air_sec->data, &sp_scan, end);
+                            int st = (int)air_rd_uleb(air_sec->data, &sp_scan, end);
+                            int se = (int)air_rd_uleb(air_sec->data, &sp_scan, end);
+                            (void)sn; (void)st;
+                            if (se) scan_expr_for_addr(strtab[se], func_av, &func_nav, 64);
+                        } else if (stag == AIR_STORE) {
+                            int st = (int)air_rd_uleb(air_sec->data, &sp_scan, end);
+                            int sa = (int)air_rd_uleb(air_sec->data, &sp_scan, end);
+                            int sv = (int)air_rd_uleb(air_sec->data, &sp_scan, end);
+                            (void)st;
+                            if (sa) scan_expr_for_addr(strtab[sa], func_av, &func_nav, 64);
+                            if (sv) scan_expr_for_addr(strtab[sv], func_av, &func_nav, 64);
+                        } else if (stag == AIR_EXCEPT || stag == AIR_RAISE || stag == AIR_PY_TOP) {
+                            (void)air_rd_uleb(air_sec->data, &sp_scan, end);
+                        } else if (stag == AIR_LINE) {
+                            (void)air_rd_uleb(air_sec->data, &sp_scan, end);
+                            (void)air_rd_uleb(air_sec->data, &sp_scan, end);
+                        }
+                    }
+                }
+                cur_av = func_av;
+                cur_nav = func_nav;
+                if (func_nav > 0) {
+                    py_indent(&py, 1);
+                    asb_printf(&py, "_af = builtin_malloc(%d)\n", func_nav * 8);
+                    py_indent(&py, 1);
+                    asb_printf(&py, "try:\n");
+                    depth = 2;
+                    func_has_stmt = 0;
+                    for (i = 0; i < np_rec; i++) {
+                        int ai = find_addr_var(func_av, func_nav, strtab[p_names[i]], (int)strlen(strtab[p_names[i]]));
+                        if (ai >= 0 && astir_is_scalar_ty(func_av[ai].ty)) {
+                            py_indent(&py, 2);
+                            asb_printf(&py, "st_%s(_af + %d, %s)\n", func_av[ai].ty, func_av[ai].off, strtab[p_names[i]]);
+                            func_has_stmt = 1;
+                        }
+                    }
+                } else {
+                    depth = 1;
+                    func_has_stmt = 0;
+                }
                 in_func = 1;
-                func_has_stmt = 0;
                 sp = 0;
                 in_for_step = 0;
             } else if (tag == AIR_FUNC_END) {
                 if (in_func) {
                     if (!func_has_stmt) {
-                        py_indent(&py, 1);
+                        py_indent(&py, depth);
                         asb_printf(&py, "pass\n");
+                    }
+                    if (func_nav > 0) {
+                        py_indent(&py, 1);
+                        asb_printf(&py, "finally:\n");
+                        py_indent(&py, 2);
+                        asb_printf(&py, "builtin_free(_af)\n");
                     }
                     asb_printf(&py, "\n");
                     in_func = 0;
                     depth = 0;
+                    func_nav = 0;
+                    cur_nav = 0;
                 }
             } else if (tag == AIR_MARK) {
                 int mid = air_sec->data[p++];
@@ -1811,12 +2018,19 @@ static void astir_materialize_to_pycode(TCCState *s1)
                 int nidx = (int)air_rd_uleb(air_sec->data, &p, end);
                 int tidx = (int)air_rd_uleb(air_sec->data, &p, end);
                 int eidx = (int)air_rd_uleb(air_sec->data, &p, end);
+                int avi = (cur_nav > 0) ? find_addr_var(cur_av, cur_nav, strtab[nidx], (int)strlen(strtab[nidx])) : -1;
                 (void)tidx;
                 if (!in_for_step)
                     py_indent(cur_out, depth);
-                asb_printf(cur_out, "%s = ", strtab[nidx]);
-                py_append_expr(cur_out, strtab[eidx]);
-                asb_append(cur_out, "\n", 1);
+                if (avi >= 0 && astir_is_scalar_ty(cur_av[avi].ty)) {
+                    asb_printf(cur_out, "st_%s(_af + %d, ", cur_av[avi].ty, cur_av[avi].off);
+                    py_append_expr(cur_out, strtab[eidx]);
+                    asb_append(cur_out, ")\n", 2);
+                } else {
+                    asb_printf(cur_out, "%s = ", strtab[nidx]);
+                    py_append_expr(cur_out, strtab[eidx]);
+                    asb_append(cur_out, "\n", 1);
+                }
                 if (!in_for_step) { if (sp > 0) stk[sp - 1].has_body_stmt = 1; func_has_stmt = 1; }
             } else if (tag == AIR_CALL) {
                 int eidx = (int)air_rd_uleb(air_sec->data, &p, end);

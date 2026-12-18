@@ -1887,7 +1887,10 @@ ST_FUNC void tccelf_add_crtend(TCCState *s1)
 /* add tcc runtime libraries */
 ST_FUNC void tcc_add_runtime(TCCState *s1)
 {
-#if defined(TCC_TARGET_PCCIR) || defined(TCC_TARGET_ASTIR)
+#if defined(TCC_TARGET_PCCIR)
+    (void)s1;
+    return;
+#elif defined(TCC_TARGET_ASTIR)
     (void)s1;
     return;
 #endif
@@ -2215,7 +2218,9 @@ static void bind_exe_dynsyms(TCCState *s1, int is_PIE)
                 if (ELFW(ST_BIND)(sym->st_info) == STB_WEAK ||
                     !strcmp(name, "_fp_hw")) {
                 } else {
+#if !defined(TCC_TARGET_PCCIR) && !defined(TCC_TARGET_ASTIR)
                     tcc_error_noabort("unresolved reference to '%s'", name);
+#endif
                 }
             }
         }
@@ -3315,6 +3320,40 @@ LIBTCCAPI int tcc_output_file(TCCState *s, const char *filename)
     if (s->output_type == TCC_OUTPUT_EXE && s->nb_loaded_dlls == 0)
         s->static_link = 1;
 #elif defined(TCC_TARGET_ASTIR)
+    if (s->output_type == TCC_OUTPUT_EXE && !s->nostdlib) {
+        const char *libname = s->static_link ? "libpy_c.a" : "libpy_c.so";
+        char buf[1024];
+        int i, already = 0, found = 0;
+        for (i = 0; i < s->nb_loaded_dlls; i++) {
+            if (s->loaded_dlls[i] && strstr(s->loaded_dlls[i]->name, "libpy")) {
+                already = 1;
+                break;
+            }
+        }
+        if (!already) {
+            int saved_ft = s->filetype;
+            s->filetype = 0;
+            for (i = 0; i < s->nb_library_paths; i++) {
+                snprintf(buf, sizeof(buf), "%s/%s", s->library_paths[i], libname);
+                if (access(buf, R_OK) == 0) {
+                    tcc_add_file_internal(s, buf, AFF_TYPE_BIN);
+                    found = 1;
+                    break;
+                }
+            }
+            if (!found && s->tcc_lib_path) {
+                snprintf(buf, sizeof(buf), "%s/%s", s->tcc_lib_path, libname);
+                if (access(buf, R_OK) == 0) {
+                    tcc_add_file_internal(s, buf, AFF_TYPE_BIN);
+                    found = 1;
+                }
+            }
+            if (!found && access(libname, R_OK) == 0) {
+                tcc_add_file_internal(s, libname, AFF_TYPE_BIN);
+            }
+            s->filetype = saved_ft;
+        }
+    }
     astir_emit_elf_section(s);
     if (s->output_type == TCC_OUTPUT_EXE && s->nb_loaded_dlls == 0)
         s->static_link = 1;

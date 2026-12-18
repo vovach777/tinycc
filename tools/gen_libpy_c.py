@@ -243,7 +243,11 @@ def build_libpy_c_so(libpy_root: Path, out_so: Path, tcc_bin: Path) -> None:
         o_path = tmp / "libpy_c.o"
         c_path.write_text(generate_libpy_c(libpy_root), encoding="utf-8")
         subprocess.check_call([str(tcc_bin), "-c", str(c_path), "-o", str(o_path)])
-        subprocess.check_call([str(tcc_bin), "-shared", str(o_path), "-o", str(out_so)])
+        if out_so.suffix == ".a":
+            ar_py = TINYCC_DIR / "tools" / "tcc_ar.py"
+            subprocess.check_call([sys.executable, str(ar_py), "rcs", str(out_so), str(o_path)])
+        else:
+            subprocess.check_call([str(tcc_bin), "-shared", str(o_path), "-o", str(out_so)])
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
