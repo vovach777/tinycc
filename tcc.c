@@ -297,136 +297,138 @@ int main(int argc, char **argv)
     char **argv0 = argv;
     FILE *ppfp = NULL;
 
-redo:
-    argc = argc0, argv = argv0;
-    s = s1 = tcc_new();
-    opt = tcc_parse_args(s, &argc, &argv);
+    do {
+        argc = argc0, argv = argv0;
+        s = s1 = tcc_new();
+        opt = tcc_parse_args(s, &argc, &argv);
 
-    if (n == 0) {
-        ret = 0;
-        if (opt == OPT_HELP) {
-            fputs(help, stdout);
-            if (s->verbose)
-                goto help2;
-        } else if (opt == OPT_HELP2) {
-            help2: fputs(help2, stdout);
-        } else if (opt == OPT_M32 || opt == OPT_M64) {
-            ret = tcc_tool_cross(argv, opt);
-        } else if (s->verbose)
-            printf("%s", version);
+        if (n == 0) {
+            ret = 0;
+            if (opt == OPT_HELP) {
+                fputs(help, stdout);
+                if (s->verbose)
+                    fputs(help2, stdout);
+            } else if (opt == OPT_HELP2) {
+                fputs(help2, stdout);
+            } else if (opt == OPT_M32 || opt == OPT_M64) {
+                ret = tcc_tool_cross(argv, opt);
+            } else if (s->verbose)
+                printf("%s", version);
 
-        if (opt == OPT_AR)
-            ret = tcc_tool_ar(argc, argv);
+            if (opt == OPT_AR)
+                ret = tcc_tool_ar(argc, argv);
 #ifdef TCC_TARGET_PE
-        if (opt == OPT_IMPDEF)
-            ret = tcc_tool_impdef(argc, argv);
+            if (opt == OPT_IMPDEF)
+                ret = tcc_tool_impdef(argc, argv);
 #endif
-        if (opt == OPT_PRINT_DIRS) {
-            /* initialize search dirs */
-            set_environment(s);
-            tcc_set_output_type(s, TCC_OUTPUT_MEMORY);
-            print_search_dirs(s);
-        }
-        if (opt) {
-            if (opt < 0) err:
-                ret = 1;
-            tcc_delete(s);
-            return ret;
-        }
-        if (s->nb_files == 0) {
-            tcc_error_noabort("no input files");
-        } else if (s->output_type == TCC_OUTPUT_PREPROCESS) {
-            if (s->outfile && 0!=strcmp("-",s->outfile)) {
-                ppfp = tcc_fopen(s->outfile, "wb");
-                if (!ppfp)
-                    tcc_error_noabort("could not write '%s'", s->outfile);
+            if (opt == OPT_PRINT_DIRS) {
+                /* initialize search dirs */
+                set_environment(s);
+                tcc_set_output_type(s, TCC_OUTPUT_MEMORY);
+                print_search_dirs(s);
             }
-        } else if (s->output_type == TCC_OUTPUT_OBJ && !s->option_r) {
-            if (s->nb_libraries)
-                tcc_error_noabort("cannot specify libraries with -c");
-            else if (s->nb_files > 1 && s->outfile)
-                tcc_error_noabort("cannot specify output file with -c many files");
+            if (opt) {
+                if (opt < 0)
+                    ret = 1;
+                tcc_delete(s);
+                return ret;
+            }
+            if (s->nb_files == 0) {
+                tcc_error_noabort("no input files");
+            } else if (s->output_type == TCC_OUTPUT_PREPROCESS) {
+                if (s->outfile && 0!=strcmp("-",s->outfile)) {
+                    ppfp = tcc_fopen(s->outfile, "wb");
+                    if (!ppfp)
+                        tcc_error_noabort("could not write '%s'", s->outfile);
+                }
+            } else if (s->output_type == TCC_OUTPUT_OBJ && !s->option_r) {
+                if (s->nb_libraries)
+                    tcc_error_noabort("cannot specify libraries with -c");
+                else if (s->nb_files > 1 && s->outfile)
+                    tcc_error_noabort("cannot specify output file with -c many files");
+            }
+            if (s->nb_errors) {
+                ret = 1;
+                tcc_delete(s);
+                return ret;
+            }
+            if (s->do_bench)
+                start_time = getclock_ms();
         }
-        if (s->nb_errors)
-            goto err;
+
+        set_environment(s);
+        if (s->output_type == 0)
+            s->output_type = TCC_OUTPUT_EXE;
+        ret = tcc_set_output_type(s, s->output_type);
+        if (ppfp)
+            s->ppfp = ppfp;
+
+        if ((s->output_type == TCC_OUTPUT_MEMORY
+          || s->output_type == TCC_OUTPUT_PREPROCESS)
+            && (s->dflag & 16)) { /* -dt option */
+            if (t)
+                s->dflag |= 32;
+            s->run_test = ++t;
+            if (n)
+                --n;
+        }
+
+        /* compile or add each files or library */
+        first_file = NULL;
+        while (0 == ret) {
+            struct filespec *f = s->files[n];
+            s->filetype = f->type;
+            if (f->type & AFF_TYPE_LIB) {
+                ret = tcc_add_library(s, f->name);
+            } else {
+                if (1 == s->verbose)
+                    printf("-> %s\n", f->name);
+                if (!first_file)
+                    first_file = f->name;
+                ret = tcc_add_file(s, f->name);
+            }
+            if (++n == s->nb_files)
+                break;
+            if (s->output_type == TCC_OUTPUT_OBJ && !s->option_r)
+                break;
+        }
+
         if (s->do_bench)
-            start_time = getclock_ms();
-    }
+            end_time = getclock_ms();
 
-    set_environment(s);
-    if (s->output_type == 0)
-        s->output_type = TCC_OUTPUT_EXE;
-    ret = tcc_set_output_type(s, s->output_type);
-    if (ppfp)
-        s->ppfp = ppfp;
-
-    if ((s->output_type == TCC_OUTPUT_MEMORY
-      || s->output_type == TCC_OUTPUT_PREPROCESS)
-        && (s->dflag & 16)) { /* -dt option */
-        if (t)
-            s->dflag |= 32;
-        s->run_test = ++t;
-        if (n)
-            --n;
-    }
-
-    /* compile or add each files or library */
-    first_file = NULL;
-    while (0 == ret) {
-        struct filespec *f = s->files[n];
-        s->filetype = f->type;
-        if (f->type & AFF_TYPE_LIB) {
-            ret = tcc_add_library(s, f->name);
-        } else {
-            if (1 == s->verbose)
-                printf("-> %s\n", f->name);
-            if (!first_file)
-                first_file = f->name;
-            ret = tcc_add_file(s, f->name);
-        }
-        if (++n == s->nb_files)
-            break;
-        if (s->output_type == TCC_OUTPUT_OBJ && !s->option_r)
-            break;
-    }
-
-    if (s->do_bench)
-        end_time = getclock_ms();
-
-    if (s->run_test) {
-        t = 0;
-    } else if (s->output_type == TCC_OUTPUT_PREPROCESS) {
-        ;
-    } else if (0 == ret) {
-        if (s->output_type == TCC_OUTPUT_MEMORY) {
+        if (s->run_test) {
+            t = 0;
+        } else if (s->output_type == TCC_OUTPUT_PREPROCESS) {
+            ;
+        } else if (0 == ret) {
+            if (s->output_type == TCC_OUTPUT_MEMORY) {
 #ifdef TCC_IS_NATIVE
-            ret = tcc_run(s, argc, argv);
+                ret = tcc_run(s, argc, argv);
 #endif
-        } else {
-            if (!s->outfile)
-                s->outfile = default_outputfile(s, first_file);
-            if (!s->just_deps)
-                ret = tcc_output_file(s, s->outfile);
-            if (!ret && s->gen_deps)
-                gen_makedeps(s, s->outfile, s->deps_outfile);
+            } else {
+                if (!s->outfile)
+                    s->outfile = default_outputfile(s, first_file);
+                if (!s->just_deps)
+                    ret = tcc_output_file(s, s->outfile);
+                if (!ret && s->gen_deps)
+                    gen_makedeps(s, s->outfile, s->deps_outfile);
+            }
         }
-    }
 
-    done = 1;
-    if (t)
-        done = 0; /* run more tests with -dt -run */
-    else if (ret) {
-        if (s->nb_errors)
-            ret = 1;
-        /* else keep the original exit code from tcc_run() */
-    } else if (n < s->nb_files)
-        done = 0; /* compile more files with -c */
-    else if (s->do_bench)
-        tcc_print_stats(s, end_time - start_time);
+        done = 1;
+        if (t)
+            done = 0; /* run more tests with -dt -run */
+        else if (ret) {
+            if (s->nb_errors)
+                ret = 1;
+            /* else keep the original exit code from tcc_run() */
+        } else if (n < s->nb_files)
+            done = 0; /* compile more files with -c */
+        else if (s->do_bench)
+            tcc_print_stats(s, end_time - start_time);
 
-    tcc_delete(s);
-    if (!done)
-        goto redo;
+        tcc_delete(s);
+    } while (!done);
     if (ppfp)
         tcc_fclose(ppfp);
     return ret;
