@@ -1088,13 +1088,11 @@ struct filespec {
 #define VT_TYPEDEF 0x00004000  /* typedef definition */
 #define VT_INLINE  0x00008000  /* inline definition */
 #define VT_TLS     0x00010000  /* thread-local storage */
-#define VT_RALIGN_SHIFT 17     /* reduced alignment qualifier: 0=natural, 1=1B, 2=2B, 3=4B */
-#define VT_RALIGN_MASK  (3 << VT_RALIGN_SHIFT)
+#define VT_RALIGN_SHIFT 17     /* poisoned/unaligned qualifier: 0=aligned, 1=unaligned (A=1) */
+#define VT_RALIGN_MASK  (1 << VT_RALIGN_SHIFT)
 #define VT_RALIGN_1     (1 << VT_RALIGN_SHIFT)
-#define VT_RALIGN_2     (2 << VT_RALIGN_SHIFT)
-#define VT_RALIGN_4     (3 << VT_RALIGN_SHIFT)
 #define VT_RALIGN_CODE(t)  (((t) & VT_RALIGN_MASK) >> VT_RALIGN_SHIFT)
-#define VT_RALIGN_BYTES(t) (VT_RALIGN_CODE(t) ? (1 << (VT_RALIGN_CODE(t) - 1)) : 0)
+#define VT_RALIGN_BYTES(t) (VT_RALIGN_CODE(t) ? 1 : 0)
 
 #define VT_STRUCT_SHIFT 19     /* shift for bitfield shift values (32 - 6 - 7) */
 #define VT_STRUCT_MASK (((1U << (6+7)) - 1) << VT_STRUCT_SHIFT | VT_BITFIELD)

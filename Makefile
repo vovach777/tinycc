@@ -57,6 +57,7 @@ test: pccir-tcc astir-tcc
 	$(PYTHON) tools/test_debug_line.py
 	$(PYTHON) tools/test_tcc_objdump.py
 	$(PYTHON) tools/test_astir_lhs_load.py
+	$(PYTHON) tools/test_align_model_v2.py
 
 test-tests2: pccir-tcc
 	$(PYTHON) tools/test_tests2.py

@@ -363,7 +363,7 @@ def test_rules_1_to_5(tmp: Path) -> None:
         int *p4 = __builtin_assume_aligned(raw, 4);
         (void)p4;
         /* A=8 + N=4 -> max(8, 4) = 8 */
-        long long *q8 = __builtin_assume_aligned(llp, 4);
+        long long *q8 = __builtin_assume_aligned((void *)llp, 4);
         ok &= (q8 == llp);
         /* A=16384 + N=4 -> max(16384, 4) = 16384 -> folds is_aligned(..., 16384) to 1 */
         ok &= __builtin_is_aligned(__builtin_assume_aligned(__builtin_assume_aligned(raw, 16384), 4), 16384);
