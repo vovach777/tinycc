@@ -350,12 +350,14 @@ ST_INLN void cstr_ccat(CString *cstr, int ch)
 
 ST_INLN char *unicode_to_utf8 (char *b, uint32_t Uc)
 {
+#define TAIL_error tcc_error("0x%x is not a valid universal character", Uc)
     if (Uc<0x80) *b++=Uc;
     else if (Uc<0x800) *b++=192+Uc/64, *b++=128+Uc%64;
-    else if (Uc-0xd800u<0x800) goto error;
+    else if (Uc-0xd800u<0x800) TAIL_error;
     else if (Uc<0x10000) *b++=224+Uc/4096, *b++=128+Uc/64%64, *b++=128+Uc%64;
     else if (Uc<0x110000) *b++=240+Uc/262144, *b++=128+Uc/4096%64, *b++=128+Uc/64%64, *b++=128+Uc%64;
-    else error: tcc_error("0x%x is not a valid universal character", Uc);
+    else TAIL_error;
+#undef TAIL_error
     return b;
 }
 
@@ -582,12 +584,15 @@ ST_FUNC const char *get_tok_str(int v, CValue *cv)
         return strcpy(p, "<linenumber>");
 
     /* above tokens have value, the ones below don't */
+#define TAIL_addv do { *p++ = v; *p = '\0'; } while (0)
     case TOK_LT:
         v = '<';
-        goto addv;
+        TAIL_addv;
+        break;
     case TOK_GT:
         v = '>';
-        goto addv;
+        TAIL_addv;
+        break;
     case TOK_DOTS:
         return strcpy(p, "...");
     case TOK_A_SHL:
@@ -616,9 +621,8 @@ ST_FUNC const char *get_tok_str(int v, CValue *cv)
                 sprintf(p, "<\\x%02x>", v);
                 break;
             }
-    addv:
-            *p++ = v;
-            *p = '\0';
+            TAIL_addv;
+#undef TAIL_addv
         } else if (v < tok_ident) {
             return table_ident[v - TOK_IDENT]->str;
         } else if (v >= SYM_FIRST_ANOM) {
@@ -684,13 +688,14 @@ static int handle_stray_noerror(int err)
     while ((ch = next_c()) == '\\') {
         ch = next_c();
         if (ch == '\n') {
-    newl:
             file->line_num++;
         } else {
             if (ch == '\r') {
                 ch = next_c();
-                if (ch == '\n')
-                    goto newl;
+                if (ch == '\n') {
+                    file->line_num++; /* was: goto newl */
+                    continue;
+                }
                 *--file->buf_ptr = '\r';
             }
             if (err)
@@ -747,23 +752,25 @@ static int skip_spaces(void)
 static uint8_t *parse_line_comment(uint8_t *p)
 {
     int c;
+    /* loop rotated: the inner loop is entered with c already loaded
+       (was: 'goto redo' into the middle of the inner loop) */
+    c = *++p;
     for(;;) {
         for (;;) {
-            c = *++p;
-    redo:
             if (c == '\n' || c == '\\')
                 break;
             c = *++p;
             if (c == '\n' || c == '\\')
                 break;
+            c = *++p;
         }
         if (c == '\n')
             break;
         c = handle_bs(&p);
         if (c == CH_EOF)
             break;
-        if (c != '\\')
-            goto redo;
+        if (c == '\\')
+            c = *++p;
     }
     return p;
 }
@@ -772,20 +779,29 @@ static uint8_t *parse_line_comment(uint8_t *p)
 static uint8_t *parse_comment(uint8_t *p)
 {
     int c;
+    /* loop rotated: the fast skip loop is entered with c already loaded
+       (was: 'goto redo' into it); 'check_eof' tail is a macro */
+#define TAIL_check_eof do { \
+            if (c == CH_EOF) \
+                tcc_error("unexpected end of file in comment"); \
+            if (c == '\\') \
+                c = *++p; \
+        } while (0)
+    c = *++p;
     for(;;) {
         /* fast skip loop */
         for(;;) {
-            c = *++p;
-        redo:
             if (c == '\n' || c == '*' || c == '\\')
                 break;
             c = *++p;
             if (c == '\n' || c == '*' || c == '\\')
                 break;
+            c = *++p;
         }
         /* now we can handle all the cases */
         if (c == '\n') {
             file->line_num++;
+            c = *++p;
         } else if (c == '*') {
             do {
                 c = *++p;
@@ -794,16 +810,13 @@ static uint8_t *parse_comment(uint8_t *p)
                 c = handle_bs(&p);
             if (c == '/')
                 break;
-            goto check_eof;
+            TAIL_check_eof;
         } else {
             c = handle_bs(&p);
-        check_eof:
-            if (c == CH_EOF)
-                tcc_error("unexpected end of file in comment");
-            if (c != '\\')
-                goto redo;
+            TAIL_check_eof;
         }
     }
+#undef TAIL_check_eof
     return p + 1;
 }
 
@@ -811,18 +824,34 @@ static uint8_t *parse_comment(uint8_t *p)
 static uint8_t *parse_pp_string(uint8_t *p, int sep, CString *str)
 {
     int c;
+    /* structured: was 'redo' (re-test c), 'unterminated_string', 'add_lf'
+       and 'add_char' labels inside branches.  The next char is read at the
+       end of the loop body; 'continue' == old 'goto redo'. */
+#define TAIL_unterminated_string do { \
+                /* XXX: indicate line number of start of string */ \
+                tok_flags &= ~TOK_FLAG_BOL; \
+                tcc_error("missing terminating %c character", sep); \
+            } while (0)
+#define TAIL_add_char do { if (str) cstr_ccat(str, c); } while (0)
+#define TAIL_add_lf do { \
+            if (ACCEPT_LF_IN_STRINGS) { \
+                file->line_num++; \
+                TAIL_add_char; \
+            } else if (str) { /* not skipping */ \
+                TAIL_unterminated_string; \
+            } else { \
+                /*tcc_warning("missing terminating %c character", sep);*/ \
+                return p; \
+            } \
+        } while (0)
+    c = *++p;
     for(;;) {
-        c = *++p;
-    redo:
         if (c == sep) {
             break;
         } else if (c == '\\') {
             c = handle_bs(&p);
             if (c == CH_EOF) {
-        unterminated_string:
-                /* XXX: indicate line number of start of string */
-                tok_flags &= ~TOK_FLAG_BOL;
-                tcc_error("missing terminating %c character", sep);
+                TAIL_unterminated_string;
             } else if (c == '\\') {
                 if (str)
                     cstr_ccat(str, c);
@@ -831,40 +860,35 @@ static uint8_t *parse_pp_string(uint8_t *p, int sep, CString *str)
                 if (c == '\\') {
                     c = handle_bs(&p);
                     if (c == CH_EOF)
-                        goto unterminated_string;
+                        TAIL_unterminated_string;
                 }
-                goto add_char;
+                TAIL_add_char;
             } else {
-                goto redo;
+                continue; /* was: goto redo */
             }
         } else if (c == '\n') {
-        add_lf:
-            if (ACCEPT_LF_IN_STRINGS) {
-                file->line_num++;
-                goto add_char;
-            } else if (str) { /* not skipping */
-                goto unterminated_string;
-            } else {
-                //tcc_warning("missing terminating %c character", sep);
-                return p;
-            }
+            TAIL_add_lf;
         } else if (c == '\r') {
             c = *++p;
             if (c == '\\')
                 c = handle_bs(&p);
-            if (c == '\n')
-                goto add_lf;
-            if (c == CH_EOF)
-                goto unterminated_string;
-            if (str)
-                cstr_ccat(str, '\r');
-            goto redo;
+            if (c == '\n') {
+                TAIL_add_lf;
+            } else {
+                if (c == CH_EOF)
+                    TAIL_unterminated_string;
+                if (str)
+                    cstr_ccat(str, '\r');
+                continue; /* was: goto redo */
+            }
         } else {
-        add_char:
-            if (str)
-                cstr_ccat(str, c);
+            TAIL_add_char;
         }
+        c = *++p;
     }
+#undef TAIL_add_lf
+#undef TAIL_add_char
+#undef TAIL_unterminated_string
     p++;
     return p;
 }
@@ -1431,6 +1455,7 @@ static int parse_include(TCCState *s1, int do_next, int test)
     return 1;
 }
 
+#define TAIL_c_number do { tok = TOK_CLLONG; /* type intmax_t */ tokc.i = c; } while (0)
 /* eval an expression for #if/#elif */
 static int expr_preprocess(TCCState *s1)
 {
@@ -1470,7 +1495,7 @@ static int expr_preprocess(TCCState *s1)
                 if (tok != ')')
                     expect("')'");
             }
-            goto c_number;
+            TAIL_c_number;
         } else if (tok == TOK___HAS_INCLUDE ||
                    tok == TOK___HAS_INCLUDE_NEXT) {
             t = tok;
@@ -1480,13 +1505,11 @@ static int expr_preprocess(TCCState *s1)
             c = parse_include(s1, t - TOK___HAS_INCLUDE, 1);
             if (tok != ')')
                 expect("')'");
-            goto c_number;
+            TAIL_c_number;
         } else {
             /* if undefined macro, replace with zero */
             c = 0;
-        c_number:
-            tok = TOK_CLLONG; /* type intmax_t */
-            tokc.i = c;
+            TAIL_c_number;
         }
         tok_str_add_tok(str);
     }
@@ -1515,6 +1538,8 @@ ST_FUNC void pp_error(CString *cs)
         cstr_printf(cs, " %s", get_tok_str(tok, &tokc));
 }
 
+#define TAIL_bad_list tcc_error("bad macro parameter list")
+#define TAIL_bad_twosharp tcc_error("'##' cannot appear at either end of macro")
 /* parse after #define */
 ST_FUNC void parse_define(void)
 {
@@ -1553,15 +1578,14 @@ ST_FUNC void parse_define(void)
                 next_nomacro();
             }
             if (varg < TOK_IDENT)
-        bad_list:
-                tcc_error("bad macro parameter list");
+                TAIL_bad_list;
             s = sym_push2(&define_stack, varg | SYM_FIELD, is_vaargs, 0);
             *ps = s;
             ps = &s->next;
             if (tok == ')')
                 break;
             if (tok != ',' || is_vaargs)
-                goto bad_list;
+                TAIL_bad_list;
             next_nomacro();
         }
         parse_flags |= PARSE_FLAG_SPACES;
@@ -1584,7 +1608,7 @@ ST_FUNC void parse_define(void)
         } else {
             if (TOK_TWOSHARPS == tok) {
                 if (0 == t0)
-                    goto bad_twosharp;
+                    TAIL_bad_twosharp;
                 tok = TOK_PPJOIN;
                 t |= MACRO_JOIN;
             }
@@ -1596,8 +1620,7 @@ ST_FUNC void parse_define(void)
     parse_flags = saved_parse_flags;
     tok_str_add(&str, 0);
     if (t0 == TOK_PPJOIN)
-bad_twosharp:
-        tcc_error("'##' cannot appear at either end of macro");
+        TAIL_bad_twosharp;
     define_push(v, t, str.str, first);
     //tok_print(str.str, "#define (%d) %s %d:", t | is_vaargs * 4, get_tok_str(v, 0));
 }
@@ -1651,6 +1674,7 @@ static CachedInclude *search_cached_include(TCCState *s1, const char *filename, 
     return e;
 }
 
+#define TAIL_stk_error tcc_error("out of pack stack")
 static int pragma_parse(TCCState *s1)
 {
     next_nomacro();
@@ -1705,8 +1729,7 @@ static int pragma_parse(TCCState *s1)
         if (tok == TOK_ASM_pop) {
             next();
             if (s1->pack_stack_ptr <= s1->pack_stack) {
-            stk_error:
-                tcc_error("out of pack stack");
+                TAIL_stk_error;
             }
             s1->pack_stack_ptr--;
         } else {
@@ -1715,7 +1738,7 @@ static int pragma_parse(TCCState *s1)
                 if (tok == TOK_ASM_push) {
                     next();
                     if (s1->pack_stack_ptr >= s1->pack_stack + PACK_STACK_SIZE - 1)
-                        goto stk_error;
+                        TAIL_stk_error;
                     val = *s1->pack_stack_ptr++;
                     if (tok != ',')
                         goto pack_set;
@@ -1788,6 +1811,7 @@ ST_FUNC void tccpp_putfile(const char *filename)
     tcc_debug_newfile(tcc_state);
 }
 
+#define TAIL_line_err tcc_error("wrong #line format")
 /* is_bof is true if first non space token at beginning of file */
 ST_FUNC void preprocess(int is_bof)
 {
@@ -1911,8 +1935,7 @@ ST_FUNC void preprocess(int is_bof)
         parse_flags &= ~PARSE_FLAG_TOK_NUM;
         next();
         if (tok != TOK_PPNUM) {
-    _line_err:
-            tcc_error("wrong #line format");
+            TAIL_line_err;
         }
         c = 1;
         goto _line_num;
@@ -1923,14 +1946,14 @@ ST_FUNC void preprocess(int is_bof)
     _line_num:
         for (n = 0, q = tokc.str.data; *q; ++q) {
             if (!isnum(*q))
-                goto _line_err;
+                TAIL_line_err;
             n = n * 10 + *q - '0';
         }
         parse_flags &= ~PARSE_FLAG_TOK_STR; /* don't parse escape sequences */
         next();
         if (tok != TOK_LINEFEED) {
             if (tok != TOK_PPSTR || tokc.str.data[0] != '"')
-                goto _line_err;
+                TAIL_line_err;
             tokc.str.data[tokc.str.size - 2] = 0;
             tccpp_putfile(tokc.str.data + 1);
             next();
@@ -2032,13 +2055,14 @@ static void parse_escape_string(CString *outstr, const uint8_t *buf, int is_long
                         c = c - '0';
                     else if (i >= 0)
                         expect("more hex digits in universal-character-name");
-                    else
-                        goto add_hex_or_ucn;
+                    else {
+                        c = n; /* was: goto add_hex_or_ucn */
+                        goto add_char_nonext;
+                    }
                     n = (unsigned) n * 16 + c;
                     p++;
                 } while (--i);
 		if (is_long) {
-    add_hex_or_ucn:
                     c = n;
 		    goto add_char_nonext;
 		}
@@ -2246,6 +2270,8 @@ static void parse_number(const char *p)
     char *q;
     unsigned int bn[BN_SIZE];
     long double d;
+    int frac_only;
+#define TAIL_num_too_long tcc_error("number too long")
 
     /* number */
     q = token_buf;
@@ -2254,8 +2280,9 @@ static void parse_number(const char *p)
     ch = *p++;
     *q++ = t;
     b = 10;
+    frac_only = 0;
     if (t == '.') {
-        goto float_frac_parse;
+        frac_only = 1; /* was: goto float_frac_parse */
     } else if (t == '0') {
         if (ch == 'x' || ch == 'X') {
             q--;
@@ -2269,7 +2296,7 @@ static void parse_number(const char *p)
     }
     /* parse all digits. cannot check octal numbers at this stage
        because of floating point constants */
-    while (1) {
+    while (!frac_only) {
         if (ch >= 'a' && ch <= 'f')
             t = ch - 'a' + 10;
         else if (ch >= 'A' && ch <= 'F')
@@ -2281,13 +2308,12 @@ static void parse_number(const char *p)
         if (t >= b)
             break;
         if (q >= token_buf + STRING_MAX_SIZE) {
-        num_too_long:
-            tcc_error("number too long");
+            TAIL_num_too_long;
         }
         *q++ = ch;
         ch = *p++;
     }
-    if (ch == '.' ||
+    if (frac_only || ch == '.' ||
         ((ch == 'e' || ch == 'E') && b == 10) ||
         ((ch == 'p' || ch == 'P') && (b == 16 || b == 2))) {
         if (b != 10) {
@@ -2381,27 +2407,28 @@ static void parse_number(const char *p)
             }
         } else {
             /* decimal floats */
-            if (ch == '.') {
-                if (q >= token_buf + STRING_MAX_SIZE)
-                    goto num_too_long;
-                *q++ = ch;
-                ch = *p++;
-            float_frac_parse:
+            if (frac_only || ch == '.') {
+                if (!frac_only) {
+                    if (q >= token_buf + STRING_MAX_SIZE)
+                        TAIL_num_too_long;
+                    *q++ = ch;
+                    ch = *p++;
+                }
                 while (ch >= '0' && ch <= '9') {
                     if (q >= token_buf + STRING_MAX_SIZE)
-                        goto num_too_long;
+                        TAIL_num_too_long;
                     *q++ = ch;
                     ch = *p++;
                 }
             }
             if (ch == 'e' || ch == 'E') {
                 if (q >= token_buf + STRING_MAX_SIZE)
-                    goto num_too_long;
+                    TAIL_num_too_long;
                 *q++ = ch;
                 ch = *p++;
                 if (ch == '-' || ch == '+') {
                     if (q >= token_buf + STRING_MAX_SIZE)
-                        goto num_too_long;
+                        TAIL_num_too_long;
                     *q++ = ch;
                     ch = *p++;
                 }
@@ -2409,7 +2436,7 @@ static void parse_number(const char *p)
                     expect("exponent digits");
                 while (ch >= '0' && ch <= '9') {
                     if (q >= token_buf + STRING_MAX_SIZE)
-                        goto num_too_long;
+                        TAIL_num_too_long;
                     *q++ = ch;
                     ch = *p++;
                 }
@@ -2981,6 +3008,21 @@ static int macro_subst(
     const int *macro_str
     );
 
+/* was: label 'add_var' inside an else-branch, entered by goto */
+#define TAIL_add_var do { \
+		    if (!s->e) { \
+			/* Expand arguments tokens and store them.  In most \
+			   cases we could also re-expand each argument if \
+			   used multiple times, but not if the argument \
+			   contains the __COUNTER__ macro.  */ \
+			TokenString str2; \
+			tok_str_new(&str2); \
+			macro_subst(&str2, nested_list, st); \
+			tok_str_add(&str2, TOK_EOF); \
+			s->e = str2.str; \
+		    } \
+		    st = s->e; \
+                } while (0)
 /* substitute arguments in replacement lists in macro_str by the values in
    args (field d) and return allocated string */
 static int *macro_arg_subst(Sym **nested_list, const int *macro_str, Sym *args)
@@ -3063,26 +3105,14 @@ static int *macro_arg_subst(Sym **nested_list, const int *macro_str, Sym *args)
                             str.len++;
                             if (c == ' ')
                                 str.str[str.len++] = c;
-                            goto add_var;
+                            TAIL_add_var;
                         }
                     } else {
                         if (*st == TOK_EOF)
                             tok_str_add(&str, TOK_PLCHLDR);
                     }
                 } else {
-            add_var:
-		    if (!s->e) {
-			/* Expand arguments tokens and store them.  In most
-			   cases we could also re-expand each argument if
-			   used multiple times, but not if the argument
-			   contains the __COUNTER__ macro.  */
-			TokenString str2;
-			tok_str_new(&str2);
-			macro_subst(&str2, nested_list, st);
-			tok_str_add(&str2, TOK_EOF);
-			s->e = str2.str;
-		    }
-		    st = s->e;
+                    TAIL_add_var;
                 }
                 while (*st != TOK_EOF) {
                     TOK_GET(&t2, &st, &cval);
@@ -3363,17 +3393,24 @@ static int macro_subst_tok(
     } else {
         CValue cval;
         char buf[32], *cstrval = buf;
+/* was: labels 'add_cstr'/'add_cstr1' inside the last else-if branch */
+#define TAIL_add_cstr1 do { \
+            cval.str.size = strlen(cstrval) + 1; \
+            cval.str.data = cstrval; \
+            tok_str_add2_spc(tok_str, t, &cval); \
+        } while (0)
 
         /* special macros */
         if (v == TOK___LINE__ || v == TOK___COUNTER__) {
             t = v == TOK___LINE__ ? file->line_num : pp_counter++;
             snprintf(buf, sizeof(buf), "%d", t);
             t = TOK_PPNUM;
-            goto add_cstr1;
+            TAIL_add_cstr1;
 
         } else if (v == TOK___FILE__) {
             cstrval = file->filename;
-            goto add_cstr;
+            t = TOK_STR;
+            TAIL_add_cstr1;
 
         } else if (v == TOK___DATE__ || v == TOK___TIME__) {
             time_t ti;
@@ -3391,12 +3428,8 @@ static int macro_subst_tok(
                 snprintf(buf, sizeof(buf), "%02d:%02d:%02d",
                     tm->tm_hour, tm->tm_min, tm->tm_sec);
             }
-        add_cstr:
             t = TOK_STR;
-        add_cstr1:
-            cval.str.size = strlen(cstrval) + 1;
-            cval.str.data = cstrval;
-            tok_str_add2_spc(tok_str, t, &cval);
+            TAIL_add_cstr1;
         }
         return 0;
     }
@@ -3421,19 +3454,31 @@ static int macro_subst(
     PP_PRINT(("+expand:", 0, macro_str));
 #endif
 
+/* was: label 'no_subst' inside the else-branch */
+#define TAIL_no_subst do { \
+            tok_str_add2_spc(tok_str, t, &cval); \
+            if (nosubst && t != '(') \
+                nosubst = 0; \
+            /* GCC supports 'defined' as result of a macro substitution */ \
+            if (t == TOK_DEFINED && pp_expr) \
+                nosubst = 1; \
+        } while (0)
     while (1) {
         TOK_GET(&t, &macro_str, &cval);
         if (t == 0 || t == TOK_EOF)
             break;
         if (t >= TOK_IDENT) {
             s = define_find(t);
-            if (s == NULL || nosubst)
-                goto no_subst;
+            if (s == NULL || nosubst) {
+                TAIL_no_subst;
+                continue;
+            }
             /* if nested substitution, do nothing */
             if (sym_find2(*nested_list, t)) {
                 /* and mark so it doesn't get subst'd again */
                 t |= SYM_FIELD;
-                goto no_subst;
+                TAIL_no_subst;
+                continue;
             }
             str = tok_str_alloc();
             str->str = (int*)macro_str; /* setup stream for possible arguments */
@@ -3449,13 +3494,7 @@ static int macro_subst(
             if (parse_flags & PARSE_FLAG_SPACES)
                 tok_str->need_spc |= 1;
         } else {
-    no_subst:
-            tok_str_add2_spc(tok_str, t, &cval);
-            if (nosubst && t != '(')
-                nosubst = 0;
-            /* GCC supports 'defined' as result of a macro substitution */
-            if (t == TOK_DEFINED && pp_expr)
-                nosubst = 1;
+            TAIL_no_subst;
         }
     }
 
@@ -3470,14 +3509,16 @@ static int macro_subst(
 ST_FUNC void next(void)
 {
     int t;
+    /* structured: was 'redo' label inside the while body, entered by
+       goto from below the loop; now an outer loop + continue */
+  for (;;) {
     while (macro_ptr) {
-redo:
         t = *macro_ptr;
         if (TOK_HAS_VALUE(t)) {
             tok_get(&tok, &macro_ptr, &tokc);
             if (t == TOK_LINENUM) {
                 file->line_num = tokc.i;
-                goto redo;
+                continue; /* was: goto redo (macro_ptr is non-NULL) */
             }
             goto convert;
         } else if (t == 0) {
@@ -3508,10 +3549,12 @@ redo:
             macro_subst_tok(&tokstr_buf, &nested_list, s);
             tok_str_add(&tokstr_buf, 0);
             begin_macro(&tokstr_buf, 0);
-            goto redo;
+            continue; /* was: goto redo (macro_ptr is now non-NULL) */
         }
         return;
     }
+    break;
+  }
 
 convert:
     /* convert preprocessor tokens into C tokens */
