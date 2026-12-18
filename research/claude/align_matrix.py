@@ -70,8 +70,8 @@ case("packed_field_read", "struct __attribute__((packed)) P{char c; int i;}; int
 case("union_char_arr_to_int", "union U{char c[8]; i64 l;}; int f(void){ static union U u={{1,0,0,0,2,0,0,0}}; int *p=(int*)u.c; return *p; }", "err")
 case("union_char_arr_deref", "union U{char c[8]; i64 l;}; int f(void){ static union U u={{1,0,0,0,2,0,0,0}}; return *(int*)u.c; }", path="slow")
 case("struct_buf_member", "struct S{int n; char buf[12];}; int f(void){ static struct S s={1,{7,0,0,0}}; int *p=(int*)s.buf; return *p; }", "err")
-case("aligned_char_buf", "int f(void){ static char b[16] __attribute__((aligned(8)))={7,0,0,0}; int *p=(int*)b; return *p; }", path="fast")
-case("alignas_char_buf", "int f(void){ static _Alignas(8) char b[16]={7,0,0,0}; int *p=(int*)b; return *p; }", path="fast")
+case("aligned_char_buf", "int f(void){ static char b[16] __attribute__((aligned(8)))={7,0,0,0}; int *p=(int*)b; return *p; }", "err")  # decay -> element A=1 (model v2)
+case("alignas_char_buf", "int f(void){ static _Alignas(8) char b[16]={7,0,0,0}; int *p=(int*)b; return *p; }", "err")  # decay -> element A=1 (model v2)
 case("string_literal_to_int", "int f(void){ int *p=(int*)\"abcd\"; return *p & 0xff; }", "err")
 
 # --- integers, NULL, function pointers ----------------------------------------
@@ -85,7 +85,7 @@ case("ternary_with_char", "int f(void){ static int a=1; static char b[4]; int c=
 case("ternary_with_null", "int f(void){ static int a=1; int c=1; int *p = c ? (void*)&a : 0; return *p; }", path="fast")
 
 # --- malloc -----------------------------------------------------------------------
-case("aligned_int_var_to_i64", "i64 f(void){ static int a[4] __attribute__((aligned(8)))={1,2,3,4}; i64 *q=(i64*)(void*)a; return *q; }", main="return (int)(f()>>32);")
+case("aligned_int_var_to_i64", "i64 f(void){ static int a[4] __attribute__((aligned(8)))={1,2,3,4}; i64 *q=(i64*)(void*)a; return *q; }", "err")  # decay -> element A=4 < 8 (model v2)
 case("malloc_int", "int f(void){ int *p=malloc(16); *p=11; int r=*p; free(p); return r; }", path="fast", astir_run=False)
 case("malloc_i64", "int f(void){ i64 *p=malloc(16); *p=12; int r=(int)*p; free(p); return r; }", path="fast", astir_run=False)
 case("malloc_ptrptr", "int f(void){ int **pp=malloc(16); static int x=13; *pp=&x; int r=**pp; free(pp); return r; }", path="fast", astir_run=False)
