@@ -7801,23 +7801,49 @@ static int decl_designator(init_params *p, CType *type, unsigned long c,
     Sym *s, *f;
     int index, index_last, align, l, nb_elems, elem_size, chain = 0;
     unsigned long corig = c;
+    int gnu_field = 0; /* was: goto struct_field into the loop body */
+/* was: label 'no_designator' inside the else-branch below */
+#define TAIL_no_designator do { \
+        if (type->t & VT_ARRAY) { \
+	    index = (*cur_field)->c; \
+            s = type->ref; \
+            decl_design_flex(p, s, index); \
+            if (index >= s->c) \
+                tcc_error("too many initializers"); \
+            type = pointed_type(type); \
+            elem_size = type_size(type, &align); \
+            c += index * elem_size; \
+        } else { \
+            f = *cur_field; \
+	    /* Skip bitfield padding. Also with size 32 and 64. */ \
+	    while (f && (f->v & SYM_FIRST_ANOM) && \
+		   is_integer_btype(f->type.t & VT_BTYPE)) \
+	        *cur_field = f = f->next; \
+            if (!f) \
+                tcc_error("too many initializers"); \
+	    type = &f->type; \
+            c += f->c; \
+        } \
+    } while (0)
 
     elem_size = 0;
     nb_elems = 1;
 
-    if (flags & DIF_HAVE_ELEM)
-        goto no_designator;
+    if (flags & DIF_HAVE_ELEM) {
+        TAIL_no_designator; /* was: goto no_designator */
+    } else {
 
     if (gnu_ext && tok >= TOK_UIDENT) {
         l = tok, next();
         if (tok == ':')
-            goto struct_field;
-        unget_tok(l);
+            gnu_field = 1;
+        else
+            unget_tok(l);
     }
 
     /* NOTE: we only support ranges for last designator */
-    while (nb_elems == 1 && (tok == '[' || tok == '.')) {
-        if (tok == '[') {
+    while (gnu_field || (nb_elems == 1 && (tok == '[' || tok == '.'))) {
+        if (!gnu_field && tok == '[') {
             if (!(type->t & VT_ARRAY))
                 expect("array type");
             next();
@@ -7839,9 +7865,11 @@ static int decl_designator(init_params *p, CType *type, unsigned long c,
             nb_elems = index_last - index + 1;
         } else {
             int cumofs;
-            next();
-            l = tok;
-        struct_field:
+            if (!gnu_field) {
+                next();
+                l = tok;
+            }
+            gnu_field = 0;
             next();
 	    f = find_field(type, l, &cumofs);
             if (cur_field)
@@ -7873,28 +7901,10 @@ static int decl_designator(init_params *p, CType *type, unsigned long c,
 	    expect("=");
         }
     } else {
-    no_designator:
-        if (type->t & VT_ARRAY) {
-	    index = (*cur_field)->c;
-            s = type->ref;
-            decl_design_flex(p, s, index);
-            if (index >= s->c)
-                tcc_error("too many initializers");
-            type = pointed_type(type);
-            elem_size = type_size(type, &align);
-            c += index * elem_size;
-        } else {
-            f = *cur_field;
-	    /* Skip bitfield padding. Also with size 32 and 64. */
-	    while (f && (f->v & SYM_FIRST_ANOM) &&
-		   is_integer_btype(f->type.t & VT_BTYPE))
-	        *cur_field = f = f->next;
-            if (!f)
-                tcc_error("too many initializers");
-	    type = &f->type;
-            c += f->c;
-        }
+        TAIL_no_designator;
     }
+    } /* end of !DIF_HAVE_ELEM */
+#undef TAIL_no_designator
 
     if (!elem_size) /* for structs */
         elem_size = type_size(type, &align);
@@ -8160,6 +8170,84 @@ static void init_putv(init_params *p, CType *type, unsigned long c)
    size only evaluation is wanted (only for arrays). */
 static void decl_initializer(init_params *p, CType *type, unsigned long c, int flags)
 {
+/* was: labels 'do_init_array'/'do_init_list' inside the array else-branch */
+#define TAIL_init_list do { \
+            /* zero memory once in advance */ \
+            if (!(flags & (DIF_CLEAR | DIF_SIZE_ONLY | DIF_DIRTY))) { \
+                init_putz(p, c, n*size1); \
+                flags |= DIF_CLEAR; \
+            } \
+ \
+	    len = 0; \
+            /* GNU extension: if the initializer is empty for a flex array, \
+               it's size is zero.  We won't enter the loop, so set the size \
+               now.  */ \
+            decl_design_flex(p, s, len - 1); \
+	    while (tok != '}' || (flags & DIF_HAVE_ELEM)) { \
+		len = decl_designator(p, type, c, &f, flags, len); \
+		flags &= ~DIF_HAVE_ELEM; \
+		if (type->t & VT_ARRAY) { \
+		    ++indexsym.c; \
+		    /* special test for multi dimensional arrays (may not \
+		       be strictly correct if designators are used at the \
+		       same time) */ \
+		    if (no_oblock && len >= n*size1) \
+		        break; \
+		} else { \
+		    if (s->type.t == VT_UNION) \
+		        f = NULL; \
+		    else \
+		        f = f->next; \
+		    if (no_oblock && f == NULL) \
+		        break; \
+		} \
+ \
+		if (tok == '}') \
+		    break; \
+		skip(','); \
+		if (no_oblock && (tok == '[' || tok == '.')) { \
+		    /* designator for an enclosing container */ \
+		    unget_tok(','); \
+		    break; \
+		} \
+	    } \
+ \
+    } while (0)
+/* was: label 'one_elem' on the last if/else of the chain */
+#define TAIL_one_elem do { \
+if ((flags & DIF_SIZE_ONLY)) { \
+	/* If we supported only ISO C we wouldn't have to accept calling \
+	   this on anything than an array if DIF_SIZE_ONLY (and even then \
+	   only on the outermost level, so no recursion would be needed), \
+	   because initializing a flex array member isn't supported. \
+	   But GNU C supports it, so we need to recurse even into \
+	   subfields of structs and arrays when DIF_SIZE_ONLY is set.  */ \
+        /* just skip expression */ \
+        if (flags & DIF_HAVE_ELEM) \
+            vpop(); \
+        else \
+            skip_or_save_block(NULL); \
+ \
+    } else { \
+	if (!(flags & DIF_HAVE_ELEM)) { \
+	    /* This should happen only when we haven't parsed \
+	       the init element above for fear of committing a \
+	       string constant to memory too early.  */ \
+	    if (tok != TOK_STR && tok != TOK_LSTR) \
+	      expect("string constant"); \
+	    parse_init_elem(!p->sec ? EXPR_ANY : EXPR_CONST); \
+	} \
+        if (!p->sec && (flags & DIF_CLEAR) /* container was already zero'd */ \
+            && (vtop->r & (VT_VALMASK | VT_LVAL | VT_SYM)) == VT_CONST \
+            && vtop->c.i == 0 \
+            && btype_size(type->t & VT_BTYPE) /* not for fp constants */ \
+            ) \
+            vpop(); \
+        else \
+            init_putv(p, type, c); \
+    } \
+    } while (0)
+    int do_list = 1;
     int len, n, no_oblock, i;
     int size1, align1;
     Sym *s, *f;
@@ -8233,9 +8321,9 @@ static void decl_initializer(init_params *p, CType *type, unsigned long c, int f
                 unget_tok(size1 == 1 ? TOK_STR : TOK_LSTR);
                 tokc.str.size = initstr.size;
                 tokc.str.data = initstr.data;
-                goto do_init_array;
-            }
-
+                /* was: goto do_init_array (do_list stays 1) */
+            } else {
+            do_list = 0;
             decl_design_flex(p, s, len);
             if (!(flags & DIF_SIZE_ONLY)) {
                 int nb = n, ch;
@@ -8273,52 +8361,12 @@ static void decl_initializer(init_params *p, CType *type, unsigned long c, int f
             }
             if (tok == ',' && !no_oblock) /* static const char s[] = { "123", }; */
                 next();
-        } else {
-
-          do_init_array:
+            } /* end of lone string literal */
+        }
+        if (do_list) {
 	    indexsym.c = 0;
 	    f = &indexsym;
-
-          do_init_list:
-            /* zero memory once in advance */
-            if (!(flags & (DIF_CLEAR | DIF_SIZE_ONLY | DIF_DIRTY))) {
-                init_putz(p, c, n*size1);
-                flags |= DIF_CLEAR;
-            }
-
-	    len = 0;
-            /* GNU extension: if the initializer is empty for a flex array,
-               it's size is zero.  We won't enter the loop, so set the size
-               now.  */
-            decl_design_flex(p, s, len - 1);
-	    while (tok != '}' || (flags & DIF_HAVE_ELEM)) {
-		len = decl_designator(p, type, c, &f, flags, len);
-		flags &= ~DIF_HAVE_ELEM;
-		if (type->t & VT_ARRAY) {
-		    ++indexsym.c;
-		    /* special test for multi dimensional arrays (may not
-		       be strictly correct if designators are used at the
-		       same time) */
-		    if (no_oblock && len >= n*size1)
-		        break;
-		} else {
-		    if (s->type.t == VT_UNION)
-		        f = NULL;
-		    else
-		        f = f->next;
-		    if (no_oblock && f == NULL)
-		        break;
-		}
-
-		if (tok == '}')
-		    break;
-		skip(',');
-		if (no_oblock && (tok == '[' || tok == '.')) {
-		    /* designator for an enclosing container */
-		    unget_tok(',');
-		    break;
-		}
-	    }
+            TAIL_init_list;
         }
         if (!no_oblock)
             skip('}');
@@ -8328,7 +8376,7 @@ static void decl_initializer(init_params *p, CType *type, unsigned long c, int f
            The source type might have VT_CONSTANT set, which is
            of course assignable to non-const elements.  */
             && is_compatible_unqualified_types(type, &vtop->type)) {
-        goto one_elem;
+        TAIL_one_elem; /* was: goto one_elem */
 
     } else if ((type->t & VT_BTYPE) == VT_STRUCT) {
         no_oblock = 1;
@@ -8340,7 +8388,9 @@ static void decl_initializer(init_params *p, CType *type, unsigned long c, int f
         f = s->next;
         n = s->c;
         size1 = 1;
-	goto do_init_list;
+        TAIL_init_list; /* was: goto do_init_list */
+        if (!no_oblock)
+            skip('}');
 
     } else if (tok == '{') {
         if (flags & DIF_HAVE_ELEM)
@@ -8349,37 +8399,11 @@ static void decl_initializer(init_params *p, CType *type, unsigned long c, int f
         decl_initializer(p, type, c, flags & ~DIF_HAVE_ELEM);
         skip('}');
 
-    } else one_elem: if ((flags & DIF_SIZE_ONLY)) {
-	/* If we supported only ISO C we wouldn't have to accept calling
-	   this on anything than an array if DIF_SIZE_ONLY (and even then
-	   only on the outermost level, so no recursion would be needed),
-	   because initializing a flex array member isn't supported.
-	   But GNU C supports it, so we need to recurse even into
-	   subfields of structs and arrays when DIF_SIZE_ONLY is set.  */
-        /* just skip expression */
-        if (flags & DIF_HAVE_ELEM)
-            vpop();
-        else
-            skip_or_save_block(NULL);
-
     } else {
-	if (!(flags & DIF_HAVE_ELEM)) {
-	    /* This should happen only when we haven't parsed
-	       the init element above for fear of committing a
-	       string constant to memory too early.  */
-	    if (tok != TOK_STR && tok != TOK_LSTR)
-	      expect("string constant");
-	    parse_init_elem(!p->sec ? EXPR_ANY : EXPR_CONST);
-	}
-        if (!p->sec && (flags & DIF_CLEAR) /* container was already zero'd */
-            && (vtop->r & (VT_VALMASK | VT_LVAL | VT_SYM)) == VT_CONST
-            && vtop->c.i == 0
-            && btype_size(type->t & VT_BTYPE) /* not for fp constants */
-            )
-            vpop();
-        else
-            init_putv(p, type, c);
+        TAIL_one_elem;
     }
+#undef TAIL_one_elem
+#undef TAIL_init_list
 }
 
 /* parse an initializer for type 't' if 'has_init' is non zero, and
@@ -8403,6 +8427,15 @@ static void decl_initializer_alloc(CType *type, AttributeDef *ad, int r,
     int bcheck = tcc_state->do_bounds_check && !NODATA_WANTED;
 #endif
     init_params p = {0};
+/* was: label 'do_init' inside the last else-if branch */
+#define TAIL_do_init do { \
+        p.sec = sec; \
+        decl_initializer(&p, type, addr, DIF_FIRST); \
+        /* patch flexible array member size back to -1, */ \
+        /* for possible subsequent similar declarations */ \
+        if (flexible_array) \
+            flexible_array->type.ref->c = -1; \
+    } while (0)
 
     if (scope == VT_CONST) {
         /* see if a global symbol was already defined */
@@ -8456,7 +8489,7 @@ static void decl_initializer_alloc(CType *type, AttributeDef *ad, int r,
     if (size < 0) {
         /* If unknown size, do a dry-run 1st pass */
         if (!has_init)
-            goto err_size;
+            tcc_error("unknown type size"); /* was: goto err_size */
         if (has_init == 2) {
             /* only get strings */
             init_str = tok_str_alloc();
@@ -8480,7 +8513,6 @@ static void decl_initializer_alloc(CType *type, AttributeDef *ad, int r,
         /* if still unknown size, error */
         size = type_size(type, &align);
         if (size < 0)
-    err_size:
             tcc_error("unknown type size");
 
         /* If there's a flex member and it was used in the initializer
@@ -8580,7 +8612,8 @@ static void decl_initializer_alloc(CType *type, AttributeDef *ad, int r,
                 /* a hack for linux kernels: symbol was already declared
                    previously without 'has_init' on a new section */
                 addr = elfsym(sym)->st_value;
-                goto do_init;
+                TAIL_do_init; /* was: goto do_init */
+                goto no_alloc;
             }
         }
 
@@ -8654,14 +8687,9 @@ static void decl_initializer_alloc(CType *type, AttributeDef *ad, int r,
         cur_scope->vla.loc = addr;
         cur_scope->vla.num++;
     } else if (has_init) {
- do_init:
-        p.sec = sec;
-        decl_initializer(&p, type, addr, DIF_FIRST);
-        /* patch flexible array member size back to -1, */
-        /* for possible subsequent similar declarations */
-        if (flexible_array)
-            flexible_array->type.ref->c = -1;
+        TAIL_do_init;
     }
+#undef TAIL_do_init
 
  no_alloc:
     /* restore parse state if needed */
