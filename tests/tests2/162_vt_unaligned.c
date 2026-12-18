@@ -2,11 +2,17 @@
 #include <stddef.h>
 #include <stdalign.h>
 
+#ifdef __TINYC__
+typedef int int_u __attribute__((packed));
+typedef long long ll_u __attribute__((packed));
+typedef double dbl_u __attribute__((packed));
+typedef float flt_u __attribute__((packed));
+#else
 typedef int __attribute__((aligned(1))) int_u;
-typedef int __attribute__((aligned(2))) int_a2;
-typedef long long __attribute__((aligned(4))) ll_a4;
+typedef long long __attribute__((aligned(1))) ll_u;
 typedef double __attribute__((aligned(1))) dbl_u;
 typedef float __attribute__((aligned(1))) flt_u;
+#endif
 
 #pragma pack(push, 1)
 struct P1 {
@@ -83,9 +89,9 @@ int main(void)
     for (i = 0; i < 16; i++)
         raw[i] = 0;
 
-    printf("align: %d %d %d %d %d %d %d %d %d\n",
-           (int)alignof(int), (int)_Alignof(int_u), (int)_Alignof(int_a2),
-           (int)_Alignof(ll_a4), (int)_Alignof(struct P1), (int)_Alignof(struct P2),
+    printf("align: %d %d %d %d %d %d %d %d\n",
+           (int)alignof(int), (int)_Alignof(int_u), (int)_Alignof(ll_u),
+           (int)_Alignof(struct P1), (int)_Alignof(struct P2),
            (int)_Alignof(struct P4), (int)__alignof__(p2.u16), (int)__alignof__(p2.b));
 
     /* pack(1) -> int_u *, dbl_u *, flt_u *, array decay, void *, compound ops */
@@ -109,20 +115,20 @@ int main(void)
                sum_u(pa, 3), (vp == (void *)&p1.b), *fn);
     }
 
-    /* pack(2) -> unsigned short * NOT tainted, int -> int_a2 * / int_u * */
+    /* pack(2) -> unsigned short * NOT tainted, int -> int_u * / __unaligned */
     {
         unsigned short *pu16 = &p2.u16;
-        int_a2 *p2b = &p2.b;
+        int_u *p2b = &p2.b;
         int_u *p2u = &p2.b;
         *pu16 += 100;
         *p2b = -424242;
         printf("p2: %c %u %d %d %lld\n", p2.a, (unsigned)*pu16, *p2b, *p2u, p2.c);
     }
 
-    /* pack(4) -> int * NOT tainted, long long -> ll_a4 * */
+    /* pack(4) -> int * NOT tainted, long long -> ll_u * */
     {
         int *p4a = &p4.a;
-        ll_a4 *p4b = &p4.b;
+        ll_u *p4b = &p4.b;
         *p4a += 10;
         *p4b = 9876543210123LL;
         printf("p4: %d %lld\n", *p4a, *p4b);
@@ -152,7 +158,7 @@ int main(void)
         int __unaligned *t2 = (p1.a == 'Z') ? &norm : &p1.b;
         struct Inner __unaligned *pin = &o.in;
         struct Inner copy = *pin;
-        __unaligned int_a2 *merged = &p1.b;
+        __unaligned int_u *merged = &p1.b;
         *u += 1;
         copy.x = 111;
         copy.y = 222;

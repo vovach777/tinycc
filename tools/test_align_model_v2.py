@@ -339,12 +339,98 @@ def test_a4_a5_a6_a7(tmp: Path):
     print("PASS test_a4_a5_a6_a7 (ASTIR & PCCIR)")
 
 
+
+def test_typeof_provenance_and_162_negatives(tmp: Path):
+    # 1. Negative compile-error tests migrated from tests/tests2/162_vt_unaligned.c
+    migrated_162_cases = [
+        ("m162_int_a2", "typedef int __attribute__((aligned(2))) int_a2; int main(void){return 0;}"),
+        ("m162_ll_a4", "typedef long long __attribute__((aligned(4))) ll_a4; int main(void){return 0;}"),
+        ("m162_dbl_u", "typedef double __attribute__((aligned(1))) dbl_u; int main(void){return 0;}"),
+        ("m162_flt_u", "typedef float __attribute__((aligned(1))) flt_u; int main(void){return 0;}"),
+    ]
+    for name, code in migrated_162_cases:
+        assert_compile_error(tmp, name, code, "cannot be less than natural alignment")
+
+    # 2. __typeof__ of pointers carrying alignment provenance A (must NOT trigger A1)
+    code = r"""
+    #include <stddef.h>
+    #include <stdalign.h>
+
+    int typeof_void_p(int *p) {
+        __typeof__((void *)p) v = p;
+        int *q = v;
+        return *q;
+    }
+
+    int typeof_static_arr(void) {
+        static int a[4] = { 11, 22, 33, 44 };
+        __typeof__((void *)a) v = a;
+        int *q = v;
+        return *q;
+    }
+
+    int typeof_char_p(int *p) {
+        __typeof__((char *)p) v = (char *)p;
+        int *q = (int *)v;
+        return *q;
+    }
+
+    long long typeof_assume_16(void *raw) {
+        __typeof__(__builtin_assume_aligned(raw, 16)) v = __builtin_assume_aligned(raw, 16);
+        long long *q = v;
+        _Static_assert(_Alignof(v) == _Alignof(void *), "v align must be pointer align");
+        return *q;
+    }
+
+    int typeof_typed_ptrs(int *pi, long long *pl) {
+        __typeof__(pi) vi = pi;
+        __typeof__(pl) vl = pl;
+        __typeof__(&vi) pvi = &vi;
+        int *q = *pvi;
+        return *q + (int)*vl;
+    }
+
+    int main(void) {
+        static int x[2] = { 10, 20 };
+        static long long y[2] = { 30, 40 };
+        if (typeof_void_p(x) != 10) return 1;
+        if (typeof_static_arr() != 11) return 2;
+        if (typeof_char_p(x) != 10) return 3;
+        if (typeof_assume_16((void *)y) != 30) return 4;
+        if (typeof_typed_ptrs(x, y) != 40) return 5;
+        return 42;
+    }
+    """
+    r_a, r_p, elf, pelf = compile_both(tmp, "typeof_prov", code)
+    assert r_a.returncode == 0, f"ASTIR typeof_prov failed:\n{r_a.stderr}"
+    assert r_p.returncode == 0, f"PCCIR typeof_prov failed:\n{r_p.stderr}"
+    apy, ppy, ppy_path = get_py(tmp, "typeof_prov", elf, pelf)
+
+    # Verify fast path (no ldu_i32 on ASTIR or PCCIR, M.i32 on PCCIR)
+    assert "ld_i32" in fn_body(apy, "typeof_void_p") and "ldu_i32" not in fn_body(apy, "typeof_void_p")
+    assert "ld_i32" in fn_body(apy, "typeof_char_p") and "ldu_i32" not in fn_body(apy, "typeof_char_p")
+    assert "M.i32" in fn_body(ppy, "_typeof_void_p") and "ldu_i32" not in fn_body(ppy, "_typeof_void_p")
+    assert "M.i32" in fn_body(ppy, "_typeof_char_p") and "ldu_i32" not in fn_body(ppy, "_typeof_char_p")
+
+    ra, rp = run_both(elf, ppy_path)
+    assert ra.returncode == 42, f"ASTIR typeof_prov rc={ra.returncode}\n{ra.stderr}"
+    assert rp.returncode == 42, f"PCCIR typeof_prov rc={rp.returncode}\n{rp.stderr}"
+
+    # 3. v++ on void* with A=8 still triggers p.4 error
+    assert_compile_error(tmp, "typeof_v_inc_err",
+        "int f(long long *p) { __typeof__((void *)p) v = p; v++; return v != 0; } int main(void){return 0;}",
+        "assignment discards alignment")
+
+    print("PASS test_typeof_provenance_and_162_negatives (ASTIR & PCCIR)")
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix="test_align_v2_") as td:
         tmp = Path(td)
         test_a1_a2_errors(tmp)
         test_a3_addendum_v2(tmp)
         test_a4_a5_a6_a7(tmp)
+        test_typeof_provenance_and_162_negatives(tmp)
     print("ALL test_align_model_v2 PASSED")
 
 

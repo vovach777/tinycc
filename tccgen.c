@@ -5210,8 +5210,12 @@ static int parse_btype(CType *type, AttributeDef *ad, int ignore_label)
                 parse_expr_type(&type1);
                 /* remove all storage modifiers except typedef */
                 type1.t &= ~(VT_STORAGE&~VT_TYPEDEF);
-                if (type1.ref)
-                    sym_to_attr(ad, type1.ref);
+                if (type1.ref) {
+                    if ((type1.t & VT_BTYPE) != VT_PTR)
+                        sym_to_attr(ad, type1.ref);
+                    else
+                        merge_funcattr(&ad->f, &type1.ref->f);
+                }
                 goto basic_type2;
             }
             break;
@@ -5312,7 +5316,10 @@ static int parse_btype(CType *type, AttributeDef *ad, int ignore_label)
             /* remove all storage modifiers except typedef */
             type1.t &= ~(VT_STORAGE&~VT_TYPEDEF);
             if (type1.ref) {
-                sym_to_attr(ad, type1.ref);
+                if ((type1.t & VT_BTYPE) != VT_PTR)
+                    sym_to_attr(ad, type1.ref);
+                else
+                    merge_funcattr(&ad->f, &type1.ref->f);
                 if (type1.t & VT_ARRAY)
                     type1.t |= VT_BT_ARRAY;
             }
