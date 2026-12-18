@@ -54,6 +54,24 @@ static int ar_usage(int ret) {
     return ret;
 }
 
+/* release everything that tcc_tool_ar() may have opened or allocated
+   while creating an archive, and pass the exit code through */
+static int ar_finish(int ret, FILE *fh, FILE *fo, const char *created_file,
+                     const char *tfile, char *anames, int *afpos)
+{
+    if (anames)
+        tcc_free(anames);
+    if (afpos)
+        tcc_free(afpos);
+    if (fh)
+        fclose(fh);
+    if (created_file && ret != 0)
+        remove(created_file);
+    if (fo)
+        fclose(fo), remove(tfile);
+    return ret;
+}
+
 ST_FUNC int tcc_tool_ar(int argc, char **argv)
 {
     static const ArHdr arhdr_init = {
@@ -118,23 +136,25 @@ ST_FUNC int tcc_tool_ar(int argc, char **argv)
         return ar_usage(ret);
 
     if (extract || table) {
-        if ((fh = fopen(argv[i_lib], "rb")) == NULL)
-        {
+        int ar_err = 0;
+        if ((fh = fopen(argv[i_lib], "rb")) == NULL) {
             fprintf(stderr, "tcc: ar: can't open file %s\n", argv[i_lib]);
-            goto finish;
+            ar_err = 1;
+        } else {
+            fread(stmp, 1, 8, fh);
+            if (memcmp(stmp, ARMAG, 8)) {
+                fprintf(stderr, "tcc: ar: not an ar archive %s\n", argv[i_lib]);
+                ar_err = 1;
+            }
         }
-        fread(stmp, 1, 8, fh);
-	if (memcmp(stmp,ARMAG,8))
-	{
-no_ar:
-            fprintf(stderr, "tcc: ar: not an ar archive %s\n", argv[i_lib]);
-            goto finish;
-	}
-	while (fread(&arhdr, 1, sizeof(arhdr), fh) == sizeof(arhdr)) {
+	while (!ar_err && fread(&arhdr, 1, sizeof(arhdr), fh) == sizeof(arhdr)) {
 	    char *p, *e;
 
-	    if (memcmp(arhdr.ar_fmag, ARFMAG, 2))
-		goto no_ar;
+	    if (memcmp(arhdr.ar_fmag, ARFMAG, 2)) {
+                fprintf(stderr, "tcc: ar: not an ar archive %s\n", argv[i_lib]);
+                ar_err = 1;
+		break;
+            }
 	    p = arhdr.ar_name;
 	    for (e = p + sizeof arhdr.ar_name; e > p && e[-1] == ' ';)
 		e--;
@@ -155,7 +175,8 @@ no_ar:
 			fprintf(stderr, "tcc: ar: can't create file %s\n",
 				arhdr.ar_name);
 		        tcc_free(buf);
-			goto finish;
+			ar_err = 1;
+			break;
 		    }
 		    fwrite(buf, fsize, 1, fo);
 		    fclose(fo);
@@ -166,8 +187,8 @@ no_ar:
                 fgetc(fh);
             tcc_free(buf);
 	}
-	ret = 0;
-finish:
+        if (!ar_err)
+            ret = 0;
 	if (fh)
 		fclose(fh);
 	return ret;
@@ -176,7 +197,7 @@ finish:
     if ((fh = fopen(argv[i_lib], "wb")) == NULL)
     {
         fprintf(stderr, "tcc: ar: can't create file %s\n", argv[i_lib]);
-        goto the_end;
+        return ar_finish(ret, fh, fo, created_file, tfile, anames, afpos);
     }
     created_file = argv[i_lib];
 
@@ -184,7 +205,7 @@ finish:
     if ((fo = fopen(tfile, "wb+")) == NULL)
     {
         fprintf(stderr, "tcc: ar: can't create temporary file %s\n", tfile);
-        goto the_end;
+        return ar_finish(ret, fh, fo, created_file, tfile, anames, afpos);
     }
 
     funcmax = 250;
@@ -200,7 +221,7 @@ finish:
         }
         if ((fi = fopen(argv[i_obj], "rb")) == NULL) {
             fprintf(stderr, "tcc: ar: can't open file %s \n", argv[i_obj]);
-            goto the_end;
+            return ar_finish(ret, fh, fo, created_file, tfile, anames, afpos);
         }
         if (verbose)
             printf("a - %s\n", argv[i_obj]);
@@ -217,7 +238,7 @@ finish:
         if (ehdr->e_ident[4] != ELFCLASSW)
         {
             fprintf(stderr, "tcc: ar: Unsupported Elf Class: %s\n", argv[i_obj]);
-            goto the_end;
+            return ar_finish(ret, fh, fo, created_file, tfile, anames, afpos);
         }
 
         shdr = (ElfW(Shdr) *) (buf + ehdr->e_shoff + ehdr->e_shstrndx * ehdr->e_shentsize);
@@ -301,7 +322,7 @@ finish:
     // create an empty archive
     if (!funccnt) {
         ret = 0;
-        goto the_end;
+        return ar_finish(ret, fh, fo, created_file, tfile, anames, afpos);
     }
     sprintf(stmp, "%-10d", (int)(strpos + (funccnt+1) * sizeof(int)) + fpos);
     memcpy(&arhdr.ar_size, stmp, 10);
@@ -322,18 +343,7 @@ finish:
     fwrite(buf, fsize, 1, fh);
     tcc_free(buf);
     ret = 0;
-the_end:
-    if (anames)
-        tcc_free(anames);
-    if (afpos)
-        tcc_free(afpos);
-    if (fh)
-        fclose(fh);
-    if (created_file && ret != 0)
-        remove(created_file);
-    if (fo)
-        fclose(fo), remove(tfile);
-    return ret;
+    return ar_finish(ret, fh, fo, created_file, tfile, anames, afpos);
 }
 
 /* -------------------------------------------------------------- */
@@ -363,6 +373,7 @@ the_end:
 ST_FUNC int tcc_tool_impdef(int argc, char **argv)
 {
     int ret, v, i;
+    int usage = 0;
     char infile[260];
     char outfile[260];
 
@@ -386,24 +397,29 @@ ST_FUNC int tcc_tool_impdef(int argc, char **argv)
             if (0 == strcmp(a, "-v")) {
                 v = 1;
             } else if (0 == strcmp(a, "-o")) {
-                if (++i == argc)
-                    goto usage;
+                if (++i == argc) {
+                    usage = 1;
+                    break;
+                }
                 strcpy(outfile, argv[i]);
-            } else
-                goto usage;
+            } else {
+                usage = 1;
+                break;
+            }
         } else if (0 == infile[0])
             strcpy(infile, a);
-        else
-            goto usage;
+        else {
+            usage = 1;
+            break;
+        }
     }
 
-    if (0 == infile[0]) {
-usage:
+    if (usage || 0 == infile[0]) {
         fprintf(stderr,
             "usage: tcc -impdef library.dll [-v] [-o outputfile]\n"
             "create export definition file (.def) from dll\n"
             );
-        goto the_end;
+        return ret;
     }
 
     if (0 == outfile[0]) {
@@ -414,43 +430,44 @@ usage:
         strcpy(q, ".def");
     }
 
-    file = infile;
+    do {
+        file = infile;
 #ifdef _WIN32
-    if (SearchPath(NULL, file, ".dll", sizeof path, path, NULL))
-        file = path;
+        if (SearchPath(NULL, file, ".dll", sizeof path, path, NULL))
+            file = path;
 #endif
-    ret = tcc_get_dllexports(file, &p);
-    if (ret || !p) {
-        fprintf(stderr, "tcc: impdef: %s '%s'\n",
-            ret == -1 ? "can't find file" :
-            ret ==  1 ? "can't read symbols" :
-            ret ==  0 ? "no symbols found in" :
-            "unknown file type", file);
-        ret = 1;
-        goto the_end;
-    }
+        ret = tcc_get_dllexports(file, &p);
+        if (ret || !p) {
+            fprintf(stderr, "tcc: impdef: %s '%s'\n",
+                ret == -1 ? "can't find file" :
+                ret ==  1 ? "can't read symbols" :
+                ret ==  0 ? "no symbols found in" :
+                "unknown file type", file);
+            ret = 1;
+            break;
+        }
 
-    if (v)
-        printf("-> %s\n", file);
+        if (v)
+            printf("-> %s\n", file);
 
-    op = fopen(outfile, "wb");
-    if (NULL == op) {
-        fprintf(stderr, "tcc: impdef: could not create output file: %s\n", outfile);
-        goto the_end;
-    }
+        op = fopen(outfile, "wb");
+        if (NULL == op) {
+            fprintf(stderr, "tcc: impdef: could not create output file: %s\n", outfile);
+            break;
+        }
 
-    fprintf(op, "LIBRARY %s\n\nEXPORTS\n", tcc_basename(file));
-    for (q = p, i = 0; *q; ++i) {
-        fprintf(op, "%s\n", q);
-        q += strlen(q) + 1;
-    }
+        fprintf(op, "LIBRARY %s\n\nEXPORTS\n", tcc_basename(file));
+        for (q = p, i = 0; *q; ++i) {
+            fprintf(op, "%s\n", q);
+            q += strlen(q) + 1;
+        }
 
-    if (v)
-        printf("<- %s (%d symbol%s)\n", outfile, i, &"s"[i<2]);
+        if (v)
+            printf("<- %s (%d symbol%s)\n", outfile, i, &"s"[i<2]);
 
-    ret = 0;
+        ret = 0;
+    } while (0);
 
-the_end:
     if (p)
         tcc_free(p);
     if (fp)
@@ -625,9 +642,9 @@ ST_FUNC int gen_makedeps(TCCState *s1, const char *target, const char *filename)
     for (i = 0; i<s1->nb_target_deps; ++i) {
         for (k = 0; k < i; ++k)
             if (0 == strcmp(s1->target_deps[i], s1->target_deps[k]))
-                goto next;
-        escaped_targets[num_targets++] = escape_target_dep(s1->target_deps[i]);
-    next:;
+                break;
+        if (k == i)
+            escaped_targets[num_targets++] = escape_target_dep(s1->target_deps[i]);
     }
 
     fprintf(depout, "%s:", target);
