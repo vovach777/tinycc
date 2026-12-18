@@ -897,6 +897,7 @@ static void vsetc(CType *type, int r, CValue *vc)
     vtop->r2 = VT_CONST;
     vtop->c = *vc;
     vtop->sym = NULL;
+    vtop->eff_align = 0;
 }
 
 ST_FUNC void vswap(void)
@@ -2970,12 +2971,22 @@ static int ralign_encode(int eff_align, int nat_align)
 {
     if (eff_align <= 0 || eff_align >= nat_align)
         return 0;
+    if (eff_align >= 4)
+        return VT_RALIGN_4;
+    if (eff_align >= 2)
+        return VT_RALIGN_2;
     return VT_RALIGN_1;
 }
 
 static int ralign_merge(int t1, int t2)
 {
-    return (t1 | t2) & VT_RALIGN_MASK;
+    int c1 = VT_RALIGN_CODE(t1);
+    int c2 = VT_RALIGN_CODE(t2);
+    if (!c1)
+        return c2 << VT_RALIGN_SHIFT;
+    if (!c2)
+        return c1 << VT_RALIGN_SHIFT;
+    return ((c1 < c2) ? c1 : c2) << VT_RALIGN_SHIFT;
 }
 
 static int type_ralign(CType *type)
@@ -2983,6 +2994,41 @@ static int type_ralign(CType *type)
     while (type->t & VT_ARRAY_MASK)
         type = pointed_type(type);
     return type->t & VT_RALIGN_MASK;
+}
+
+/* Native alignment of a type without aligned(N) over-alignment or VT_RALIGN poisoning.
+   For struct/union, this is min(s->r, max over fields of type_native_align(&f->type)),
+   so over-aligned structs (e.g. aligned(32)) have native alignment 8 (not 32),
+   while packed structs (e.g. pack(2) with s->r == 2) keep native alignment 2. */
+static int type_native_align(CType *type)
+{
+    CType tmp;
+    int bt, a;
+    while (type->t & VT_ARRAY_MASK)
+        type = pointed_type(type);
+    bt = type->t & VT_BTYPE;
+    if (bt == VT_STRUCT) {
+        Sym *s = type->ref;
+        Sym *f;
+        int max_fa = 1;
+        if (!s)
+            return 1;
+        for (f = s->next; f; f = f->next) {
+            int fa = type_native_align(&f->type);
+            if (fa > max_fa)
+                max_fa = fa;
+        }
+        a = s->r;
+        if (a <= 0)
+            a = 1;
+        return (a < max_fa) ? a : max_fa;
+    }
+    tmp = *type;
+    tmp.t &= ~VT_RALIGN_MASK;
+    a = 1;
+    if (type_size(&tmp, &a) < 0 || a < 1)
+        a = 1;
+    return a;
 }
 
 static void set_type_ralign(CType *type, int ralign_bits);
@@ -3001,9 +3047,9 @@ static int tcc_max_align(void)
 }
 
 /* Effective proven alignment A of any pointer type (void* and typed T*).
-   Poisoned (__unaligned) target ALWAYS has A = 1.
-   Bare void* (pt->ref->a.aligned == 0) has A = 1.
-   Typed T* has max(alignof(T), stored provenance in pt->ref->a.aligned). */
+   Stored provenance in pt->ref->a.aligned is authoritative when non-zero;
+   otherwise falls back to VT_RALIGN_BYTES(target) if poisoned, 1 for void*,
+   or declared type_size alignment of target T. */
 static int ptr_provenance_align(CType *pt)
 {
     CType *target;
@@ -3015,26 +3061,23 @@ static int ptr_provenance_align(CType *pt)
     if (bt == VT_FUNC)
         return tcc_max_align();
     if (bt == VT_VOID) {
-        if (VT_RALIGN_CODE(target->t))
-            return 1;
         if (pt->ref && pt->ref->a.aligned)
             return 1 << (pt->ref->a.aligned - 1);
+        if (VT_RALIGN_CODE(target->t))
+            return VT_RALIGN_BYTES(target->t);
         return 1;
     }
     while (target->t & VT_ARRAY_MASK)
         target = pointed_type(target);
+    if (pt->ref && pt->ref->a.aligned)
+        return 1 << (pt->ref->a.aligned - 1);
     if (VT_RALIGN_CODE(target->t))
-        return 1;
+        return VT_RALIGN_BYTES(target->t);
     a = 1;
     if (type_size(target, &a) < 0)
         a = 1;
     if (a < 1)
         a = 1;
-    if (pt->ref && pt->ref->a.aligned) {
-        int sa = 1 << (pt->ref->a.aligned - 1);
-        if (sa > a)
-            a = sa;
-    }
     return a;
 }
 
@@ -3063,20 +3106,33 @@ static void set_void_ptr_align(CType *pt, int align)
 
 /* Apply proven alignment eff_align onto pointer type pt:
    - void*: store eff_align (up to 16384) in pt->ref->a.aligned
-   - T*: if target is already poisoned (__unaligned), keep poisoned (A=1);
-         else if eff_align < alignof(T), poison target to T __unaligned * (VT_RALIGN_1);
-         else store eff_align (when > alignof(T)) in pt->ref->a.aligned so casts preserve A. */
+   - T*: if target is already poisoned, keep poisoned with residue min(dst_ralign, eff_align);
+         else if eff_align < native_align(T), poison target with 2-bit residue (1/2/4) and store A;
+         else unpoisoned, store eff_align in pt->ref->a.aligned whenever eff_align != decl_align(T). */
 static void set_ptr_effective_align(CType *pt, int eff_align)
 {
     CType *dpt;
-    int dpt_bt, nat_a, dst_poisoned, k;
+    int dpt_bt, nat_a, decl_a, dst_ralign, k;
     if ((pt->t & VT_BTYPE) != VT_PTR || !pt->ref)
         return;
+    if (eff_align < 1)
+        eff_align = 1;
     dpt = pointed_type(pt);
     dpt_bt = dpt->t & VT_BTYPE;
     if (dpt_bt == VT_VOID) {
-        if (!VT_RALIGN_CODE(dpt->t))
+        if (!VT_RALIGN_CODE(dpt->t)) {
             set_void_ptr_align(pt, eff_align);
+        } else {
+            int ra = VT_RALIGN_BYTES(dpt->t);
+            int ea = (eff_align < ra) ? eff_align : ra;
+            int clamped = (ea > 16384) ? 16384 : ea;
+            k = (clamped <= 1) ? 0 : exact_log2p1(clamped);
+            if (pt->ref->a.aligned != k) {
+                Sym *s = sym_push(SYM_FIELD, &pt->ref->type, 0, pt->ref->c);
+                s->a.aligned = k;
+                pt->ref = s;
+            }
+        }
         return;
     }
     if (dpt_bt == VT_FUNC)
@@ -3085,31 +3141,41 @@ static void set_ptr_effective_align(CType *pt, int eff_align)
         CType *elem = dpt;
         while (elem->t & VT_ARRAY_MASK)
             elem = pointed_type(elem);
-        dst_poisoned = (VT_RALIGN_CODE(elem->t) != 0);
-        CType nat_t = *elem;
-        nat_t.t &= ~VT_RALIGN_MASK;
-        nat_a = 1;
-        if (type_size(&nat_t, &nat_a) < 0 || nat_a < 1)
-            nat_a = 1;
+        dst_ralign = VT_RALIGN_CODE(elem->t) ? VT_RALIGN_BYTES(elem->t) : 0;
+        nat_a = type_native_align(elem);
+        CType decl_t = *elem;
+        decl_t.t &= ~VT_RALIGN_MASK;
+        decl_a = 1;
+        if (type_size(&decl_t, &decl_a) < 0 || decl_a < 1)
+            decl_a = 1;
     }
-    if (dst_poisoned) {
-        if (pt->ref->a.aligned != 0) {
-            Sym *s = sym_push(SYM_FIELD, &pt->ref->type, 0, pt->ref->c);
-            s->a.aligned = 0;
+    if (dst_ralign) {
+        int ea = (eff_align < dst_ralign) ? eff_align : dst_ralign;
+        int rb = ralign_encode(ea, nat_a);
+        if (!rb)
+            rb = VT_RALIGN_1;
+        k = (ea <= 1) ? 0 : exact_log2p1(ea);
+        CType npt = *dpt;
+        set_type_ralign(&npt, rb);
+        if (npt.t != dpt->t || npt.ref != dpt->ref || pt->ref->a.aligned != k) {
+            Sym *s = sym_push(SYM_FIELD, &npt, 0, pt->ref->c);
+            s->a.aligned = k;
             pt->ref = s;
         }
         return;
     }
     if (eff_align < nat_a) {
+        int rb = ralign_encode(eff_align, nat_a);
+        k = (eff_align <= 1) ? 0 : exact_log2p1(eff_align);
         CType npt = *dpt;
-        set_type_ralign(&npt, VT_RALIGN_1);
+        set_type_ralign(&npt, rb);
         Sym *s = sym_push(SYM_FIELD, &npt, 0, pt->ref->c);
-        s->a.aligned = 0;
+        s->a.aligned = k;
         pt->ref = s;
         return;
     }
-    /* eff_align >= nat_a: unpoisoned, preserve proven A in pt->ref->a.aligned */
-    if (eff_align <= nat_a) {
+    /* eff_align >= nat_a: unpoisoned, preserve honest A whenever it differs from decl_a */
+    if (eff_align == decl_a) {
         k = 0;
     } else {
         int clamped = (eff_align > 16384) ? 16384 : eff_align;
@@ -3737,6 +3803,7 @@ done:
 #endif
     vtop->type = *type;
     vtop->type.t &= ~ ( VT_QUAL | VT_RALIGN_MASK | VT_ARRAY | VT_TLS );
+    vtop->eff_align = 0;
     if ((type->t & VT_BTYPE) == VT_PTR) {
         CType *dpt = pointed_type(&vtop->type);
         int dpt_bt = dpt->t & VT_BTYPE;
@@ -4545,6 +4612,8 @@ static void struct_layout(CType *type, AttributeDef *ad)
             bit_size = -1;
         size = type_size(&f->type, &align);
         a = f->a.aligned ? 1 << (f->a.aligned - 1) : 0;
+        if (a && type_ralign(&f->type))
+            tcc_error("cannot raise alignment of __unaligned/packed type with aligned(%d)", a);
         if (a && a < align)
             tcc_error("alignment (%d) cannot be less than natural alignment (%d)", a, align);
         packed = 0;
@@ -5744,6 +5813,7 @@ ST_FUNC void indir(void)
     if (vtop->r & VT_LVAL)
         gv(RC_INT);
     vtop->type = *pointed_type(&vtop->type);
+    vtop->eff_align = 0;
     /* Arrays and functions are never lvalues */
     if (!(vtop->type.t & (VT_ARRAY | VT_VLA))
         && (vtop->type.t & VT_BTYPE) != VT_FUNC) {
@@ -6177,7 +6247,9 @@ ST_FUNC void unary(void)
             test_lvalue();
         {
             int obj_align = 0;
-            if (vtop->sym && vtop->sym->a.aligned) {
+            if (vtop->eff_align > 0) {
+                obj_align = vtop->eff_align;
+            } else if (vtop->sym && vtop->sym->a.aligned) {
                 if (((vtop->r & VT_SYM) && vtop->c.i == 0)
                     || (vtop->r & VT_VALMASK) == VT_LOCAL)
                     obj_align = 1 << (vtop->sym->a.aligned - 1);
@@ -6186,7 +6258,8 @@ ST_FUNC void unary(void)
                 vtop->sym->a.addrtaken = 1;
             mk_pointer(&vtop->type);
             gaddrof();
-            if (obj_align > 1)
+            vtop->eff_align = 0;
+            if (obj_align > 0)
                 set_ptr_effective_align(&vtop->type, obj_align);
         }
         break;
@@ -6228,11 +6301,15 @@ ST_FUNC void unary(void)
             gen_cast_s(VT_SIZE_T);
         } else {
             type_size(&type, &align);
-            s = NULL;
-            if (vtop[1].r & VT_SYM)
-                s = vtop[1].sym; /* hack: accessing previous vtop */
-            if (s && s->a.aligned)
-                align = 1 << (s->a.aligned - 1);
+            if (vtop[1].eff_align > 0) {
+                align = vtop[1].eff_align;
+            } else {
+                s = NULL;
+                if (vtop[1].r & VT_SYM)
+                    s = vtop[1].sym; /* hack: accessing previous vtop */
+                if (s && s->a.aligned)
+                    align = 1 << (s->a.aligned - 1);
+            }
             vpushs(align);
         }
         break;
@@ -6370,18 +6447,15 @@ ST_FUNC void unary(void)
                 int stored_n = (eff_n > 16384ULL) ? 16384 : (int)eff_n;
                 int res_a = (src_a > stored_n) ? src_a : stored_n;
                 if (src_is_ptr && (pointed_type(&vtop->type)->t & VT_BTYPE) != VT_VOID) {
-                    /* Typed pointer input: validate N is multiple of alignof(T),
-                       return same pointer type with target __unaligned stripped and const/volatile kept */
+                    /* Typed pointer input: if unpoisoned, validate N >= native_align(T);
+                       if poisoned, allow N < native_align(T) to prove/check residue. */
                     CType *spt = pointed_type(&vtop->type);
                     CType *elem = spt;
                     while (elem->t & VT_ARRAY_MASK)
                         elem = pointed_type(elem);
-                    CType nat_t = *elem;
-                    nat_t.t &= ~VT_RALIGN_MASK;
-                    int nat_a = 1;
-                    if (type_size(&nat_t, &nat_a) < 0 || nat_a < 1)
-                        nat_a = 1;
-                    if ((uint64_t)n_val < (uint64_t)nat_a || eff_n < (uint64_t)nat_a)
+                    int src_poisoned = (VT_RALIGN_CODE(elem->t) != 0);
+                    int nat_a = type_native_align(elem);
+                    if (!src_poisoned && ((uint64_t)n_val < (uint64_t)nat_a || eff_n < (uint64_t)nat_a))
                         tcc_error("alignment argument (%lld) must be a multiple of target type alignment (%d)",
                                   (long long)n_val, nat_a);
                     CType npt = *spt;
@@ -6701,6 +6775,8 @@ special_math_val:
 	   Will be used by at least the x86 inline asm parser for
 	   regvars.  */
 	vtop->sym = s;
+        if (s->a.aligned)
+            vtop->eff_align = 1 << (s->a.aligned - 1);
 
         if (r & VT_SYM) {
             vtop->c.i = 0;
@@ -6723,14 +6799,20 @@ special_math_val:
             inc(1, tok);
             next();
         } else if (tok == '.' || tok == TOK_ARROW) {
-            int qualifiers, cumofs, salign, falign, nat_align, eff_align, ralign_bits, is_unal;
-            CType nat_type;
+            int qualifiers, cumofs, salign, falign, fdecl, nat_align, eff_align, ralign_bits, is_unal;
+            int arrow_ptr_a = 0;
             /* field */ 
-            if (tok == TOK_ARROW) 
+            if (tok == TOK_ARROW) {
+                if ((vtop->type.t & VT_BTYPE) == VT_PTR)
+                    arrow_ptr_a = ptr_provenance_align(&vtop->type);
                 indir();
+            }
             qualifiers = vtop->type.t & VT_QUAL;
             test_lvalue();
-            salign = vtop->type.ref ? vtop->type.ref->r : 1;
+            salign = (vtop->eff_align > 0) ? vtop->eff_align
+                     : (vtop->type.ref ? vtop->type.ref->r : 1);
+            if (arrow_ptr_a > 0 && arrow_ptr_a < salign)
+                salign = arrow_ptr_a;
             if (VT_RALIGN_CODE(vtop->type.t)) {
                 int ra = VT_RALIGN_BYTES(vtop->type.t);
                 if (ra < salign)
@@ -6743,36 +6825,23 @@ special_math_val:
 	    s = find_field(&vtop->type, tok, &cumofs);
             falign = 1;
             type_size(&s->type, &falign);
-            nat_type = s->type;
-            {
-                CType *nt = &nat_type;
-                while (nt->t & VT_ARRAY_MASK)
-                    nt = pointed_type(nt);
-                /* compute natural alignment without VT_RALIGN_MASK */
-                if (VT_RALIGN_CODE(nt->t)) {
-                    CType tmp = *nt;
-                    tmp.t &= ~VT_RALIGN_MASK;
-                    nat_align = 1;
-                    type_size(&tmp, &nat_align);
-                } else {
-                    nat_align = falign;
-                }
+            fdecl = falign;
+            if (s->a.aligned) {
+                int fa = 1 << (s->a.aligned - 1);
+                if (fa > fdecl)
+                    fdecl = fa;
             }
+            nat_align = type_native_align(&s->type);
             eff_align = salign;
             if (cumofs != 0) {
                 int ofs_align = cumofs & -cumofs;
                 if (ofs_align < eff_align)
                     eff_align = ofs_align;
             }
-            if (falign < eff_align)
-                eff_align = falign;
-            if (s->a.aligned) {
-                int fa = 1 << (s->a.aligned - 1);
-                if (fa < eff_align)
-                    eff_align = fa;
-            } else if (s->a.packed && 1 < eff_align) {
+            if (fdecl < eff_align)
+                eff_align = fdecl;
+            if (s->a.packed && !s->a.aligned && 1 < eff_align)
                 eff_align = 1;
-            }
             ralign_bits = (nat_align > 1 && eff_align < nat_align)
                 ? ralign_encode(eff_align, nat_align) : 0;
             is_unal = (ralign_bits != 0);
@@ -6783,6 +6852,7 @@ special_math_val:
             gen_op('+');
             /* change type to field type, and set to lvalue */
             vtop->type = s->type;
+            vtop->eff_align = eff_align;
             if (qualifiers)
                 parse_btype_qualify(&vtop->type, qualifiers);
             if (ralign_bits)
@@ -9004,9 +9074,11 @@ static void decl_initializer_alloc(CType *type, AttributeDef *ad, int r,
                     * pointed_size(&flexible_array->type);
     }
 
-    /* take into account specified alignment if bigger; lowering is an error */
+    /* take into account specified alignment if bigger; lowering or raising poisoned is an error */
     if (ad->a.aligned) {
 	int speca = 1 << (ad->a.aligned - 1);
+        if (type_ralign(type))
+            tcc_error("cannot raise alignment of __unaligned/packed type with aligned(%d)", speca);
         if (speca < align)
             tcc_error("alignment (%d) cannot be less than natural alignment (%d)", speca, align);
         if (speca > align)
@@ -9596,6 +9668,8 @@ static int decl(int l)
                     if (ad.a.aligned) {
                         int nat_a = 1;
                         int req_a = 1 << (ad.a.aligned - 1);
+                        if (type_ralign(&type))
+                            tcc_error("cannot raise alignment of __unaligned/packed type with aligned(%d)", req_a);
                         CType tmp_t = type;
                         tmp_t.t &= ~(VT_TYPEDEF | VT_RALIGN_MASK);
                         if (type_size(&tmp_t, &nat_a) > 0) {

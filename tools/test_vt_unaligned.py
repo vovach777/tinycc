@@ -200,8 +200,8 @@ MUST_PASS = [
         _Static_assert(_Alignof(struct P2) == 2, "P2");
         _Static_assert(_Alignof(struct P4) == 4, "P4");
         _Static_assert(__alignof__(g_p2.u16) == 2, "p2.u16");
-        _Static_assert(__alignof__(g_p2.b) == 1, "p2.b");
-        _Static_assert(__alignof__(g_p2.c) == 1, "p2.c");
+        _Static_assert(__alignof__(g_p2.b) == 2, "p2.b");
+        _Static_assert(__alignof__(g_p2.c) == 2, "p2.c");
         _Static_assert(__alignof__(*g_u) == 1, "*g_u");
     """),
     ("cast_void_char_intptr_roundtrip", """

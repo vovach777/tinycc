@@ -108,7 +108,7 @@ def test_a1_a2_errors(tmp: Path):
          "multiple of target type alignment"),
         ("a5_bad_n_struct",
          "struct S { long long a; int b; }; struct S *f(struct S __unaligned *p) { return __builtin_require_aligned(p, 4); } int main(void){return 0;}",
-         "multiple of target type alignment"),
+         "assignment discards alignment"),
     ]
     for name, code, substr in cases:
         assert_compile_error(tmp, name, code, substr)
