@@ -1071,43 +1071,45 @@ ST_FUNC void tcc_eh_frame_hdr(TCCState *s1, int final)
 	unsigned char *fde = ln, *rd = ln;
 	unsigned int cie_offset, version, length = dwarf_read_4(rd, end);
 	unsigned int pc_offset, fde_offset;
+	int valid = length != 0;
 
-	if (length == 0)
-	    goto next;
-        cie_offset = dwarf_read_4(rd, end);
-	if (cie_offset == 0)
-	    goto next;
-	if (cie_offset != last_cie_offset) {
+	if (valid) {
+	    cie_offset = dwarf_read_4(rd, end);
+	    valid = cie_offset != 0;
+	}
+	if (valid && cie_offset != last_cie_offset) {
 	    unsigned char *cie = rd - cie_offset + 4;
 
-	    if (cie < eh_frame_section->data)
-		goto next;
-	    version = dwarf_read_1(cie, end);
-	    if ((version == 1 || version == 3) &&
-	        dwarf_read_1(cie, end) == 'z' && // Augmentation String
-		dwarf_read_1(cie, end) == 'R' &&
-		dwarf_read_1(cie, end) == 0) {
-	        dwarf_read_uleb128(&cie, end); // code_alignment_factor
-	        dwarf_read_sleb128(&cie, end); // data_alignment_factor
-		dwarf_read_1(cie, end); // return address column
-		if (dwarf_read_uleb128(&cie, end) == 1 &&
-		    dwarf_read_1(cie, end) == FDE_ENCODING) {
-		    last_cie_offset = cie_offset;
+	    valid = cie >= eh_frame_section->data;
+	    if (valid) {
+		version = dwarf_read_1(cie, end);
+		if ((version == 1 || version == 3) &&
+		    dwarf_read_1(cie, end) == 'z' && // Augmentation String
+		    dwarf_read_1(cie, end) == 'R' &&
+		    dwarf_read_1(cie, end) == 0) {
+		    dwarf_read_uleb128(&cie, end); // code_alignment_factor
+		    dwarf_read_sleb128(&cie, end); // data_alignment_factor
+		    dwarf_read_1(cie, end); // return address column
+		    if (dwarf_read_uleb128(&cie, end) == 1 &&
+			dwarf_read_1(cie, end) == FDE_ENCODING) {
+			last_cie_offset = cie_offset;
+		    } else {
+			valid = 0;
+		    }
+		} else {
+		    valid = 0;
 		}
-		else
-		    goto next;
 	    }
-	    else
-		goto next;
 	}
-	count++;
-	fde_offset = eh_frame_section->sh_addr +
-		     (fde - eh_frame_section->data) -
-		     eh_frame_hdr_section->sh_addr;
-	pc_offset = dwarf_read_4(rd, end) + fde_offset + 8;
-	dwarf_data4(eh_frame_hdr_section, pc_offset);
-	dwarf_data4(eh_frame_hdr_section, fde_offset);
-next:
+	if (valid) {
+	    count++;
+	    fde_offset = eh_frame_section->sh_addr +
+			 (fde - eh_frame_section->data) -
+			 eh_frame_hdr_section->sh_addr;
+	    pc_offset = dwarf_read_4(rd, end) + fde_offset + 8;
+	    dwarf_data4(eh_frame_hdr_section, pc_offset);
+	    dwarf_data4(eh_frame_hdr_section, fde_offset);
+	}
 	ln += length + 4;
     }
     add32le(eh_frame_hdr_section->data + count_offset, count);
