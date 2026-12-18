@@ -14,8 +14,11 @@ from clang.cindex import CursorKind as K
 
 SRC = os.path.abspath(sys.argv[1])
 extra = sys.argv[2:] or ["-DTCC_TARGET_ASTIR"]
-args = ["-I", SRC, "-I", os.path.join(SRC, "include"), "-isystem", "/usr/lib/llvm-18/lib/clang/18/include", "-DONE_SOURCE=1", "-DCONFIG_TCC_STATIC", "-DCONFIG_TCC_BACKTRACE=0",
-        "-DCONFIG_TCC_BCHECK=0", "-DCONFIG_TCC_SEMLOCK=0", *extra]
+base = ["-I", SRC, "-I", os.path.join(SRC, "include"), "-isystem", "/usr/lib/llvm-18/lib/clang/18/include", "-DONE_SOURCE=1"]
+if "--upstream" in extra:
+    args = base + [a for a in extra if a != "--upstream"]
+else:
+    args = base + ["-DCONFIG_TCC_STATIC", "-DCONFIG_TCC_BACKTRACE=0", "-DCONFIG_TCC_BCHECK=0", "-DCONFIG_TCC_SEMLOCK=0", *extra]
 tu = ci.Index.create().parse(os.path.join(SRC, "tcc.c"), args=args,
                              options=ci.TranslationUnit.PARSE_DETAILED_PROCESSING_RECORD)
 errs = [d for d in tu.diagnostics if d.severity >= 3]
@@ -106,3 +109,15 @@ for func, g, tgt, d, i, into, outof in rows:
     n = sum(1 for r in rows if r[0] == func and r[2] == tgt)
     body = " | ".join(linecache.getline(f, ln + k).strip() for k in range(0, 3))
     print(f"  {os.path.basename(f)}:{ln:<5} {func:24s} {tgt:18s} x{n:<2} {body[:110]}")
+
+# ASTIR's own rule (astir-gen.c): any goto target label nested in if/while/for/switch
+# (depth > 0) is rejected, even when the goto is inside the same block.
+nested = {}
+for (func, name), (lab, lanc) in labels.items():
+    inner = [a for a in lanc if a.kind not in (K.COMPOUND_STMT, K.LABEL_STMT, K.CASE_STMT, K.DEFAULT_STMT)]
+    if inner:
+        n = sum(1 for r in rows if r[0] == func and r[2] == name)
+        if n: nested[(func, name)] = (lab, n, [a.kind.name for a in inner])
+print(f"\n== labels nested in if/loop/switch with gotos (ASTIR depth>0 rule): {len(nested)} labels, {sum(v[1] for v in nested.values())} gotos ==")
+bf = collections.Counter(os.path.basename(v[0].location.file.name) for v in nested.values())
+print("per file:", dict(bf))
