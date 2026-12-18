@@ -602,6 +602,14 @@ def parse_data_line(ln: str) -> Optional[DataLine]:
         if rest.startswith(".byte "):
             return DataLine("BYTE", name=name, rest=rest[6:].strip())
         return DataLine("LABEL", name=name)
+    if s.startswith(".align "):
+        try:
+            al = int(s.split()[1], 0)
+            if al > 0:
+                return DataLine("ALIGN", val=al)
+        except Exception:
+            pass
+        return None
     if s.startswith(".comm "):
         parts = s[6:].strip().split(",")
         if len(parts) == 2:
@@ -796,8 +804,9 @@ class PccirMaterializer:
         # Static objects: name -> [addr, size, cur_off]
         self.sobj_order: List[str] = []
         self.sobj: Dict[str, List[int]] = {}
+        self.sobj_align: Dict[str, int] = {}
         self.acc_width: Dict[str, int] = {}
-        self.static_end: int = 8
+        self.static_end: int = 16
 
         self.funcs: List[FuncIR] = []
         self.data_lines: List[DataLine] = []
@@ -931,19 +940,33 @@ class PccirMaterializer:
     def _measure_statics(self) -> None:
         cur: Optional[str] = None
         cur_off = 0
+        pending_align = 8
         for d in self.data_lines:
+            if d.kind == "ALIGN":
+                if d.val > pending_align:
+                    pending_align = d.val
+                continue
             if d.kind == "LABEL":
                 self._stat_get(d.name)
+                if pending_align > self.sobj_align.get(d.name, 8):
+                    self.sobj_align[d.name] = pending_align
+                pending_align = 8
                 cur = d.name
                 cur_off = 0
                 continue
             if d.kind == "COMM":
                 obj = self._stat_get(d.name)
+                if pending_align > self.sobj_align.get(d.name, 8):
+                    self.sobj_align[d.name] = pending_align
+                pending_align = 8
                 if d.val > obj[1]:
                     obj[1] = d.val
                 continue
             if d.kind in ("SKIP", "BYTE") and d.name:
                 self._stat_get(d.name)
+                if pending_align > self.sobj_align.get(d.name, 8):
+                    self.sobj_align[d.name] = pending_align
+                pending_align = 8
                 cur = d.name
                 cur_off = 0
             if cur is None:
@@ -963,10 +986,12 @@ class PccirMaterializer:
             if cur_off > obj[1]:
                 obj[1] = cur_off
 
-        addr = 8
+        max_align = max([16] + list(self.sobj_align.values()))
+        addr = max_align
         for name in self.sobj_order:
             obj = self.sobj[name]
-            addr = (addr + 7) & ~7
+            al = self.sobj_align.get(name, 8)
+            addr = (addr + al - 1) & ~(al - 1)
             obj[0] = addr
             addr += obj[1] if obj[1] > 0 else 8
         self.static_end = addr

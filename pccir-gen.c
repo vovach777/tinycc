@@ -1489,6 +1489,16 @@ static void emit_section_statics(StrBuf *sb, Section *sec, int is_bss)
             continue;
         }
 
+        {
+            unsigned long sec_al = sec->sh_addralign;
+            if (sec_al > 8) {
+                unsigned long obj_al = (start == 0) ? sec_al : (unsigned long)(start & -start);
+                if (obj_al > sec_al)
+                    obj_al = sec_al;
+                if (obj_al > 8)
+                    sb_printf(sb, ".align %lu\n", obj_al);
+            }
+        }
         sb_printf(sb, "%s:\n", ds[i].name);
         {
             addr_t p = start;
