@@ -188,6 +188,53 @@ static void clear_locals(void)
     nb_cur_locals = 0;
 }
 
+static int astir_is_py_keyword(const char *s)
+{
+    static const char * const kws[] = {
+        "False", "None", "True", "and", "as", "assert", "async", "await",
+        "break", "class", "continue", "def", "del", "elif", "else", "except",
+        "finally", "for", "from", "global", "if", "import", "in", "is",
+        "lambda", "nonlocal", "not", "or", "pass", "raise", "return", "try",
+        "while", "with", "yield", NULL
+    };
+    int i;
+    for (i = 0; kws[i]; i++) {
+        if (strcmp(s, kws[i]) == 0)
+            return 1;
+    }
+    return 0;
+}
+
+static const char *astir_py_ident(const char *raw, char *buf, int bufsz)
+{
+    int i = 0, j = 0;
+    if (!raw || !raw[0]) {
+        snprintf(buf, bufsz, "_anon");
+        return buf;
+    }
+    if (raw[0] == 'L' && raw[1] == '.') {
+        buf[j++] = '_';
+    } else if (astir_is_py_keyword(raw)) {
+        snprintf(buf, bufsz, "_c_%s", raw);
+        return buf;
+    }
+    for (i = 0; raw[i] && j < bufsz - 1; i++) {
+        char c = raw[i];
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '_')
+            buf[j++] = c;
+        else
+            buf[j++] = '_';
+    }
+    buf[j] = 0;
+    if (buf[0] >= '0' && buf[0] <= '9') {
+        char tmp[256];
+        snprintf(tmp, sizeof(tmp), "_%s", buf);
+        snprintf(buf, bufsz, "%s", tmp);
+    }
+    return buf;
+}
+
 static const char *register_slot(long long off, const char *raw_name, const char *ty, int is_param)
 {
     int i, dup = 0;
@@ -203,11 +250,13 @@ static const char *register_slot(long long off, const char *raw_name, const char
     ls->off = off;
     ls->is_param = is_param;
     snprintf(ls->ty, sizeof(ls->ty), "%s", ty);
-    if (raw_name && raw_name[0] && raw_name[0] != 'L') {
+    if (raw_name && raw_name[0] && !(raw_name[0] == 'L' && raw_name[1] == '.')) {
+        char sbuf[80];
+        astir_py_ident(raw_name, sbuf, sizeof(sbuf));
         if (dup)
-            snprintf(ls->name, sizeof(ls->name), "%s_%d", raw_name, dup);
+            snprintf(ls->name, sizeof(ls->name), "%s_%d", sbuf, dup);
         else
-            snprintf(ls->name, sizeof(ls->name), "%s", raw_name);
+            snprintf(ls->name, sizeof(ls->name), "%s", sbuf);
     } else if (off > 0) {
         snprintf(ls->name, sizeof(ls->name), "p%lld", off);
     } else {
@@ -350,11 +399,14 @@ static char *sv_to_expr(SValue *sv, char *ty_out, int ty_sz)
     }
     if (v == VT_CONST && !(fr & VT_LVAL)) {
         if (fr & VT_SYM) {
-            const char *sname = get_tok_str(sv->sym->v, NULL);
+            char sbuf[256];
+            const char *sname = astir_py_ident(get_tok_str(sv->sym->v, NULL), sbuf, sizeof(sbuf));
             if (sv->c.i)
                 return astr_fmt("(%s + %lld)", sname, (long long)sv->c.i);
             return astr_fmt("%s", sname);
         }
+        if ((sv->type.t & VT_BTYPE) == VT_FLOAT)
+            return astr_fmt("%.9g", (double)sv->c.f);
         if (astir_is_float_ty(ty))
             return astr_fmt("%.17g", (double)sv->c.d);
         if ((sv->type.t & VT_UNSIGNED) && (sv->type.t & VT_BTYPE) == VT_LLONG)
@@ -368,16 +420,15 @@ static char *sv_to_expr(SValue *sv, char *ty_out, int ty_sz)
         return astr_fmt("addr(%s)", lookup_slot(sv->c.i, ty));
     }
     if (v == VT_CONST && (fr & VT_LVAL) && (fr & VT_SYM)) {
-        /* Check if this is a float/double literal in .rodata! */
-        if (astir_is_float_ty(ty) && sv->sym->c > 0 && sv->sym->c < (int)cur_text_section->data_offset + 1000000) {
-            Section *sec = data_section;
+        /* Check if this is an anonymous float/double literal in read-only .data.ro/.rodata! */
+        if (astir_is_float_ty(ty) && sv->sym->v >= SYM_FIRST_ANOM &&
+            sv->sym->c > 0 && sv->sym->c < (int)(symtab_section->data_offset / sizeof(ElfW(Sym)))) {
             if (sv->sym->type.t & VT_STATIC) {
-                /* Read literal bytes from section if available */
                 ElfW(Sym) *esym = &((ElfW(Sym) *)symtab_section->data)[sv->sym->c];
                 if (esym->st_shndx > 0 && esym->st_shndx < tcc_state->nb_sections) {
-                    sec = tcc_state->sections[esym->st_shndx];
+                    Section *sec = tcc_state->sections[esym->st_shndx];
                     unsigned long off = (unsigned long)(esym->st_value + sv->c.i);
-                    if (sec && sec->data) {
+                    if (sec && sec->data && !(sec->sh_flags & SHF_WRITE)) {
                         if (strcmp(ty, "f64") == 0 && off + 8 <= sec->data_offset) {
                             double d;
                             memcpy(&d, sec->data + off, 8);
@@ -393,7 +444,8 @@ static char *sv_to_expr(SValue *sv, char *ty_out, int ty_sz)
             }
         }
         {
-            const char *sname = get_tok_str(sv->sym->v, NULL);
+            char sbuf[256];
+            const char *sname = astir_py_ident(get_tok_str(sv->sym->v, NULL), sbuf, sizeof(sbuf));
             if (sv->sym && is_func_type(&sv->sym->type))
                 return astr_fmt("%s", sname);
             char *addr = sv->c.i ? astr_fmt("(%s + %lld)", sname, (long long)sv->c.i)
@@ -540,7 +592,8 @@ ST_FUNC void store(int r, SValue *sv)
     } else if (v == VT_CONST && (fr & VT_SYM)) {
         int unal = astir_is_unaligned(sv, ty);
         const char *pfx = unal ? "u:" : "";
-        const char *name = get_tok_str(sv->sym->v, NULL);
+        char sbuf[256];
+        const char *name = astir_py_ident(get_tok_str(sv->sym->v, NULL), sbuf, sizeof(sbuf));
         char *addr = sv->c.i ? astr_fmt("(%s + %lld)", name, (long long)sv->c.i)
                              : astr_fmt("%s", name);
         if (is_fnptr_type(&sv->type))
@@ -796,7 +849,7 @@ ST_FUNC void gfunc_prolog(Sym *func_sym)
     asb_reset(&func_body);
     tmp_seq = 0;
 
-    snprintf(cur_func_name, sizeof(cur_func_name), "%s", get_tok_str(func_sym->v, NULL));
+    astir_py_ident(get_tok_str(func_sym->v, NULL), cur_func_name, sizeof(cur_func_name));
     snprintf(cur_func_ret_ty, sizeof(cur_func_ret_ty), "%s", astir_ty(&func_vt));
     cur_func_is_void = ((func_vt.t & VT_BTYPE) == VT_VOID);
     loc = 0;
@@ -1076,7 +1129,7 @@ static void astir_parse_asm_operands(AstirAsmOp *ops, int *nops, int max_ops, in
         sym_name[0] = '\0';
         if (tok == '[') {
             next();
-            snprintf(sym_name, sizeof(sym_name), "%s", get_tok_str(tok, NULL));
+            astir_py_ident(get_tok_str(tok, NULL), sym_name, sizeof(sym_name));
             next();
             skip(']');
         }
@@ -1527,6 +1580,7 @@ static void astir_materialize_to_pycode(TCCState *s1)
         int sp = 0;
         int in_for_step = 0;
         int in_func = 0;
+        int func_has_stmt = 0;
 
         if (memcmp(air_sec->data + pos, "AIR\x01", 4) != 0)
             break;
@@ -1579,10 +1633,15 @@ static void astir_materialize_to_pycode(TCCState *s1)
                 asb_printf(&py, "):\n");
                 depth = 1;
                 in_func = 1;
+                func_has_stmt = 0;
                 sp = 0;
                 in_for_step = 0;
             } else if (tag == AIR_FUNC_END) {
                 if (in_func) {
+                    if (!func_has_stmt) {
+                        py_indent(&py, 1);
+                        asb_printf(&py, "pass\n");
+                    }
                     asb_printf(&py, "\n");
                     in_func = 0;
                     depth = 0;
@@ -1614,6 +1673,8 @@ static void astir_materialize_to_pycode(TCCState *s1)
                         asb_append(&py, ":\n", 2);
                         depth++;
                         stk[sp - 1].has_body_stmt = 0;
+                        if (sp > 1) stk[sp - 2].has_body_stmt = 1;
+                        func_has_stmt = 1;
                     }
                 } else if (strcmp(mname, "IF_ELSE") == 0) {
                     if (sp > 0) {
@@ -1651,6 +1712,8 @@ static void astir_materialize_to_pycode(TCCState *s1)
                         asb_append(&py, ":\n", 2);
                         depth++;
                         stk[sp - 1].has_body_stmt = 0;
+                        if (sp > 1) stk[sp - 2].has_body_stmt = 1;
+                        func_has_stmt = 1;
                     }
                 } else if (strcmp(mname, "WHILE_END") == 0) {
                     if (sp > 0) {
@@ -1680,6 +1743,8 @@ static void astir_materialize_to_pycode(TCCState *s1)
                         asb_append(&py, ":\n", 2);
                         depth++;
                         stk[sp - 1].has_body_stmt = 0;
+                        if (sp > 1) stk[sp - 2].has_body_stmt = 1;
+                        func_has_stmt = 1;
                     }
                 } else if (strcmp(mname, "FOR_END") == 0) {
                     in_for_step = 0;
@@ -1711,7 +1776,7 @@ static void astir_materialize_to_pycode(TCCState *s1)
                 } else if (strcmp(mname, "BREAK") == 0) {
                     py_indent(&py, depth);
                     asb_printf(&py, "break\n");
-                    if (sp > 0) stk[sp - 1].has_body_stmt = 1;
+                    { if (sp > 0) stk[sp - 1].has_body_stmt = 1; func_has_stmt = 1; }
                 } else if (strcmp(mname, "CONTINUE") == 0) {
                     /* If inside a FOR loop, emit step before continue */
                     int fi;
@@ -1736,7 +1801,7 @@ static void astir_materialize_to_pycode(TCCState *s1)
                     }
                     py_indent(&py, depth);
                     asb_printf(&py, "continue\n");
-                    if (sp > 0) stk[sp - 1].has_body_stmt = 1;
+                    { if (sp > 0) stk[sp - 1].has_body_stmt = 1; func_has_stmt = 1; }
                 }
             } else if (tag == AIR_COND) {
                 int eidx = (int)air_rd_uleb(air_sec->data, &p, end);
@@ -1752,14 +1817,14 @@ static void astir_materialize_to_pycode(TCCState *s1)
                 asb_printf(cur_out, "%s = ", strtab[nidx]);
                 py_append_expr(cur_out, strtab[eidx]);
                 asb_append(cur_out, "\n", 1);
-                if (!in_for_step && sp > 0) stk[sp - 1].has_body_stmt = 1;
+                if (!in_for_step) { if (sp > 0) stk[sp - 1].has_body_stmt = 1; func_has_stmt = 1; }
             } else if (tag == AIR_CALL) {
                 int eidx = (int)air_rd_uleb(air_sec->data, &p, end);
                 if (!in_for_step)
                     py_indent(cur_out, depth);
                 py_append_expr(cur_out, strtab[eidx]);
                 asb_append(cur_out, "\n", 1);
-                if (!in_for_step && sp > 0) stk[sp - 1].has_body_stmt = 1;
+                if (!in_for_step) { if (sp > 0) stk[sp - 1].has_body_stmt = 1; func_has_stmt = 1; }
             } else if (tag == AIR_RETURN) {
                 int eidx = (int)air_rd_uleb(air_sec->data, &p, end);
                 py_indent(&py, depth);
@@ -1770,7 +1835,7 @@ static void astir_materialize_to_pycode(TCCState *s1)
                 } else {
                     asb_printf(&py, "return\n");
                 }
-                if (sp > 0) stk[sp - 1].has_body_stmt = 1;
+                { if (sp > 0) stk[sp - 1].has_body_stmt = 1; func_has_stmt = 1; }
             } else if (tag == AIR_STORE) {
                 int tidx = (int)air_rd_uleb(air_sec->data, &p, end);
                 int aidx = (int)air_rd_uleb(air_sec->data, &p, end);
@@ -1784,7 +1849,7 @@ static void astir_materialize_to_pycode(TCCState *s1)
                 asb_append(cur_out, ", ", 2);
                 py_append_expr(cur_out, strtab[vidx]);
                 asb_append(cur_out, ")\n", 2);
-                if (sp > 0) stk[sp - 1].has_body_stmt = 1;
+                { if (sp > 0) stk[sp - 1].has_body_stmt = 1; func_has_stmt = 1; }
             } else if (tag == AIR_TRY_BEGIN) {
                 if (sp < 64) {
                     memset(&stk[sp], 0, sizeof(PyBlockFrame));
@@ -1795,6 +1860,8 @@ static void astir_materialize_to_pycode(TCCState *s1)
                 asb_printf(&py, "try:\n");
                 depth++;
                 if (sp > 0) stk[sp - 1].has_body_stmt = 0;
+                if (sp > 1) stk[sp - 2].has_body_stmt = 1;
+                func_has_stmt = 1;
             } else if (tag == AIR_EXCEPT) {
                 int eidx = (int)air_rd_uleb(air_sec->data, &p, end);
                 if (sp > 0 && !stk[sp - 1].has_body_stmt) {
@@ -1819,7 +1886,7 @@ static void astir_materialize_to_pycode(TCCState *s1)
                 int eidx = (int)air_rd_uleb(air_sec->data, &p, end);
                 py_indent(&py, depth);
                 asb_printf(&py, "raise %s()\n", strtab[eidx]);
-                if (sp > 0) stk[sp - 1].has_body_stmt = 1;
+                { if (sp > 0) stk[sp - 1].has_body_stmt = 1; func_has_stmt = 1; }
             } else if (tag == AIR_PY_TOP) {
                 int sidx = (int)air_rd_uleb(air_sec->data, &p, end);
                 asb_append(&py, strtab[sidx], (int)strlen(strtab[sidx]));
@@ -1830,7 +1897,7 @@ static void astir_materialize_to_pycode(TCCState *s1)
                     py_indent(cur_out, depth);
                 asb_append(cur_out, strtab[sidx], (int)strlen(strtab[sidx]));
                 asb_append(cur_out, "\n", 1);
-                if (!in_for_step && sp > 0) stk[sp - 1].has_body_stmt = 1;
+                if (!in_for_step) { if (sp > 0) stk[sp - 1].has_body_stmt = 1; func_has_stmt = 1; }
             } else if (tag == AIR_LINE) {
                 int fidx = (int)air_rd_uleb(air_sec->data, &p, end);
                 unsigned long long lnum = air_rd_uleb(air_sec->data, &p, end);
@@ -1847,20 +1914,22 @@ static void astir_materialize_to_pycode(TCCState *s1)
         tcc_free(strtab);
     }
 
-    /* Materialize .data / .bss globals and .rela.data relocations (including fnptr tables) */
+    /* Materialize .data.ro / .rodata / .data / .bss globals and relocations (including fnptr tables & L.<N> literals) */
     {
-        Section *dsec = NULL, *bsec = NULL, *tsec = NULL, *stsec = s1->symtab;
+        Section *dsec = NULL, *rosec = NULL, *bsec = NULL, *tsec = NULL, *stsec = s1->symtab;
         int sec_i;
         for (sec_i = 1; sec_i < s1->nb_sections; sec_i++) {
             Section *sc = s1->sections[sec_i];
             if (!sc) continue;
             if (strcmp(sc->name, ".data") == 0) dsec = sc;
+            else if (strcmp(sc->name, ".data.ro") == 0 || strcmp(sc->name, ".rodata") == 0) rosec = sc;
             else if (strcmp(sc->name, ".bss") == 0) bsec = sc;
             else if (strcmp(sc->name, ".text") == 0) tsec = sc;
         }
         int has_data = (dsec && dsec->data && dsec->data_offset > 0);
+        int has_rodata = (rosec && rosec->data && rosec->data_offset > 0);
         int has_bss = (bsec && bsec->data_offset > 0);
-        if (has_data || has_bss) {
+        if (has_data || has_rodata || has_bss) {
             asb_printf(&py, "# --- global data & relocations ---\n");
             if (has_data) {
                 unsigned long dlen = dsec->data_offset;
@@ -1879,6 +1948,23 @@ static void astir_materialize_to_pycode(TCCState *s1)
                     asb_append(&py, "])\n", 3);
                 }
             }
+            if (has_rodata) {
+                unsigned long rlen = rosec->data_offset;
+                int any_nz = 0;
+                unsigned long bi;
+                for (bi = 0; bi < rlen; bi++) {
+                    if (rosec->data[bi] != 0) { any_nz = 1; break; }
+                }
+                asb_printf(&py, "_astir_rodata = builtin_malloc(%lu)\n", rlen);
+                if (any_nz) {
+                    asb_printf(&py, "builtin_mem[_astir_rodata:_astir_rodata+%lu] = bytes([", rlen);
+                    for (bi = 0; bi < rlen; bi++) {
+                        if (bi) asb_append(&py, ",", 1);
+                        asb_printf(&py, "%u", (unsigned)rosec->data[bi]);
+                    }
+                    asb_append(&py, "])\n", 3);
+                }
+            }
             if (has_bss) {
                 asb_printf(&py, "_astir_bss = builtin_malloc(%lu)\n", (unsigned long)bsec->data_offset);
             }
@@ -1891,40 +1977,55 @@ static void astir_materialize_to_pycode(TCCState *s1)
                     ElfW(Sym) *es = &syms[si];
                     int st_type = ELFW(ST_TYPE)(es->st_info);
                     const char *sname = strs + es->st_name;
+                    char sbuf[256];
                     if (!sname || !sname[0] || st_type == STT_SECTION || st_type == STT_FILE || st_type == STT_FUNC)
                         continue;
-                    if (sname[0] == 'L' && sname[1] == '.')
-                        continue;
+                    astir_py_ident(sname, sbuf, sizeof(sbuf));
                     if (has_data && es->st_shndx == dsec->sh_num) {
-                        asb_printf(&py, "%s = _astir_data + %lu\n", sname, (unsigned long)es->st_value);
+                        asb_printf(&py, "%s = _astir_data + %lu\n", sbuf, (unsigned long)es->st_value);
+                    } else if (has_rodata && es->st_shndx == rosec->sh_num) {
+                        asb_printf(&py, "%s = _astir_rodata + %lu\n", sbuf, (unsigned long)es->st_value);
                     } else if (has_bss && es->st_shndx == bsec->sh_num) {
-                        asb_printf(&py, "%s = _astir_bss + %lu\n", sname, (unsigned long)es->st_value);
+                        asb_printf(&py, "%s = _astir_bss + %lu\n", sbuf, (unsigned long)es->st_value);
                     }
                 }
-                if (has_data && dsec->reloc && dsec->reloc->data) {
-                    Section *rsec = dsec->reloc;
-                    ElfW_Rel *rel, *rel_end;
-                    rel_end = (ElfW_Rel *)(rsec->data + rsec->data_offset);
-                    for (rel = (ElfW_Rel *)rsec->data; rel < rel_end; rel++) {
-                        int sym_idx = ELFW(R_SYM)(rel->r_info);
-                        if (sym_idx <= 0 || sym_idx >= nsyms)
+                {
+                    Section *rel_srcs[2] = { has_data ? dsec : NULL, has_rodata ? rosec : NULL };
+                    const char *rel_bases[2] = { "_astir_data", "_astir_rodata" };
+                    int ri;
+                    for (ri = 0; ri < 2; ri++) {
+                        Section *src_sec = rel_srcs[ri];
+                        if (!src_sec || !src_sec->reloc || !src_sec->reloc->data)
                             continue;
-                        ElfW(Sym) *tsym = &syms[sym_idx];
-                        const char *tname = strs + tsym->st_name;
-                        int ttype = ELFW(ST_TYPE)(tsym->st_info);
-                        if (!tname || !tname[0])
-                            continue;
-                        if (ttype == STT_FUNC || (tsec && tsym->st_shndx == tsec->sh_num)) {
-                            asb_printf(&py, "st_u64(_astir_data + %lu, _fn_to_addr(%s))\n",
-                                       (unsigned long)rel->r_offset, tname);
-                        } else if (has_data && tsym->st_shndx == dsec->sh_num) {
-                            asb_printf(&py, "st_u64(_astir_data + %lu, _astir_data + %lu + %lld)\n",
-                                       (unsigned long)rel->r_offset, (unsigned long)tsym->st_value,
-                                       (long long)rel->r_addend);
-                        } else if (has_bss && tsym->st_shndx == bsec->sh_num) {
-                            asb_printf(&py, "st_u64(_astir_data + %lu, _astir_bss + %lu + %lld)\n",
-                                       (unsigned long)rel->r_offset, (unsigned long)tsym->st_value,
-                                       (long long)rel->r_addend);
+                        Section *rsec = src_sec->reloc;
+                        ElfW_Rel *rel, *rel_end;
+                        rel_end = (ElfW_Rel *)(rsec->data + rsec->data_offset);
+                        for (rel = (ElfW_Rel *)rsec->data; rel < rel_end; rel++) {
+                            int sym_idx = ELFW(R_SYM)(rel->r_info);
+                            if (sym_idx <= 0 || sym_idx >= nsyms)
+                                continue;
+                            ElfW(Sym) *tsym = &syms[sym_idx];
+                            const char *tname = strs + tsym->st_name;
+                            int ttype = ELFW(ST_TYPE)(tsym->st_info);
+                            char tbuf[256];
+                            if (ttype == STT_FUNC || (tsec && tsym->st_shndx == tsec->sh_num)) {
+                                if (!tname || !tname[0]) continue;
+                                astir_py_ident(tname, tbuf, sizeof(tbuf));
+                                asb_printf(&py, "st_u64(%s + %lu, _fn_to_addr(%s))\n",
+                                           rel_bases[ri], (unsigned long)rel->r_offset, tbuf);
+                            } else if (has_data && tsym->st_shndx == dsec->sh_num) {
+                                asb_printf(&py, "st_u64(%s + %lu, _astir_data + %lu + %lld)\n",
+                                           rel_bases[ri], (unsigned long)rel->r_offset,
+                                           (unsigned long)tsym->st_value, (long long)rel->r_addend);
+                            } else if (has_rodata && tsym->st_shndx == rosec->sh_num) {
+                                asb_printf(&py, "st_u64(%s + %lu, _astir_rodata + %lu + %lld)\n",
+                                           rel_bases[ri], (unsigned long)rel->r_offset,
+                                           (unsigned long)tsym->st_value, (long long)rel->r_addend);
+                            } else if (has_bss && tsym->st_shndx == bsec->sh_num) {
+                                asb_printf(&py, "st_u64(%s + %lu, _astir_bss + %lu + %lld)\n",
+                                           rel_bases[ri], (unsigned long)rel->r_offset,
+                                           (unsigned long)tsym->st_value, (long long)rel->r_addend);
+                            }
                         }
                     }
                 }
