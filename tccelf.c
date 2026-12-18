@@ -715,6 +715,18 @@ static int IS_BSS(TCCState *s1, int ndx)
 ST_FUNC int set_elf_sym(Section *s, addr_t value, unsigned long size,
                        int info, int other, int shndx, const char *name)
 {
+/* was: labels 'do_patch'/'do_def' inside else-branches */
+#define TAIL_do_patch do { \
+            esym->st_info = ELFW(ST_INFO)(sym_bind, sym_type); \
+            esym->st_shndx = shndx; \
+            esym->st_value = value; \
+            esym->st_size = size; \
+        } while (0)
+#define TAIL_do_def do { \
+        sym_index = put_elf_sym(s, value, size, \
+                                ELFW(ST_INFO)(sym_bind, sym_type), other, \
+                                shndx, name); \
+    } while (0)
     TCCState *s1 = s->s1;
     ElfW(Sym) *esym;
     int sym_bind, sym_index, sym_type, esym_bind;
@@ -727,8 +739,10 @@ ST_FUNC int set_elf_sym(Section *s, addr_t value, unsigned long size,
     if (sym_bind != STB_LOCAL) {
         /* we search global or weak symbols */
         sym_index = find_elf_sym(s, name);
-        if (!sym_index)
-            goto do_def;
+        if (!sym_index) {
+            TAIL_do_def; /* was: goto do_def */
+            return sym_index;
+        }
         esym = &((ElfW(Sym) *)s->data)[sym_index];
         if (esym->st_value == value && esym->st_size == size && esym->st_info == info
             && esym->st_other == other && esym->st_shndx == shndx)
@@ -752,7 +766,7 @@ ST_FUNC int set_elf_sym(Section *s, addr_t value, unsigned long size,
                    corresponding symbol is already defined */
             } else if (sym_bind == STB_GLOBAL && esym_bind == STB_WEAK) {
                 /* global overrides weak, so patch */
-                goto do_patch;
+                { TAIL_do_patch; return sym_index; } /* was: goto do_patch */
             } else if (sym_bind == STB_WEAK && esym_bind == STB_GLOBAL) {
                 /* weak is ignored if already global */
             } else if (sym_bind == STB_WEAK && esym_bind == STB_WEAK) {
@@ -763,13 +777,13 @@ ST_FUNC int set_elf_sym(Section *s, addr_t value, unsigned long size,
                 /* we accept that two DLL define the same symbol */
             } else if (!IS_BSS(s1, shndx) && IS_BSS(s1, esym->st_shndx)) {
                 /* data symbol gets precedence over common/bss */
-                goto do_patch;
+                { TAIL_do_patch; return sym_index; } /* was: goto do_patch */
             } else if (IS_BSS(s1, shndx)) {
                 /* data symbol keeps precedence over common/bss */
 	    } else if (esym->st_other & ST_ASM_SET) {
 		/* If the existing symbol came from an asm .set
 		   we can override.  */
-		goto do_patch;
+		{ TAIL_do_patch; return sym_index; } /* was: goto do_patch */
             } else {
 #if 0
                 printf("new_bind=%x new_shndx=%x new_vis=%x old_bind=%x old_shndx=%x old_vis=%x\n",
@@ -779,18 +793,13 @@ ST_FUNC int set_elf_sym(Section *s, addr_t value, unsigned long size,
             }
         } else {
             esym->st_other = other;
-        do_patch:
-            esym->st_info = ELFW(ST_INFO)(sym_bind, sym_type);
-            esym->st_shndx = shndx;
-            esym->st_value = value;
-            esym->st_size = size;
+            TAIL_do_patch;
         }
     } else {
-    do_def:
-        sym_index = put_elf_sym(s, value, size,
-                                ELFW(ST_INFO)(sym_bind, sym_type), other,
-                                shndx, name);
+        TAIL_do_def;
     }
+#undef TAIL_do_patch
+#undef TAIL_do_def
     return sym_index;
 }
 
@@ -1479,6 +1488,7 @@ redo:
         if (s->link != symtab_section)
             continue;
         for_each_elem(s, 0, rel, ElfW_Rel) {
+            int force_jmp_slot = 0; /* was: goto jmp_slot into the branch below */
             type = ELFW(R_TYPE)(rel->r_info);
             gotplt_entry = gotplt_entry_type(type);
             if (gotplt_entry == -1) {
@@ -1521,7 +1531,7 @@ redo:
 			    && (ELFW(ST_TYPE)(esym->st_info) == STT_FUNC
 				|| (ELFW(ST_TYPE)(esym->st_info) == STT_NOTYPE
 				    && ELFW(ST_TYPE)(sym->st_info) == STT_FUNC)))
-			    goto jmp_slot;
+			    force_jmp_slot = 1;
 		    }
                 } else if (sym->st_shndx == SHN_ABS) {
                     if (sym->st_value == 0) /* from tcc_add_btstub() */
@@ -1536,6 +1546,7 @@ redo:
                     continue;
             }
 
+            if (!force_jmp_slot) {
 #ifdef TCC_TARGET_I386
             if ((type == R_386_PLT32 || type == R_386_PC32) &&
 		sym->st_shndx != SHN_UNDEF &&
@@ -1566,8 +1577,8 @@ redo:
                 continue;
             }
 
-            if (reloc_type != 0) {
-        jmp_slot:
+            }
+            if (force_jmp_slot || reloc_type != 0) {
 	        if (pass != 0)
                     continue;
                 reloc_type = R_JMP_SLOT;
@@ -3356,6 +3367,10 @@ ST_FUNC int tcc_object_type(int fd, ElfW(Ehdr) *h)
 ST_FUNC int tcc_load_object_file(TCCState *s1,
                                 int fd, unsigned long file_offset)
 {
+/* was: label 'invalid_reloc' inside an if-branch of the reloc loop */
+#define TAIL_invalid_reloc \
+                    tcc_error_noabort("Invalid relocation entry [%2d] '%s' @ %.8x", \
+                        i, strsec + sh->sh_name, (int)rel->r_offset)
     ElfW(Ehdr) ehdr;
     ElfW(Shdr) *shdr, *sh;
     unsigned long size, offset, offseti;
@@ -3371,11 +3386,10 @@ ST_FUNC int tcc_load_object_file(TCCState *s1,
 
     lseek(fd, file_offset, SEEK_SET);
     if (tcc_object_type(fd, &ehdr) != AFF_BINTYPE_REL)
-        goto invalid;
+        return tcc_error_noabort("invalid object file"); /* was: goto invalid */
     /* test CPU specific stuff */
     if (ehdr.e_ident[5] != ELFDATA2LSB ||
         ehdr.e_machine != EM_TCC_TARGET) {
-invalid:
         return tcc_error_noabort("invalid object file");
     }
     /* read sections */
@@ -3615,8 +3629,10 @@ invalid:
                 type = ELFW(R_TYPE)(rel->r_info);
                 sym_index = ELFW(R_SYM)(rel->r_info);
                 /* NOTE: only one symtab assumed */
-                if (sym_index >= nb_syms)
-                    goto invalid_reloc;
+                if (sym_index >= nb_syms) {
+                    TAIL_invalid_reloc; /* was: goto invalid_reloc */
+                    goto the_end;
+                }
                 sym_index = old_to_new_syms[sym_index];
                 /* ignore link_once in rel section. */
                 if (!sym_index && !sm_table[sh->sh_info].link_once
@@ -3627,9 +3643,7 @@ invalid:
                     && type != R_RISCV_RELAX
 #endif
                    ) {
-                invalid_reloc:
-                    tcc_error_noabort("Invalid relocation entry [%2d] '%s' @ %.8x",
-                        i, strsec + sh->sh_name, (int)rel->r_offset);
+                    TAIL_invalid_reloc;
                     goto the_end;
                 }
                 rel->r_info = ELFW(R_INFO)(sym_index, type);
@@ -3715,8 +3729,10 @@ static int tcc_load_alacarte(TCCState *s1, int fd, int size, int entrysize)
     ArchiveHeader hdr;
 
     data = tcc_malloc(size);
-    if (full_read(fd, data, size) != size)
-        goto invalid;
+    if (full_read(fd, data, size) != size) {
+        tcc_error_noabort("invalid archive"); /* was: goto invalid */
+        goto the_end;
+    }
     nsyms = get_be(data, entrysize);
     ar_index = data + entrysize;
     ar_names = (char *) ar_index + nsyms * entrysize;
@@ -3734,7 +3750,6 @@ static int tcc_load_alacarte(TCCState *s1, int fd, int size, int entrysize)
             off = get_be(ar_index + i * entrysize, entrysize);
             len = read_ar_header(fd, off, &hdr);
             if (len <= 0 || memcmp(hdr.ar_fmag, ARFMAG, 2)) {
-        invalid:
                 tcc_error_noabort("invalid archive");
                 goto the_end;
             }
@@ -4075,6 +4090,23 @@ static int ld_next(TCCState *s1, char *name, int name_size)
 {
     int c, d, ch;
     char *q;
+/* was: label 'parse_name' inside the name loop; loop rotated so it is
+   entered with ch already read */
+#define TAIL_parse_name do { \
+        for(;;) { \
+            if (!((ch >= 'a' && ch <= 'z') || \
+                  (ch >= 'A' && ch <= 'Z') || \
+                  (ch >= '0' && ch <= '9') || \
+                  strchr("/.-_+=$:\\,~", ch))) \
+                break; \
+            if ((q - name) < name_size - 1) { \
+                *q++ = ch; \
+            } \
+            ch = ld_inp(s1); \
+        } \
+        ld_unget(s1, ch); \
+        c = LD_TOK_NAME; \
+    } while (0)
 
  redo:
     ch = ld_inp(s1);
@@ -4097,7 +4129,7 @@ static int ld_next(TCCState *s1, char *name, int name_size)
             }
             goto redo;
         } else {
-            goto parse_name;
+            TAIL_parse_name; /* was: goto parse_name (ch already read) */
         }
         break;
     case '\\':
@@ -4160,20 +4192,8 @@ static int ld_next(TCCState *s1, char *name, int name_size)
     case '.':
     case '$':
     case '~':
-        for(;;) {
-            ch = ld_inp(s1);
-    parse_name:
-            if (!((ch >= 'a' && ch <= 'z') ||
-                  (ch >= 'A' && ch <= 'Z') ||
-                  (ch >= '0' && ch <= '9') ||
-                  strchr("/.-_+=$:\\,~", ch)))
-                break;
-            if ((q - name) < name_size - 1) {
-                *q++ = ch;
-            }
-        }
-        ld_unget(s1, ch);
-        c = LD_TOK_NAME;
+        ch = ld_inp(s1);
+        TAIL_parse_name;
         break;
     case CH_EOF:
         c = LD_TOK_EOF;

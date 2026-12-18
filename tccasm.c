@@ -258,14 +258,13 @@ static void asm_expr_prod(TCCState *s1, ExprValue *pe)
             break;
         case '/':  
             if (e2.v == 0) {
-            div_error:
                 tcc_error("division by zero");
             }
             pe->v /= e2.v;
             break;
         case '%':  
             if (e2.v == 0)
-                goto div_error;
+                tcc_error("division by zero"); /* was: goto div_error */
             pe->v %= e2.v;
             break;
         case TOK_SHL:
@@ -322,7 +321,7 @@ static inline void asm_expr_sum(TCCState *s1, ExprValue *pe)
         asm_expr_logic(s1, &e2);
         if (op == '+') {
             if (pe->sym != NULL && e2.sym != NULL)
-                goto cannot_relocate;
+                tcc_error("invalid operation with label"); /* was: goto cannot_relocate */
             pe->v += e2.v;
             if (pe->sym == NULL && e2.sym != NULL)
                 pe->sym = e2.sym;
@@ -340,7 +339,7 @@ static inline void asm_expr_sum(TCCState *s1, ExprValue *pe)
 		esym1 = elfsym(pe->sym);
 		esym2 = elfsym(e2.sym);
 		if (!esym2)
-		    goto cannot_relocate;
+		    tcc_error("invalid operation with label"); /* was: goto cannot_relocate */
 		if (esym1 && esym1->st_shndx == esym2->st_shndx
 		    && esym1->st_shndx != SHN_UNDEF) {
 		    /* we also accept defined symbols in the same section */
@@ -353,7 +352,6 @@ static inline void asm_expr_sum(TCCState *s1, ExprValue *pe)
 		    pe->pcrel = 1;
 		    e2.sym = NULL;
 		} else {
-cannot_relocate:
 		    tcc_error("invalid operation with label");
 		}
 	    }
@@ -435,13 +433,12 @@ static Sym* asm_new_label1(TCCState *s1, int label, int is_local,
             /* the label is already defined */
             if (IS_ASM_SYM(sym)
                 && (is_local == 1 || (sym->type.t & VT_EXTERN)))
-                goto new_label;
-            if (!(sym->type.t & VT_EXTERN))
+                sym = asm_label_push(label); /* was: goto new_label */
+            else if (!(sym->type.t & VT_EXTERN))
                 tcc_error("assembler label '%s' already defined",
                           get_tok_str(label, NULL));
         }
     } else {
-    new_label:
         sym = asm_label_push(label);
     }
     if (!sym->c)
@@ -510,6 +507,13 @@ static void pop_section(TCCState *s1)
 
 static void asm_parse_directive(TCCState *s1, int global)
 {
+/* was: label 'set_st_type' inside the STT_FUNC branch of .type */
+#define TAIL_set_st_type do { \
+                if (sym->c) { \
+                    ElfSym *esym = elfsym(sym); \
+                    esym->st_info = ELFW(ST_INFO)(ELFW(ST_BIND)(esym->st_info), st_type); \
+                } \
+            } while (0)
     int n, offset, v, size, tok1, c;
     Section *sec;
     uint8_t *ptr;
@@ -876,14 +880,10 @@ static void asm_parse_directive(TCCState *s1, int global)
                 if (IS_ASM_SYM(sym))
                     sym->type.t |= VT_ASM_FUNC;
                 st_type = STT_FUNC;
-            set_st_type:
-                if (sym->c) {
-                    ElfSym *esym = elfsym(sym);
-                    esym->st_info = ELFW(ST_INFO)(ELFW(ST_BIND)(esym->st_info), st_type);
-                }
+                TAIL_set_st_type;
             } else if (!strcmp(newtype, "object") || !strcmp(newtype, "STT_OBJECT")) {
                 st_type = STT_OBJECT;
-                goto set_st_type;
+                TAIL_set_st_type; /* was: goto set_st_type */
             } else
                 tcc_warning_c(warn_unsupported)("change type of '%s' from 0x%x to '%s' ignored",
                     get_tok_str(sym->v, NULL), sym->type.t, newtype);
@@ -1220,12 +1220,18 @@ static void subst_asm_operands(ASMOperand *operands, int nb_operands,
     ASMOperand *op;
     SValue sv;
 
+/* was: label 'add_char' inside the else-branch ('break' leaves the for loop) */
+#define TAIL_add_char \
+            cstr_ccat(out_str, c); \
+            if (c == '\0') \
+                break
     for(;;) {
         c = *str++;
         if (c == '%') {
             if (*str == '%') {
                 str++;
-                goto add_char;
+                TAIL_add_char; /* was: goto add_char */
+                continue;
             }
             modifier = 0;
             if (*str == 'c' || *str == 'n' ||
@@ -1243,14 +1249,13 @@ static void subst_asm_operands(ASMOperand *operands, int nb_operands,
                 modifier = *str++;
             index = find_constraint(operands, nb_operands, str, &str);
             if (index < 0)
-        error:
                 tcc_error("invalid operand reference after %%");
             op = &operands[index];
             if (modifier == 'l') {
                 cstr_cat(out_str, get_tok_str(op->is_label, NULL), -1);
             } else {
 		if (op->vt == NULL)
-		    goto error;
+		    tcc_error("invalid operand reference after %%"); /* was: goto error */
                 sv = *op->vt;
                 if (op->reg >= 0) {
                     sv.r = op->reg;
@@ -1260,12 +1265,10 @@ static void subst_asm_operands(ASMOperand *operands, int nb_operands,
                 subst_asm_operand(out_str, &sv, modifier);
             }
         } else {
-        add_char:
-            cstr_ccat(out_str, c);
-            if (c == '\0')
-                break;
+            TAIL_add_char;
         }
     }
+#undef TAIL_add_char
 }
 
 
