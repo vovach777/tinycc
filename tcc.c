@@ -306,9 +306,9 @@ redo:
         if (opt == OPT_HELP) {
             fputs(help, stdout);
             if (s->verbose)
-                goto help2;
+                fputs(help2, stdout); /* was: goto help2 */
         } else if (opt == OPT_HELP2) {
-            help2: fputs(help2, stdout);
+            fputs(help2, stdout);
         } else if (opt == OPT_M32 || opt == OPT_M64) {
             ret = tcc_tool_cross(argv, opt);
         } else if (s->verbose)
@@ -327,7 +327,7 @@ redo:
             print_search_dirs(s);
         }
         if (opt) {
-            if (opt < 0) err:
+            if (opt < 0)
                 ret = 1;
             tcc_delete(s);
             return ret;
@@ -346,8 +346,11 @@ redo:
             else if (s->nb_files > 1 && s->outfile)
                 tcc_error_noabort("cannot specify output file with -c many files");
         }
-        if (s->nb_errors)
-            goto err;
+        if (s->nb_errors) {
+            ret = 1; /* was: goto err */
+            tcc_delete(s);
+            return ret;
+        }
         if (s->do_bench)
             start_time = getclock_ms();
     }

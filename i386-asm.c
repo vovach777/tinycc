@@ -327,7 +327,7 @@ static int asm_parse_reg(unsigned int *type)
     int reg = 0;
     *type = 0;
     if (tok != '%')
-        goto error_32;
+        expect("register"); /* was: goto error_32 (noreturn tail) */
     next();
     if (tok >= TOK_ASM_eax && tok <= TOK_ASM_edi) {
         reg = tok - TOK_ASM_eax;
@@ -344,7 +344,6 @@ static int asm_parse_reg(unsigned int *type)
 	;
 #endif
     } else {
-    error_32:
         expect("register");
     }
     next();
@@ -388,11 +387,11 @@ static void parse_operand(TCCState *s1, Operand *op)
             if (tok == '(') {
                 next();
                 if (tok != TOK_PPNUM)
-                    goto reg_error;
+                    tcc_error("unknown register %%%s", get_tok_str(tok, &tokc)); /* was: goto reg_error */
                 p = tokc.str.data;
                 reg = p[0] - '0';
                 if ((unsigned)reg >= 8 || p[1] != '\0')
-                    goto reg_error;
+                    tcc_error("unknown register %%%s", get_tok_str(tok, &tokc)); /* was: goto reg_error */
                 op->reg = reg;
                 next();
                 skip(')');
@@ -408,7 +407,6 @@ static void parse_operand(TCCState *s1, Operand *op)
 	    ;
 #endif
         } else {
-        reg_error:
             tcc_error("unknown register %%%s", get_tok_str(tok, &tokc));
         }
         next();
@@ -1062,8 +1060,20 @@ again:
 
         /* see if we can really generate the jump with a byte offset */
 	esym = elfsym(ops[0].e.sym);
-        if (!esym || esym->st_shndx != cur_text_section->sh_num)
-            goto no_short_jump;
+/* was: label 'no_short_jump' inside the else-branch */
+#define TAIL_no_short_jump do { \
+	    /* long jump will be allowed. need to modify the \
+	       opcode slightly */ \
+	    if (v == 0xeb) /* jmp */ \
+	        v = 0xe9; \
+	    else if (v == 0x70) /* jcc */ \
+	        v += 0x0f10; \
+	    else \
+	        tcc_error("invalid displacement"); \
+        } while (0)
+        if (!esym || esym->st_shndx != cur_text_section->sh_num) {
+            TAIL_no_short_jump; /* was: goto no_short_jump */
+        } else {
         jmp_disp = ops[0].e.v + esym->st_value - ind - 2 - (v >= 0xff);
         if (jmp_disp == (int8_t)jmp_disp) {
             /* OK to generate jump */
@@ -1071,16 +1081,10 @@ again:
             ops[0].e.v = jmp_disp;
 	    op_type[0] = OP_IM8S;
         } else {
-        no_short_jump:
-	    /* long jump will be allowed. need to modify the
-	       opcode slightly */
-	    if (v == 0xeb) /* jmp */
-	        v = 0xe9;
-	    else if (v == 0x70) /* jcc */
-	        v += 0x0f10;
-	    else
-	        tcc_error("invalid displacement");
+            TAIL_no_short_jump;
         }
+        }
+#undef TAIL_no_short_jump
     }
     if (OPCT_IS(pa->instr_type, OPC_TEST))
         v += test_bits[opcode - pa->sym];

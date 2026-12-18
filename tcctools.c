@@ -126,15 +126,17 @@ ST_FUNC int tcc_tool_ar(int argc, char **argv)
         fread(stmp, 1, 8, fh);
 	if (memcmp(stmp,ARMAG,8))
 	{
-no_ar:
             fprintf(stderr, "tcc: ar: not an ar archive %s\n", argv[i_lib]);
             goto finish;
 	}
 	while (fread(&arhdr, 1, sizeof(arhdr), fh) == sizeof(arhdr)) {
 	    char *p, *e;
 
-	    if (memcmp(arhdr.ar_fmag, ARFMAG, 2))
-		goto no_ar;
+	    if (memcmp(arhdr.ar_fmag, ARFMAG, 2)) {
+		/* was: goto no_ar */
+		fprintf(stderr, "tcc: ar: not an ar archive %s\n", argv[i_lib]);
+		goto finish;
+	    }
 	    p = arhdr.ar_name;
 	    for (e = p + sizeof arhdr.ar_name; e > p && e[-1] == ' ';)
 		e--;

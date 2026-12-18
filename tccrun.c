@@ -822,6 +822,12 @@ found:
 
 static addr_t rt_printline_dwarf (rt_context *rc, addr_t wanted_pc, bt_info *bi)
 {
+/* was: label 'check_pc' inside the special-opcode branch */
+#define TAIL_check_pc do { \
+		if (pc >= wanted_pc && wanted_pc >= last_pc) \
+		    goto found; \
+		line += i; \
+	    } while (0)
     unsigned char *ln;
     unsigned char *cp;
     unsigned char *end;
@@ -996,10 +1002,7 @@ static addr_t rt_printline_dwarf (rt_context *rc, addr_t wanted_pc, bt_info *bi)
 			       max_ops_per_insn;
 		}
 		i = (int)((i - opcode_base) % line_range) + line_base;
-check_pc:
-		if (pc >= wanted_pc && wanted_pc >= last_pc)
-		    goto found;
-		line += i;
+		TAIL_check_pc;
 	    }
 	    else {
 	        switch (i) {
@@ -1056,7 +1059,8 @@ check_pc:
 		        opindex = (opindex + off) % max_ops_per_insn;
 		    }
 		    i = 0;
-		    goto check_pc;
+		    TAIL_check_pc; /* was: goto check_pc */
+		    break;
 	        case DW_LNS_advance_line:
 		    line += dwarf_read_sleb128(&ln, end);
 		    break;
@@ -1077,13 +1081,15 @@ check_pc:
 		        opindex = (opindex + off) % max_ops_per_insn;
 		    }
 		    i = 0;
-		    goto check_pc;
+		    TAIL_check_pc; /* was: goto check_pc */
+		    break;
 	        case DW_LNS_fixed_advance_pc:
 		    i = dwarf_read_2(ln, end);
 		    pc += i;
 		    opindex = 0;
 		    i = 0;
-		    goto check_pc;
+		    TAIL_check_pc; /* was: goto check_pc */
+		    break;
 	        default:
 		    for (j = 0; j < opcode_length[i - 1]; j++)
                         dwarf_read_uleb128 (&ln, end);
@@ -1102,6 +1108,7 @@ found:
         pstrcpy(bi->func, sizeof bi->func, function);
     bi->func_pc = func_addr;
     return (addr_t)func_addr;
+#undef TAIL_check_pc
 }
 /* ------------------------------------------------------------- */
 #ifndef CONFIG_TCC_BACKTRACE_ONLY

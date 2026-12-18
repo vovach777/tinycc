@@ -1474,7 +1474,7 @@ static int tcc_set_linker(TCCState *s, const char *optarg)
                 s->output_format = TCC_OUTPUT_FORMAT_COFF;
 #endif
             else
-                goto err;
+                return tcc_error_noabort("unsupported linker option '%s'", o.opt); /* was: goto err */
         } else if (link_option(&o, "export-all-symbols|export-dynamic|E")) {
             s->rdynamic = 1;
         } else if (link_option(&o, "rpath=")) {
@@ -1508,7 +1508,7 @@ static int tcc_set_linker(TCCState *s, const char *optarg)
             s->pe_stack_size = strtoul(o.arg, &end, 10);
         } else if (link_option(&o, "subsystem=")) {
             if (pe_setsubsy(s, o.arg) < 0)
-                goto err;
+                return tcc_error_noabort("unsupported linker option '%s'", o.opt); /* was: goto err */
 #elif defined TCC_TARGET_MACHO
         } else if (link_option(&o, "all_load")) {
 	    s->filetype |= AFF_WHOLE_ARCHIVE;
@@ -1530,7 +1530,6 @@ static int tcc_set_linker(TCCState *s, const char *optarg)
         } else if (o.match) {
             return 0; /* expecting argument with next '-Wl,' */
         } else {
-    err:
             return tcc_error_noabort("unsupported linker option '%s'", o.opt);
         }
         if (ignoring)
@@ -1856,6 +1855,17 @@ static void args_parser_add_file(TCCState *s, const char* filename, int filetype
 /* using * to argc/argv to let "tcc -ar" benefit from @listfile expansion */
 PUB_FUNC int tcc_parse_args(TCCState *s, int *pargc, char ***pargv)
 {
+/* was: label 'extra_action' inside the TCC_OPTION_ar case */
+#define TAIL_extra_action do { \
+            if (NULL == argv[0]) /* from tcc_set_options() */ \
+                return -1; \
+            if (!empty && x) \
+                return tcc_error_noabort("cannot parse %s here", r); \
+            --optind; \
+            *pargc = argc - optind; \
+            *pargv = argv + optind; \
+            return x; \
+        } while (0)
     TCCState *s1 = s;
     const TCCOption *popt;
     const char *optarg, *r;
@@ -1882,14 +1892,16 @@ PUB_FUNC int tcc_parse_args(TCCState *s, int *pargc, char ***pargv)
         if (r[0] != '-' || r[1] == '\0') { /* file or '-' (stdin) */
             args_parser_add_file(s, r, s->filetype);
             empty = 0;
-        dorun:
             if (run)
                 break;
             continue;
         }
         /* Also allow "tcc <files...> -run -- <args...>" */
-        if (r[1] == '-' && r[2] == '\0')
-            goto dorun;
+        if (r[1] == '-' && r[2] == '\0') {
+            if (run) /* was: goto dorun */
+                break;
+            continue;
+        }
 
         /* find option in table */
         for(popt = tcc_options; ; ++popt) {
@@ -2168,27 +2180,19 @@ PUB_FUNC int tcc_parse_args(TCCState *s, int *pargc, char ***pargv)
 #endif
         case TCC_OPTION_HELP:
             x = OPT_HELP;
-            goto extra_action;
+            TAIL_extra_action; /* was: goto extra_action */
         case TCC_OPTION_HELP2:
             x = OPT_HELP2;
-            goto extra_action;
+            TAIL_extra_action; /* was: goto extra_action */
         case TCC_OPTION_print_search_dirs:
             x = OPT_PRINT_DIRS;
-            goto extra_action;
+            TAIL_extra_action; /* was: goto extra_action */
         case TCC_OPTION_impdef:
             x = OPT_IMPDEF;
-            goto extra_action;
+            TAIL_extra_action; /* was: goto extra_action */
         case TCC_OPTION_ar:
             x = OPT_AR;
-        extra_action:
-            if (NULL == argv[0]) /* from tcc_set_options() */
-                return -1;
-            if (!empty && x)
-                return tcc_error_noabort("cannot parse %s here", r);
-            --optind;
-            *pargc = argc - optind;
-            *pargv = argv + optind;
-            return x;
+            TAIL_extra_action;
         default:
 unsupported_option:
             tcc_warning_c(warn_unsupported)("unsupported option '%s'", r);
@@ -2202,7 +2206,7 @@ unsupported_option:
         if (*run && tcc_set_options(s, run) < 0)
             return -1;
         x = 0, r = 0;
-        goto extra_action;
+        TAIL_extra_action; /* was: goto extra_action */
     }
     if (!empty)
         return 0;
