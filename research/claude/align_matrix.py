@@ -105,6 +105,30 @@ case("const_drop_warn", "int f(void){ static int x=8; const void *v=&x; return *
 # --- sizeof / offsetof unaffected ----------------------------------------------
 case("offsetof_basic", "struct S{char c; int i; i64 l;}; int f(void){ return (int)__builtin_offsetof(struct S,l)*10 + (int)__builtin_offsetof(struct S,i); }")
 
+# --- model v2: packed scalar typedef / struct typedef / __unaligned struct ptr (addendum v2) ---
+case("v2_packed_scalar_u32", "typedef unsigned U32u __attribute__((packed)); int f(void){ U32u *p=(U32u*)(BUF+1); return (int)(*p>>8); }", path="slow")
+case("v2_packed_scalar_u16_w", "typedef unsigned short U16u __attribute__((packed)); int f(void){ static unsigned char b[8]; U16u *p=(U16u*)(b+3); *p=0x1234; return b[3]+b[4]; }", path="slow")
+case("v2_packed_scalar_dbl", "typedef double Du __attribute__((packed)); int f(void){ static unsigned char b[16]; Du *p=(Du*)(b+5); *p=6.5; return (int)(*p*2); }", path="slow")
+case("v2_packed_scalar_to_aligned", "typedef unsigned U32u __attribute__((packed)); int f(void){ U32u *p=(U32u*)(BUF+1); unsigned *q=p; return (int)*q; }", "err")
+case("v2_packed_scalar_require", "typedef unsigned U32u __attribute__((packed)); int f(void){ U32u *p=(U32u*)(BUF+4); unsigned *q=__builtin_require_aligned(p,4); return (int)(*q & 0xff); }", path="fast", run=False)
+case("v2_enum_packed_size", "enum __attribute__((packed)) E {EA, EB}; int f(void){ return sizeof(enum E); }")
+case("v2_typedef_struct_tag_packed", "struct S{char c; int i;}; typedef struct S SP __attribute__((packed)); int f(void){ return sizeof(SP); }", "err")
+case("v2_typedef_anon_struct_packed_after", "typedef struct {char c; int i;} AP __attribute__((packed)); int f(void){ return sizeof(AP); }", "err")
+case("v2_typedef_struct_packed_inside", "typedef struct __attribute__((packed)) {char c; int i;} AQ; int f(void){ return sizeof(AQ); }")
+case("v2_typedef_union_packed_after", "union U{char c; int i;}; typedef union U UP __attribute__((packed)); int f(void){ return sizeof(UP); }", "err")
+case("v2_unaligned_struct_ptr_fields", "struct S{char c; int i; long long q; double d;}; int f(void){ static unsigned char b[64]; struct S __unaligned *p=(void*)(b+1); p->c=1; p->i=20; p->q=30; p->d=0.5; return p->c + p->i + (int)p->q + (int)(p->d*2); }", path="slow")
+case("v2_unaligned_struct_ptr_layout", "struct S{char c; int i; long long q;}; int f(void){ return (int)(sizeof(struct S)*10 + __builtin_offsetof(struct S,q)); }")
+case("v2_unaligned_struct_field_addr", "struct S{char c; int i;}; int f(void){ static unsigned char b[16]; struct S __unaligned *p=(void*)(b+1); int *ip=&p->i; return *ip; }", "err")
+case("v2_char_cast_keeps_A", "int f(void){ static int a[4]={1,2,3,4}; return *(int*)((char*)a + 4); }", path="fast")
+case("v2_short_cast_keeps_A", "int f(void){ static int a[4]={1,2,3,4}; return *(int*)(short*)a; }", path="fast")
+case("v2_ternary_sym", "int f(void){ static int a=1; static char b[4]; int c=1; int *p = c ? (void*)&a : (void*)b; return *p; }", "err")
+case("v2_addr_obj_aligned", "int f(void){ static char b[16] __attribute__((aligned(8)))={7}; int *p=(void*)&b; return *p; }", path="fast")
+case("v2_typedef_lower_err", "typedef int I1 __attribute__((aligned(1))); int f(void){ return 0; }", "err")
+case("v2_typedef_scalar_raise_err", "typedef int I8 __attribute__((aligned(8))); int f(void){ return 0; }", "err")
+case("v2_hint_returns_T", "int f(void){ static int x=5; int __unaligned *u=&x; int *p=__builtin_require_aligned(u,4); return *p; }", path="fast")
+case("v2_hint_bad_N", "int f(void){ static int x=5; int *p=&x; int *q=__builtin_assume_aligned(p,2); return *q; }", "err")
+case("v2_ptr_field_in_pack1", "struct __attribute__((packed)) P{char c; int *p;}; int f(void){ static int x=41; static struct P s; s.p=&x; return *s.p; }")
+
 
 def sh(cmd, cwd=None):
     return subprocess.run(cmd, cwd=cwd, env=ENV, capture_output=True, text=True, timeout=120)
@@ -125,7 +149,7 @@ def run_case(c, tmp):
     src = tmp / f"{c['name']}.c"
     src.write_text(PRE + c["body"] + f"\nint main(void){{ {c['main']} }}\n")
     res = {}
-    g = sh(["gcc", "-w", "-O0", str(src), "-o", str(tmp / "g.out")])
+    g = sh(["gcc", "-w", "-O0", "-D__unaligned=", str(src), "-o", str(tmp / "g.out")])
     res["gcc"] = sh([str(tmp / "g.out")]).returncode if g.returncode == 0 else f"gccerr"
     # ASTIR
     elf = tmp / f"{c['name']}.elf"
