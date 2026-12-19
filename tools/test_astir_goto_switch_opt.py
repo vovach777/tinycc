@@ -373,8 +373,184 @@ int main(void) {
     check_vs_gcc("goto_loop_crossing_1_2_3", src)
 
 
+
+def test_multi_tu_switch_and_goto_isolation():
+    """Verify per-TU uniqueness of _SWT_<tu_hash>_<id> tables and isolation of
+    identically named static functions with switch + loop-crossing goto (_gf)
+    across single-command, separate -c (both link orders), and .a via tcc_ar.py."""
+    tcc_ar = ROOT / "tools" / "tcc_ar.py"
+
+    # Case 1: exact reproducer from bugreport v1 (a.c, b.c, m.c -> rc == 132)
+    a_c = """
+static int v = 10;
+static int sw(int x){ switch(x){ case 1: return 100; case 2: return 200; } return 0; }
+int fa(void){ return v + sw(1); }
+"""
+    b_c = """
+static int v = 20;
+static int sw(int x){ switch(x){ case 5: return 1; case 7: return 2; case 9: return 3; } return 9; }
+int fb(void){ return v + sw(7); }
+"""
+    m_c = """
+int fa(void); int fb(void);
+int main(void){ return fa() + fb(); }
+"""
+
+    def run_multi_tu_case(name, files, order1, order2, lib_objs, main_obj, extra_inc=False):
+        with tempfile.TemporaryDirectory(prefix=f"astir_multitu_{name}_") as td:
+            td_p = Path(td)
+            for fname, content in files.items():
+                (td_p / fname).write_text(content)
+
+            c_sources = [str(td_p / f) for f in files if f.endswith(".c")]
+            gcc_bin = td_p / f"{name}_gcc"
+            gp = subprocess.run(["gcc", "-O0", "-w"] + (["-I", str(td_p)] if extra_inc else []) +
+                                c_sources + ["-o", str(gcc_bin)],
+                                capture_output=True, text=True)
+            assert gp.returncode == 0, f"{name}: gcc compile failed:\n{gp.stderr}"
+            gr = subprocess.run([str(gcc_bin)], capture_output=True, text=True)
+
+            inc_flags = ["-I", str(TCC_INC), "-I", str(LIBPY_INC)]
+            if extra_inc:
+                inc_flags += ["-I", str(td_p)]
+
+            # Compile each .c to .o separately
+            for f in files:
+                if f.endswith(".c"):
+                    obj = td_p / (Path(f).stem + ".o")
+                    cp = subprocess.run([str(ASTIR_TCC)] + inc_flags + ["-c", f, "-o", str(obj)],
+                                        cwd=str(td_p), capture_output=True, text=True)
+                    assert cp.returncode == 0, f"{name}: -c {f} failed:\n{cp.stderr}"
+
+            # Build .a via tools/tcc_ar.py
+            lib_a = td_p / f"lib{name}.a"
+            ap = subprocess.run([sys.executable, str(tcc_ar), "rcs", str(lib_a)] +
+                                [str(td_p / o) for o in lib_objs],
+                                capture_output=True, text=True)
+            assert ap.returncode == 0, f"{name}: tcc_ar failed:\n{ap.stderr}"
+
+            modes = [
+                ("single_cmd", [f for f in files if f.endswith(".c")]),
+                ("sep_order1", order1),
+                ("sep_order2", order2),
+                ("archive_a", [main_obj, str(lib_a)]),
+            ]
+            for mode, inputs in modes:
+                ebin = td_p / f"{name}_{mode}.elf"
+                lp = subprocess.run([str(ASTIR_TCC)] + inc_flags + inputs + ["-o", str(ebin)],
+                                    cwd=str(td_p), capture_output=True, text=True)
+                assert lp.returncode == 0, f"{name}/{mode}: link failed:\n{lp.stderr}"
+
+                pycode = extract_pycode(ebin)
+                assert "_SWT_811C9DC5_" not in pycode, (
+                    f"{name}/{mode}: empty-filename TU hash _SWT_811C9DC5_ found in .pycode!"
+                )
+                assert "raise _G_" not in pycode and "except _G_" not in pycode, (
+                    f"{name}/{mode}: unexpected _G_ exception in .pycode!"
+                )
+                swt_defs = re.findall(r"^(_SWT_[0-9A-F]+_\d+)\s*=", pycode, re.M)
+                assert len(swt_defs) == len(set(swt_defs)), (
+                    f"{name}/{mode}: duplicate _SWT_ definitions in .pycode: {swt_defs}"
+                )
+
+                rr = subprocess.run([sys.executable, str(ELF_RUN), str(ebin)],
+                                    capture_output=True, text=True)
+                assert rr.returncode == gr.returncode and rr.stdout == gr.stdout, (
+                    f"{name}/{mode}: mismatch vs gcc!\n"
+                    f"gcc rc={gr.returncode} out={gr.stdout!r}\n"
+                    f"astir rc={rr.returncode} out={rr.stdout!r}"
+                )
+
+    run_multi_tu_case(
+        "bugreport_abm",
+        {"a.c": a_c, "b.c": b_c, "m.c": m_c},
+        order1=["a.o", "b.o", "m.o"],
+        order2=["b.o", "a.o", "m.o"],
+        lib_objs=["a.o", "b.o"],
+        main_obj="m.o",
+    )
+
+    # Case 2: two TUs with identically named static functions containing switch,
+    # loop-crossing goto (_gf forward & backward), and a shared header static inline switch
+    shared_h = """
+static inline int hdr_sw(int x) {
+    switch (x) {
+        case 10: return 11;
+        case 20: return 22;
+        default: return 33;
+    }
+}
+"""
+    u1_c = """
+#include "shared_sw.h"
+static int worker(int n) {
+    int acc = 0, round = 0;
+again:
+    round++;
+    for (int i = 0; i < 4; i++) {
+        for (int j = 0; j < 4; j++) {
+            switch (i * 4 + j) {
+                case 0: acc += 1; break;
+                case 5: acc += 50; if (round < 2) goto again; break;
+                case 9: acc += 90; if (n == 1) goto out; break;
+                default: acc += 2; break;
+            }
+        }
+    }
+    acc += 1000;
+out:
+    return acc + hdr_sw(10);
+}
+int run_u1(int n) { return worker(n); }
+"""
+    u2_c = """
+#include "shared_sw.h"
+static int worker(int n) {
+    int acc = 0, round = 0;
+again:
+    round++;
+    for (int i = 0; i < 3; i++) {
+        int j = 0;
+        while (j < 3) {
+            j++;
+            switch (i * 3 + j) {
+                case 1: acc += 7; break;
+                case 4: acc += 40; if (round < 2) goto again; break;
+                case 8: acc += 80; if (n == 2) goto out; break;
+                default: acc += 3; break;
+            }
+        }
+    }
+    acc += 2000;
+out:
+    return acc + hdr_sw(20);
+}
+int run_u2(int n) { return worker(n); }
+"""
+    drv_c = r"""
+#include <stdio.h>
+int run_u1(int n);
+int run_u2(int n);
+int main(void) {
+    printf("u1=%d,%d u2=%d,%d\n", run_u1(0), run_u1(1), run_u2(0), run_u2(2));
+    return 0;
+}
+"""
+    run_multi_tu_case(
+        "static_sw_goto_tu",
+        {"shared_sw.h": shared_h, "u1.c": u1_c, "u2.c": u2_c, "drv.c": drv_c},
+        order1=["u1.o", "u2.o", "drv.o"],
+        order2=["u2.o", "u1.o", "drv.o"],
+        lib_objs=["u1.o", "u2.o"],
+        main_obj="drv.o",
+        extra_inc=True,
+    )
+    print("  [PASS] multi_tu_switch_and_goto_isolation (4 build modes x 2 suites, 0 _G_, unique _SWT_)")
+
+
 if __name__ == "__main__":
     print("Running test_astir_goto_switch_opt...")
     test_switch_comprehensive()
     test_goto_loop_crossing_1_2_3_levels()
+    test_multi_tu_switch_and_goto_isolation()
     print("ALL test_astir_goto_switch_opt PASSED")

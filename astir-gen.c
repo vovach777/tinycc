@@ -665,7 +665,18 @@ static AStrBuf sw_pytop_out;
 
 static unsigned int astir_tu_hash(void)
 {
-    const char *fn = (tcc_state && tcc_state->current_filename) ? tcc_state->current_filename : "";
+    const char *fn = NULL;
+    if (tcc_state && tcc_state->current_filename && tcc_state->current_filename[0]) {
+        fn = tcc_state->current_filename;
+    } else if (file) {
+        const BufferedFile *bf = file;
+        while (bf->prev)
+            bf = bf->prev;
+        fn = (bf->true_filename && bf->true_filename[0]) ? bf->true_filename
+           : (bf->filename[0] ? bf->filename : "");
+    } else {
+        fn = "";
+    }
     unsigned int h = 2166136261u;
     while (*fn) {
         h ^= (unsigned char)*fn++;
