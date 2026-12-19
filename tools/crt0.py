@@ -867,5 +867,35 @@ def compile_c_py(src: str, default_filename: str = "<c>") -> _types.CodeType:
     return _patch_code(code, default_filename)
 
 
+def va_bytes(p: int, sz: int) -> bytes:
+    return bytes(M.buf[p : p + sz])
+
+
+def va_pack(va_tuple) -> int:
+    if not va_tuple:
+        return 0
+    total = 0
+    for v in va_tuple:
+        if isinstance(v, (bytes, bytearray)):
+            total += (len(v) + 7) & ~7
+        else:
+            total += 8
+    p = _heap.malloc(total)
+    if not p:
+        raise MemoryError("out of memory")
+    off = p
+    for v in va_tuple:
+        if isinstance(v, (bytes, bytearray)):
+            M.buf[off : off + len(v)] = v
+            off += (len(v) + 7) & ~7
+        elif isinstance(v, float):
+            M.buf[off : off + 8] = _struct.pack("<d", v)
+            off += 8
+        else:
+            M.buf[off : off + 8] = _struct.pack("<Q", int(v) & 0xFFFFFFFFFFFFFFFF)
+            off += 8
+    return p
+
+
 # ---------- Convenience alias for self-referencing inline templates ----------
 _crt0 = __import__(__name__)

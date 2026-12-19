@@ -191,7 +191,7 @@ typedef struct {
     int is_agg;
 } LocalSlot;
 
-static LocalSlot cur_locals[512];
+static LocalSlot cur_locals[2048];
 static int nb_cur_locals = 0;
 
 static void clear_locals(void)
@@ -206,7 +206,19 @@ static int astir_is_py_keyword(const char *s)
         "break", "class", "continue", "def", "del", "elif", "else", "except",
         "finally", "for", "from", "global", "if", "import", "in", "is",
         "lambda", "nonlocal", "not", "or", "pass", "raise", "return", "try",
-        "while", "with", "yield", NULL
+        "while", "with", "yield",
+        /* ASTIR runtime cast/memory/stack helpers & Python builtins used by codegen */
+        "i8", "u8", "i16", "u16", "i32", "u32", "i64", "u64", "ptr", "f32", "f64",
+        "M", "SP", "HP", "int", "float", "bytes", "len", "range", "str", "dict", "list",
+        "ld_bool", "ld_i8", "ld_u8", "ld_i16", "ld_u16", "ld_i32", "ld_u32",
+        "ld_i64", "ld_u64", "ld_ptr", "ld_f32", "ld_f64",
+        "st_bool", "st_i8", "st_u8", "st_i16", "st_u16", "st_i32", "st_u32",
+        "st_i64", "st_u64", "st_ptr", "st_f32", "st_f64",
+        "ldu_bool", "ldu_i8", "ldu_u8", "ldu_i16", "ldu_u16", "ldu_i32", "ldu_u32",
+        "ldu_i64", "ldu_u64", "ldu_ptr", "ldu_f32", "ldu_f64",
+        "stu_bool", "stu_i8", "stu_u8", "stu_i16", "stu_u16", "stu_i32", "stu_u32",
+        "stu_i64", "stu_u64", "stu_ptr", "stu_f32", "stu_f64",
+        NULL
     };
     int i;
     for (i = 0; kws[i]; i++) {
@@ -305,7 +317,7 @@ static const char *register_slot_ex(long long off, const char *raw_name, const c
         if (raw_name && strcmp(cur_locals[i].name, raw_name) == 0)
             dup++;
     }
-    if (nb_cur_locals >= 512)
+    if (nb_cur_locals >= 2048)
         return "_overflow";
     LocalSlot *ls = &cur_locals[nb_cur_locals++];
     ls->off = off;
@@ -412,8 +424,25 @@ static void flush_pending_calls_except(int skip_r)
         if (i == skip_r)
             continue;
         if (reg_has_call[i] && reg_expr[i]) {
-            asb_printf(&func_body, "  CALL %s\n", reg_expr[i]);
-            reg_has_call[i] = 0;
+            int live = 0;
+            SValue *p;
+            for (p = vstack; p <= vtop; p++) {
+                if ((p->r & VT_VALMASK) == i || p->r2 == i) {
+                    live = 1;
+                    break;
+                }
+            }
+            if (live) {
+                char vname[32];
+                snprintf(vname, sizeof(vname), "_s%d", tmp_seq++);
+                asb_printf(&func_body, "  SET %s:%s = %s\n", vname, reg_ty[i], reg_expr[i]);
+                reg_has_call[i] = 0;
+                tcc_free(reg_expr[i]);
+                reg_expr[i] = astr_fmt("%s", vname);
+            } else {
+                asb_printf(&func_body, "  CALL %s\n", reg_expr[i]);
+                reg_has_call[i] = 0;
+            }
         }
     }
 }
@@ -483,6 +512,33 @@ static void snapshot_dependent_regs(const char *var_name, int skip_r)
         if (i == skip_r || !reg_expr[i])
             continue;
         if (!strstr(reg_expr[i], var_name))
+            continue;
+        for (p = vstack; p <= vtop; p++) {
+            if ((p->r & VT_VALMASK) == i || p->r2 == i) {
+                live = 1;
+                break;
+            }
+        }
+        if (live) {
+            char vname[32];
+            snprintf(vname, sizeof(vname), "_s%d", tmp_seq++);
+            asb_printf(&func_body, "  SET %s:%s = %s\n", vname, reg_ty[i], reg_expr[i]);
+            set_reg(i, astr_fmt("%s", vname), reg_ty[i], 0);
+        }
+    }
+}
+
+/* Snapshot any live abstract slot whose expression reads from memory (ld_ / ldu_)
+ * BEFORE a memory STORE or function call mutates memory (fixes global/ptr post-inc & aliasing). */
+static void snapshot_memory_regs(int skip_r)
+{
+    int i;
+    SValue *p;
+    for (i = 0; i < NB_REGS; i++) {
+        int live = 0;
+        if (i == skip_r || !reg_expr[i])
+            continue;
+        if (!strstr(reg_expr[i], "ld_") && !strstr(reg_expr[i], "ldu_"))
             continue;
         for (p = vstack; p <= vtop; p++) {
             if ((p->r & VT_VALMASK) == i || p->r2 == i) {
@@ -993,11 +1049,12 @@ ST_FUNC void astir_switch_end(void)
 
 ST_FUNC void astir_mark(const char *tag)
 {
-    int is_loop_begin = (strcmp(tag, "WHILE_BEGIN") == 0 || strcmp(tag, "FOR_BEGIN") == 0 ||
+    int is_loop_begin = (strcmp(tag, "WHILE_BEGIN") == 0 || strcmp(tag, "WHILE_COND") == 0 ||
+                         strcmp(tag, "FOR_BEGIN") == 0 || strcmp(tag, "FOR_COND") == 0 ||
                          strcmp(tag, "DO_BEGIN") == 0);
     int is_loop_end = (strcmp(tag, "WHILE_END") == 0 || strcmp(tag, "FOR_END") == 0 ||
                        strcmp(tag, "DO_END") == 0);
-    int is_begin = is_loop_begin || (strcmp(tag, "IF_BEGIN") == 0);
+    int is_begin = is_loop_begin || (strcmp(tag, "IF_BEGIN") == 0 || strcmp(tag, "IF_COND") == 0);
     int is_end = is_loop_end || (strcmp(tag, "IF_END") == 0);
     if (nocode_wanted & ~0x20000000)
         return;
@@ -1347,9 +1404,20 @@ ST_FUNC void store(int r, SValue *sv)
         return;
     int v = fr & VT_VALMASK;
     const char *ty = astir_ty(&sv->type);
-    const char *val = get_reg_expr(r);
+    int r_has_call = get_reg_has_call(r);
     clear_reg_has_call(r);
     flush_pending_calls_except(r);
+    if (v != VT_LOCAL || find_enclosing_agg(sv->c.i, NULL) != NULL) {
+        if (r_has_call && r >= 0 && r < NB_REGS) {
+            char tmp_name[32];
+            const char *rty = reg_ty[r];
+            snprintf(tmp_name, sizeof(tmp_name), "_s%d", tmp_seq++);
+            asb_printf(&func_body, "  SET %s:%s = %s\n", tmp_name, rty, get_reg_expr(r));
+            set_reg(r, astr_fmt("%s", tmp_name), rty, 0);
+        }
+        snapshot_memory_regs(-1);
+    }
+    const char *val = get_reg_expr(r);
 
     if (v == VT_LOCAL) {
         long long delta = 0;
@@ -1645,6 +1713,10 @@ ST_FUNC void gfunc_call(int nb_args)
         if (is_variadic && arg_idx >= fixed_params &&
             (is_fnptr_type(&asv->type) || is_func_type(&asv->type))) {
             asb_printf(&call_sb, "_fn_to_addr(%s)", ae);
+        } else if (is_variadic && arg_idx >= fixed_params &&
+                   (asv->type.t & VT_BTYPE) == VT_STRUCT) {
+            int align, sz = type_size(&asv->type, &align);
+            asb_printf(&call_sb, "_crt0.va_bytes(%s, %d)", ae, sz);
         } else {
             asb_append(&call_sb, ae, (int)strlen(ae));
         }
@@ -2666,7 +2738,14 @@ ST_FUNC void asm_instr(void)
     tcc_free(tmpl);
 }
 
-ST_FUNC void gen_va_start(void) { }
+ST_FUNC void gen_va_start(void)
+{
+    int r;
+    vtop--;
+    r = get_reg(RC_INT);
+    set_reg(r, tcc_strdup("_va_buf"), "ptr", 0);
+    vset(&char_pointer_type, r, 0);
+}
 ST_FUNC void gen_fill_nops(int bytes) { (void)bytes; }
 ST_FUNC void gen_vla_sp_save(int addr) { (void)addr; }
 ST_FUNC void gen_vla_sp_restore(int addr) { (void)addr; }
@@ -3269,7 +3348,7 @@ static void astir_materialize_to_pycode(TCCState *s1)
         PyBlockFrame stk[256];
         int sp = 0;
         int in_for_step = 0;
-        int in_func = 0;
+        int in_func = 0, func_uses_va_buf = 0;
         int func_has_stmt = 0;
         AddrVar func_av[256];
         int func_nav = 0;
@@ -3336,6 +3415,7 @@ static void astir_materialize_to_pycode(TCCState *s1)
                 asb_printf(&py, "):\n");
                 /* Pass 1: whole-function scan for addr(local) (D13) */
                 func_nav = 0;
+                func_uses_va_buf = 0;
                 {
                     int sp_scan = p;
                     while (sp_scan < end) {
@@ -3347,20 +3427,32 @@ static void astir_materialize_to_pycode(TCCState *s1)
                             if (mid == 0) (void)air_rd_uleb(air_sec->data, &sp_scan, end);
                         } else if (stag == AIR_COND || stag == AIR_CALL || stag == AIR_RETURN || stag == AIR_PY_STMT) {
                             int eidx = (int)air_rd_uleb(air_sec->data, &sp_scan, end);
-                            if (eidx) scan_expr_for_addr(strtab[eidx], func_av, &func_nav, 256);
+                            if (eidx) {
+                                scan_expr_for_addr(strtab[eidx], func_av, &func_nav, 256);
+                                if (strstr(strtab[eidx], "_va_buf")) func_uses_va_buf = 1;
+                            }
                         } else if (stag == AIR_SET) {
                             int sn = (int)air_rd_uleb(air_sec->data, &sp_scan, end);
                             int st = (int)air_rd_uleb(air_sec->data, &sp_scan, end);
                             int se = (int)air_rd_uleb(air_sec->data, &sp_scan, end);
                             (void)sn; (void)st;
-                            if (se) scan_expr_for_addr(strtab[se], func_av, &func_nav, 256);
+                            if (se) {
+                                scan_expr_for_addr(strtab[se], func_av, &func_nav, 256);
+                                if (strstr(strtab[se], "_va_buf")) func_uses_va_buf = 1;
+                            }
                         } else if (stag == AIR_STORE) {
                             int st = (int)air_rd_uleb(air_sec->data, &sp_scan, end);
                             int sa = (int)air_rd_uleb(air_sec->data, &sp_scan, end);
                             int sv = (int)air_rd_uleb(air_sec->data, &sp_scan, end);
                             (void)st;
-                            if (sa) scan_expr_for_addr(strtab[sa], func_av, &func_nav, 256);
-                            if (sv) scan_expr_for_addr(strtab[sv], func_av, &func_nav, 256);
+                            if (sa) {
+                                scan_expr_for_addr(strtab[sa], func_av, &func_nav, 256);
+                                if (strstr(strtab[sa], "_va_buf")) func_uses_va_buf = 1;
+                            }
+                            if (sv) {
+                                scan_expr_for_addr(strtab[sv], func_av, &func_nav, 256);
+                                if (strstr(strtab[sv], "_va_buf")) func_uses_va_buf = 1;
+                            }
                         } else if (stag == AIR_EXCEPT || stag == AIR_RAISE || stag == AIR_PY_TOP) {
                             (void)air_rd_uleb(air_sec->data, &sp_scan, end);
                         } else if (stag == AIR_LINE) {
@@ -3394,6 +3486,9 @@ static void astir_materialize_to_pycode(TCCState *s1)
                     py_indent(&py, 2); asb_printf(&py, "_hf = builtin_malloc(%d)\n", fsz);
                     py_indent(&py, 2); asb_printf(&py, "if not _hf: raise MemoryError('out of memory')\n");
                     py_indent(&py, 2); asb_printf(&py, "_af = _hf\n");
+                    if (func_uses_va_buf) {
+                        py_indent(&py, 1); asb_printf(&py, "_va_buf = _crt0.va_pack(_va)\n");
+                    }
                     py_indent(&py, 1); asb_printf(&py, "try:\n");
                     depth = 2;
                     func_has_stmt = 0;
@@ -3430,6 +3525,11 @@ static void astir_materialize_to_pycode(TCCState *s1)
                             }
                         }
                     }
+                } else if (func_uses_va_buf) {
+                    py_indent(&py, 1); asb_printf(&py, "_va_buf = _crt0.va_pack(_va)\n");
+                    py_indent(&py, 1); asb_printf(&py, "try:\n");
+                    depth = 2;
+                    func_has_stmt = 0;
                 } else {
                     depth = 1;
                     func_has_stmt = 0;
@@ -3443,12 +3543,18 @@ static void astir_materialize_to_pycode(TCCState *s1)
                         py_indent(&py, depth);
                         asb_printf(&py, "pass\n");
                     }
-                    if (func_nav > 0) {
+                    if (func_nav > 0 || func_uses_va_buf) {
                         py_indent(&py, 1); asb_printf(&py, "finally:\n");
-                        py_indent(&py, 2); asb_printf(&py, "if _hf:\n");
-                        py_indent(&py, 3); asb_printf(&py, "builtin_free(_hf)\n");
-                        py_indent(&py, 2); asb_printf(&py, "else:\n");
-                        py_indent(&py, 3); asb_printf(&py, "SP = _sp0\n");
+                        if (func_uses_va_buf) {
+                            py_indent(&py, 2); asb_printf(&py, "if _va_buf:\n");
+                            py_indent(&py, 3); asb_printf(&py, "builtin_free(_va_buf)\n");
+                        }
+                        if (func_nav > 0) {
+                            py_indent(&py, 2); asb_printf(&py, "if _hf:\n");
+                            py_indent(&py, 3); asb_printf(&py, "builtin_free(_hf)\n");
+                            py_indent(&py, 2); asb_printf(&py, "else:\n");
+                            py_indent(&py, 3); asb_printf(&py, "SP = _sp0\n");
+                        }
                     }
                     asb_printf(&py, "\n");
                     in_func = 0;

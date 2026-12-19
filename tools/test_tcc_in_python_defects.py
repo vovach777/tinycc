@@ -1,0 +1,188 @@
+#!/usr/bin/env python3
+"""Regression tests for the 7 ASTIR defects uncovered while bringing up TinyCC in Python."""
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+ASTIR = ROOT / "astir-tcc"
+ELF_RUN = ROOT / "tools" / "elf_run.py"
+LIBPY_ROOT = Path(os.environ.get("LIBPY_ROOT", str(ROOT.parent / "libpy_repo"))).resolve()
+ENV = dict(os.environ, LIBPY_ROOT=str(LIBPY_ROOT), PYTHONPATH=f"{LIBPY_ROOT}:{ROOT / 'tools'}")
+
+
+def run_cmd(cmd, cwd=None):
+    return subprocess.run(cmd, cwd=cwd, env=ENV, capture_output=True, text=True)
+
+
+def run_both(name, code, expected_rc=0, expected_out=None):
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        src = tmp / f"{name}.c"
+        src.write_text(code)
+
+        # Native gcc reference
+        gexe = tmp / "g.out"
+        r = run_cmd(["gcc", "-w", "-O0", str(src), "-o", str(gexe)])
+        assert r.returncode == 0, f"{name}: gcc compile failed:\n{r.stderr}"
+        gr = run_cmd([str(gexe)])
+        assert gr.returncode == expected_rc, f"{name}: gcc rc={gr.returncode}, expected {expected_rc}"
+        if expected_out is not None:
+            assert gr.stdout == expected_out, f"{name}: gcc stdout={gr.stdout!r}, expected {expected_out!r}"
+
+        # ASTIR compile + run
+        aelf = tmp / "a.elf"
+        r = run_cmd([
+            str(ASTIR), "-w", "-nostdinc",
+            f"-I{ROOT / 'include'}", f"-I{LIBPY_ROOT / 'libpy' / 'include'}",
+            str(src), "-o", str(aelf),
+        ])
+        assert r.returncode == 0, f"{name}: astir compile failed:\n{r.stderr}"
+        ar = run_cmd([sys.executable, str(ELF_RUN), str(aelf)])
+        assert not ar.stderr.strip(), f"{name}: astir stderr:\n{ar.stderr}"
+        assert ar.returncode == gr.returncode, f"{name}: astir rc={ar.returncode} != gcc rc={gr.returncode}"
+        assert ar.stdout == gr.stdout, f"{name}: astir stdout={ar.stdout!r} != gcc stdout={gr.stdout!r}"
+    print(f"PASS {name} (rc={expected_rc})")
+
+
+def main():
+    # Defect 1: Runtime helper / builtin name shadowing (local variable named `ptr`, `i32`, `len`)
+    run_both("d1_runtime_name_shadowing", """
+#include <stdio.h>
+struct S { int a; int b; };
+int f(struct S *p) {
+    int *ptr = &p->b;
+    int i32 = 10;
+    int len = 5;
+    return *ptr + i32 + len;
+}
+int main(void) {
+    struct S s = { 7, 27 };
+    return f(&s);
+}
+""", expected_rc=42)
+
+    # Defect 2: va_start / va_arg / vsnprintf variadic forwarding
+    run_both("d2_va_start_vsnprintf", """
+#include <stdarg.h>
+#include <stdio.h>
+#include <string.h>
+static int fmt(char *buf, int sz, const char *f, ...) {
+    va_list ap;
+    int n;
+    va_start(ap, f);
+    n = vsnprintf(buf, sz, f, ap);
+    va_end(ap);
+    return n;
+}
+static int sum_va(int count, ...) {
+    va_list ap;
+    int total = 0, i;
+    va_start(ap, count);
+    for (i = 0; i < count; i++)
+        total += va_arg(ap, int);
+    va_end(ap);
+    return total;
+}
+int main(void) {
+    char buf[64];
+    fmt(buf, sizeof(buf), "%s=%d", "ans", sum_va(4, 10, 11, 12, 9));
+    printf("%s\\n", buf);
+    return strcmp(buf, "ans=42") == 0 ? 42 : 1;
+}
+""", expected_rc=42, expected_out="ans=42\n")
+
+    # Defect 3: Global/memory post-increment aliasing (tok_ident++)
+    run_both("d3_global_postinc", """
+struct Tok { int id; };
+static int tok_ident = 10;
+static void assign_tok(struct Tok *ts) {
+    ts->id = tok_ident++;
+}
+int main(void) {
+    struct Tok a, b;
+    assign_tok(&a);
+    assign_tok(&b);
+    /* a.id must be 10, b.id must be 11, tok_ident must be 12 */
+    return (a.id == 10 && b.id == 11 && tok_ident == 12) ? 42 : (a.id * 100 + b.id);
+}
+""", expected_rc=42)
+
+    # Defect 4: Untyped temp stack slot reuse (double temp followed by pointer temp in same expr/func)
+    run_both("d4_temp_slot_type_reuse", """
+static int use_both(unsigned long long u, int *arr) {
+    double d = (double)u;
+    int *p = arr + 1;
+    int v = (int)d + *p;
+    return v;
+}
+int main(void) {
+    int a[3] = { 10, 32, 99 };
+    return use_both(10ULL, a);
+}
+""", expected_rc=42)
+
+    # Defect 5: Double-call in flush_pending_calls_except (*(unsigned char *)f() = 0)
+    run_both("d5_flush_pending_calls_double_call", """
+static unsigned char buf[8];
+static int calls = 0;
+static void *alloc_byte(int n) {
+    void *p = &buf[calls];
+    calls += n;
+    return p;
+}
+int main(void) {
+    *(unsigned char *)alloc_byte(1) = 42;
+    return (calls == 1 && buf[0] == 42) ? 42 : (calls * 100 + buf[0]);
+}
+""", expected_rc=42)
+
+    # Defect 6: if/else with label/goto inside switch (sw_stk.nest missed IF_COND/WHILE_COND/FOR_COND)
+    run_both("d6_if_else_label_inside_switch", """
+static int f(int k, int flag) {
+    int r = 0;
+    switch (k) {
+    case 1:
+        if (flag) {
+            r = 10;
+            goto done_case;
+        done_case:
+            r += 32;
+        } else {
+            r = 99;
+        }
+        break;
+    default:
+        r = 7;
+        break;
+    }
+    return r;
+}
+int main(void) {
+    return (f(1, 1) == 42 && f(1, 0) == 99 && f(2, 0) == 7) ? 42 : 1;
+}
+""", expected_rc=42)
+
+    # Defect 7: Chained assignment with function call (a = b = f()) calling f() twice
+    run_both("d7_chained_assign_call", """
+struct Pair { long long v1; long long v2; };
+static int calls = 0;
+static long long next_val(void) {
+    calls++;
+    return 20 + calls;
+}
+int main(void) {
+    struct Pair p = { 0, 0 };
+    p.v1 = p.v2 = next_val();
+    /* next_val() must be called ONCE -> calls == 1, v1 == v2 == 21 */
+    return (calls == 1 && p.v1 == 21 && p.v2 == 21) ? 42 : (calls * 100 + (int)p.v1);
+}
+""", expected_rc=42)
+
+    print("ALL 7 TCC-IN-PYTHON DEFECT REGRESSION TESTS PASSED!")
+
+
+if __name__ == "__main__":
+    main()

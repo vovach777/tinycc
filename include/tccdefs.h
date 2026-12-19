@@ -186,9 +186,9 @@
     #define __uint128_t struct __uint128__
 
     /* __builtin_va_list */
-#if defined TCC_TARGET_PCCIR
+#if defined TCC_TARGET_PCCIR || defined TCC_TARGET_ASTIR
     typedef char *__builtin_va_list;
-    #define __builtin_va_arg(ap, t) (*(t *)((ap += 8) - 8))
+    #define __builtin_va_arg(ap, t) (*(t *)__builtin_assume_aligned(((ap) += ((sizeof(t) + 7) & ~7)) - ((sizeof(t) + 7) & ~7), 8))
     #define __builtin_va_copy(dest, src) ((dest) = (src))
 #elif defined __x86_64__
 #if !defined _WIN32

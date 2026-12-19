@@ -260,9 +260,9 @@ int abs(int x) {
     if (x < 0) return -x;
     return x;
 }
-int open(long path, int flags, int mode) {
+int open(long path, int flags, ...) {
     int r;
-    __asm__("%0 = _libpy_rt.libc.open(%1, %2, %3)" : "=r"(r) : "r"(path), "r"(flags), "r"(mode));
+    __asm__("%0 = _libpy_rt.libc.open(%1, %2, _va[0] if _va else 0o666)" : "=r"(r) : "r"(path), "r"(flags));
     return r;
 }
 int close(int fd) {
@@ -297,6 +297,203 @@ double fmod(double x, double y)  { double r; __asm__("%0 = _libpy_rt.libm.fmod(%
 double atan2(double y, double x) { double r; __asm__("%0 = _libpy_rt.libm.atan2(%1, %2)" : "=r"(r) : "r"(y), "r"(x)); return r; }
 double hypot(double x, double y) { double r; __asm__("%0 = _libpy_rt.libm.hypot(%1, %2)" : "=r"(r) : "r"(x), "r"(y)); return r; }
 double ldexp(double x, int e)    { double r; __asm__("%0 = _libpy_rt.libm.ldexp(%1, %2)" : "=r"(r) : "r"(x), "r"(e)); return r; }
+double ldexpl(double x, int e)   { double r; __asm__("%0 = _libpy_rt.libm.ldexpl(%1, %2)" : "=r"(r) : "r"(x), "r"(e)); return r; }
+
+/* --- Extended Stdio --- */
+long fdopen(int fd, long mode) {
+    long r;
+    __asm__("%0 = _libpy_rt.stdio.fdopen(%1, %2)" : "=r"(r) : "r"(fd), "r"(mode));
+    return r;
+}
+int fputc(int c, long fp) {
+    int r;
+    __asm__("%0 = _libpy_rt.stdio.fputc(%1, %2)" : "=r"(r) : "r"(c), "r"(fp));
+    return r;
+}
+int putc(int c, long fp) {
+    int r;
+    __asm__("%0 = _libpy_rt.stdio.fputc(%1, %2)" : "=r"(r) : "r"(c), "r"(fp));
+    return r;
+}
+int fputs(long s, long fp) {
+    int r;
+    __asm__("%0 = _libpy_rt.stdio.fputs(%1, %2)" : "=r"(r) : "r"(s), "r"(fp));
+    return r;
+}
+int fseek(long fp, long off, int whence) {
+    int r;
+    __asm__("%0 = _libpy_rt.stdio.fseek(%1, %2, %3)" : "=r"(r) : "r"(fp), "r"(off), "r"(whence));
+    return r;
+}
+long ftell(long fp) {
+    long r;
+    __asm__("%0 = _libpy_rt.stdio.ftell(%1)" : "=r"(r) : "r"(fp));
+    return r;
+}
+int ungetc(int c, long fp) {
+    int r;
+    __asm__("%0 = _libpy_rt.stdio.ungetc(%1, %2)" : "=r"(r) : "r"(c), "r"(fp));
+    return r;
+}
+void rewind(long fp) {
+    __asm__("_libpy_rt.stdio.rewind(%0)" : : "r"(fp));
+}
+int feof(long fp) {
+    int r;
+    __asm__("%0 = _libpy_rt.stdio.feof(%1)" : "=r"(r) : "r"(fp));
+    return r;
+}
+int ferror(long fp) {
+    int r;
+    __asm__("%0 = _libpy_rt.stdio.ferror(%1)" : "=r"(r) : "r"(fp));
+    return r;
+}
+void clearerr(long fp) {
+    __asm__("_libpy_rt.stdio.clearerr(%0)" : : "r"(fp));
+}
+
+/* --- Extended Libc (FS, env, strings, numbers, time, sort, process) --- */
+long __errno_location(void) {
+    long r;
+    __asm__("%0 = _libpy_rt.libc.errno_location()" : "=r"(r));
+    return r;
+}
+long strerror(int errnum) {
+    long r;
+    __asm__("%0 = _libpy_rt.libc.strerror(%1)" : "=r"(r) : "r"(errnum));
+    return r;
+}
+long lseek(int fd, long off, int whence) {
+    long r;
+    __asm__("%0 = _libpy_rt.libc.lseek(%1, %2, %3)" : "=r"(r) : "r"(fd), "r"(off), "r"(whence));
+    return r;
+}
+int remove(long path) {
+    int r;
+    __asm__("%0 = _libpy_rt.libc.remove(%1)" : "=r"(r) : "r"(path));
+    return r;
+}
+int unlink(long path) {
+    int r;
+    __asm__("%0 = _libpy_rt.libc.unlink(%1)" : "=r"(r) : "r"(path));
+    return r;
+}
+long getcwd(long buf, long sz) {
+    long r;
+    __asm__("%0 = _libpy_rt.libc.getcwd(%1, %2)" : "=r"(r) : "r"(buf), "r"(sz));
+    return r;
+}
+long realpath(long path, long resolved) {
+    long r;
+    __asm__("%0 = _libpy_rt.libc.realpath(%1, %2)" : "=r"(r) : "r"(path), "r"(resolved));
+    return r;
+}
+long getenv(long name) {
+    long r;
+    __asm__("%0 = _libpy_rt.libc.getenv(%1)" : "=r"(r) : "r"(name));
+    return r;
+}
+long strpbrk(long s, long accept) {
+    long r;
+    __asm__("%0 = _libpy_rt.libc.strpbrk(%1, %2)" : "=r"(r) : "r"(s), "r"(accept));
+    return r;
+}
+long memchr(long s, int c, long n) {
+    long r;
+    __asm__("%0 = _libpy_rt.libc.memchr(%1, %2, %3)" : "=r"(r) : "r"(s), "r"(c), "r"(n));
+    return r;
+}
+long strtol(long s, long endp, int base) {
+    long r;
+    __asm__("%0 = _libpy_rt.libc.strtol(%1, %2, %3)" : "=r"(r) : "r"(s), "r"(endp), "r"(base));
+    return r;
+}
+unsigned long strtoul(long s, long endp, int base) {
+    unsigned long r;
+    __asm__("%0 = _libpy_rt.libc.strtoul(%1, %2, %3)" : "=r"(r) : "r"(s), "r"(endp), "r"(base));
+    return r;
+}
+unsigned long long strtoull(long s, long endp, int base) {
+    unsigned long long r;
+    __asm__("%0 = _libpy_rt.libc.strtoull(%1, %2, %3)" : "=r"(r) : "r"(s), "r"(endp), "r"(base));
+    return r;
+}
+double strtod(long s, long endp) {
+    double r;
+    __asm__("%0 = _libpy_rt.libc.strtod(%1, %2)" : "=r"(r) : "r"(s), "r"(endp));
+    return r;
+}
+float strtof(long s, long endp) {
+    float r;
+    __asm__("%0 = _libpy_rt.libc.strtof(%1, %2)" : "=r"(r) : "r"(s), "r"(endp));
+    return r;
+}
+double strtold(long s, long endp) {
+    double r;
+    __asm__("%0 = _libpy_rt.libc.strtold(%1, %2)" : "=r"(r) : "r"(s), "r"(endp));
+    return r;
+}
+long time(long tloc) {
+    long r;
+    __asm__("%0 = _libpy_rt.libc.time(%1)" : "=r"(r) : "r"(tloc));
+    return r;
+}
+int gettimeofday(long tv, long tz) {
+    int r;
+    __asm__("%0 = _libpy_rt.libc.gettimeofday(%1, %2)" : "=r"(r) : "r"(tv), "r"(tz));
+    return r;
+}
+long localtime(long tptr) {
+    long r;
+    __asm__("%0 = _libpy_rt.libc.localtime(%1)" : "=r"(r) : "r"(tptr));
+    return r;
+}
+void qsort(long base, long nmemb, long size, long cmp) {
+    __asm__("_libpy_rt.libc.qsort(%0, %1, %2, lambda _a, _b: _fn_call(%3, _a, _b))" : : "r"(base), "r"(nmemb), "r"(size), "r"(cmp));
+}
+int setjmp(long buf) {
+    return 0;
+}
+void longjmp(long buf, int val) {
+    __asm__("_libpy_rt.libc.longjmp(%0, %1)" : : "r"(buf), "r"(val));
+}
+void exit(int code) {
+    __asm__("_libpy_rt.stdio.flush_out(); raise SystemExit(int(%0) & 0xFF)" : : "r"(code));
+}
+void __cpyast_assert_fail(long file, int line, long expr) {
+    __asm__(
+        "_ef = builtin_mem.find(b'\\x00', %0); _ee = builtin_mem.find(b'\\x00', %2)\n"
+        "import sys as _sys\n"
+        "_sf = bytes(builtin_mem[%0:_ef]).decode('latin1'); _se = bytes(builtin_mem[%2:_ee]).decode('latin1')\n"
+        "_sys.stderr.write('Assertion failed: ' + _se + ' at ' + _sf + ':' + str(%1) + '\\n')\n"
+        "raise SystemExit(1)"
+        : : "r"(file), "r"(line), "r"(expr)
+    );
+}
+int execvp(long file, long argv) {
+    int r;
+    __asm__(
+        "import os as _os\n"
+        "_ef = builtin_mem.find(b'\\x00', %1)\n"
+        "_fn = bytes(builtin_mem[%1:_ef]).decode('latin1')\n"
+        "_args = []; _p = %2\n"
+        "while True:\n"
+        "    _ap = ld_ptr(_p)\n"
+        "    if not _ap: break\n"
+        "    _ea = builtin_mem.find(b'\\x00', _ap)\n"
+        "    _args.append(bytes(builtin_mem[_ap:_ea]).decode('latin1'))\n"
+        "    _p += 8\n"
+        "_os.execvp(_fn, _args)\n"
+        "%0 = -1"
+        : "=r"(r) : "r"(file), "r"(argv)
+    );
+    return r;
+}
+unsigned long long __fixunsdfdi(double x) {
+    unsigned long long r;
+    __asm__("%0 = int(%1) & 0xFFFFFFFFFFFFFFFF" : "=r"(r) : "r"(x));
+    return r;
+}
 """
 
 
