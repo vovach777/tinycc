@@ -1065,6 +1065,39 @@ ST_FUNC DLLReference *tcc_add_dllref(TCCState *s1, const char *dllname, int leve
     return ref;
 }
 
+#ifdef TCC_TARGET_MACHO
+/* .dylib / .tbd (was: label case_dyn_or_tbd in tcc_add_binary) */
+static int macho_add_dyn_or_tbd(TCCState *s1, int flags, const char *filename, int fd, int obj_type)
+{
+    int ret = 0;
+        if (s1->output_type == TCC_OUTPUT_MEMORY) {
+#ifdef TCC_IS_NATIVE
+            void* dl;
+            const char* soname = filename;
+            char *tmp = 0;
+            if (obj_type != AFF_BINTYPE_DYN) {
+                tmp = macho_tbd_soname(fd);
+                if (tmp)
+                    soname = tmp;
+            }
+            dl = dlopen(soname, RTLD_GLOBAL | RTLD_LAZY);
+            if (dl)
+                tcc_add_dllref(s1, soname, 0)->handle = dl;
+            else
+                ret = FILE_NOT_RECOGNIZED;
+	    tcc_free(tmp);
+#endif
+        } else if (obj_type == AFF_BINTYPE_DYN) {
+            ret = macho_load_dll(s1, fd, filename, (flags & AFF_REFERENCED_DLL) != 0);
+        } else {
+            ret = macho_load_tbd(s1, fd, filename, (flags & AFF_REFERENCED_DLL) != 0);
+        }
+        if (ret)
+            ret = FILE_NOT_RECOGNIZED;
+    return ret;
+}
+#endif
+
 static int tcc_add_binary(TCCState *s1, int flags, const char *filename, int fd)
 {
     ElfW(Ehdr) ehdr;
@@ -1107,41 +1140,20 @@ static int tcc_add_binary(TCCState *s1, int flags, const char *filename, int fd)
 
 #elif defined TCC_TARGET_MACHO
     case AFF_BINTYPE_DYN:
-    case_dyn_or_tbd:
-        if (s1->output_type == TCC_OUTPUT_MEMORY) {
-#ifdef TCC_IS_NATIVE
-            void* dl;
-            const char* soname = filename;
-            char *tmp = 0;
-            if (obj_type != AFF_BINTYPE_DYN) {
-                tmp = macho_tbd_soname(fd);
-                if (tmp)
-                    soname = tmp;
-            }
-            dl = dlopen(soname, RTLD_GLOBAL | RTLD_LAZY);
-            if (dl)
-                tcc_add_dllref(s1, soname, 0)->handle = dl;
-            else
-                ret = FILE_NOT_RECOGNIZED;
-	    tcc_free(tmp);
-#endif
-        } else if (obj_type == AFF_BINTYPE_DYN) {
-            ret = macho_load_dll(s1, fd, filename, (flags & AFF_REFERENCED_DLL) != 0);
-        } else {
-            ret = macho_load_tbd(s1, fd, filename, (flags & AFF_REFERENCED_DLL) != 0);
-        }
-        if (ret)
-            ret = FILE_NOT_RECOGNIZED;
+        ret = macho_add_dyn_or_tbd(s1, flags, filename, fd, obj_type);
         break;
 
     default:
     {
         const char *ext = tcc_fileextension(filename);
-        if (!strcmp(ext, ".tbd"))
-            goto case_dyn_or_tbd;
+        if (!strcmp(ext, ".tbd")) {
+            ret = macho_add_dyn_or_tbd(s1, flags, filename, fd, obj_type);
+            break;
+        }
         if (!strcmp(ext, ".dylib")) {
             obj_type = AFF_BINTYPE_DYN;
-            goto case_dyn_or_tbd;
+            ret = macho_add_dyn_or_tbd(s1, flags, filename, fd, obj_type);
+            break;
         }
         ret = FILE_NOT_RECOGNIZED;
         break;
@@ -1368,11 +1380,13 @@ struct lopt {
 };
 
 /* match linker option */
+/* was: label succ */
+#define TAIL_succ do { o->arg = p; return r; } while (0)
 static int link_option(struct lopt *o, const char *q)
 {
     const char *p;
     int c, r;
-redo:
+  for (;;) { /* 'continue' = try next '|' alternative (was: goto redo) */
     /* there should be 1 or 2 dashes */
     p = o->opt;
     if (*p++ != '-')
@@ -1391,33 +1405,34 @@ redo:
     }
     while ((c = *q) == *p) {
         if (c == '\0')
-            goto succ; /* -Wl,-opt */
+            TAIL_succ; /* -Wl,-opt */
         ++p;
         if (c == '=')
-            goto succ; /* -Wl,-opt=arg */
+            TAIL_succ; /* -Wl,-opt=arg */
         ++q;
     }
     if (*p == '\0') {
         if (c == '|')
-            goto succ;
+            TAIL_succ;
         if (c == '=' || c == ':') {
             if (o->s->link_optind + 1 < o->s->link_argc) {
                 p = o->s->link_argv[++o->s->link_optind];
-                goto succ; /* -Wl,-opt,arg */
+                TAIL_succ; /* -Wl,-opt,arg */
             }
             o->match = 1; /* -Wl,-opt -Wl,arg */
             return 0;
         }
     } else if (c == ':')
-        goto succ; /* -Wl,-Iarg */
+        TAIL_succ; /* -Wl,-Iarg */
+    c = 0;
     while (*q)
-        if (*q++ == '|')
-            goto redo;
-    return 0;
-succ:
-    o->arg = p;
-    //printf("set %s '%s'\n", o->opt, o->arg);
-    return r;
+        if (*q++ == '|') {
+            c = '|';
+            break;
+        }
+    if (c != '|')
+        return 0;
+  }
 }
 
 static void args_parser_add_file(TCCState *s, const char* filename, int filetype);
@@ -1856,6 +1871,18 @@ static void args_parser_add_file(TCCState *s, const char* filename, int filetype
 PUB_FUNC int tcc_parse_args(TCCState *s, int *pargc, char ***pargv)
 {
 /* was: label 'extra_action' inside the TCC_OPTION_ar case */
+/* tails of the option switch in tcc_parse_args() (were labels) */
+#define TAIL_enable_backtrace do { \
+            s->do_backtrace = 1; \
+            if (0 == s->do_debug) \
+                s->do_debug = 1; \
+	    s->dwarf = CONFIG_DWARF_VERSION; } while (0)
+#define TAIL_set_output_type do { \
+            if (s->output_type) \
+                tcc_warning("-%s: overriding compiler action already specified", popt->name); \
+            s->output_type = x; } while (0)
+#define TAIL_unsupported_option \
+            tcc_warning_c(warn_unsupported)("unsupported option '%s'", r)
 #define TAIL_extra_action do { \
             if (NULL == argv[0]) /* from tcc_set_options() */ \
                 return -1; \
@@ -1952,23 +1979,19 @@ PUB_FUNC int tcc_parse_args(TCCState *s, int *pargc, char ***pargv)
 #ifdef CONFIG_TCC_BACKTRACE
         case TCC_OPTION_bt:
             s->rt_num_callers = atoi(optarg); /* zero = default (6) */
-            goto enable_backtrace;
-        enable_backtrace:
-            s->do_backtrace = 1;
-            if (0 == s->do_debug)
-                s->do_debug = 1;
-	    s->dwarf = CONFIG_DWARF_VERSION;
+            TAIL_enable_backtrace;
             break;
 #ifdef CONFIG_TCC_BCHECK
         case TCC_OPTION_b:
             s->do_bounds_check = 1;
-            goto enable_backtrace;
+            TAIL_enable_backtrace;
+            break;
 #endif
 #endif
         case TCC_OPTION_g:
             s->do_debug = 2;
             s->dwarf = CONFIG_DWARF_VERSION;
-        g_redo:
+          for (;;) { /* 'continue' = was: goto g_redo */
             if (strstart("dwarf", &optarg)) {
                 s->dwarf = (*optarg) ? (0 - atoi(optarg)) : DEFAULT_DWARF_VERSION;
             } else if (0 == strcmp("stabs", optarg)) {
@@ -1977,19 +2000,18 @@ PUB_FUNC int tcc_parse_args(TCCState *s, int *pargc, char ***pargv)
                 x = *optarg++ - '0';
                 /* -g0 = no info, -g1 = lines/functions only, -g2 = full info */
                 s->do_debug = x > 2 ? 2 : x == 0 && s->do_backtrace ? 1 : x;
-                goto g_redo;
+                continue;
 #ifdef TCC_TARGET_PE
             } else if (0 == strcmp(".pdb", optarg)) {
                 s->dwarf = 5, s->do_debug |= 16;
 #endif
             }
             break;
+          }
+            break;
         case TCC_OPTION_c:
             x = TCC_OUTPUT_OBJ;
-        set_output_type:
-            if (s->output_type)
-                tcc_warning("-%s: overriding compiler action already specified", popt->name);
-            s->output_type = x;
+            TAIL_set_output_type;
             break;
         case TCC_OPTION_d:
             if (*optarg == 'D')
@@ -2001,7 +2023,7 @@ PUB_FUNC int tcc_parse_args(TCCState *s, int *pargc, char ***pargv)
             else if (isnum(*optarg))
                 g_debug |= atoi(optarg);
             else
-                goto unsupported_option;
+                { TAIL_unsupported_option; break; }
             break;
         case TCC_OPTION_static:
             s->static_link = 1;
@@ -2012,7 +2034,7 @@ PUB_FUNC int tcc_parse_args(TCCState *s, int *pargc, char ***pargv)
             break;
         case TCC_OPTION_shared:
             x = TCC_OUTPUT_DLL;
-            goto set_output_type;
+            { TAIL_set_output_type; break; }
         case TCC_OPTION_soname:
             tcc_set_str(&s->soname, optarg);
             break;
@@ -2026,7 +2048,7 @@ PUB_FUNC int tcc_parse_args(TCCState *s, int *pargc, char ***pargv)
             /* generate a .o merging several output files */
             s->option_r = 1;
             x = TCC_OUTPUT_OBJ;
-            goto set_output_type;
+            { TAIL_set_output_type; break; }
         case TCC_OPTION_isystem:
             tcc_add_sysinclude_path(s, optarg);
             break;
@@ -2045,7 +2067,7 @@ PUB_FUNC int tcc_parse_args(TCCState *s, int *pargc, char ***pargv)
                argv[1] is "-run <options>" and argv[2] is <script-name> */
             run = optarg;
             x = TCC_OUTPUT_MEMORY;
-            goto set_output_type;
+            { TAIL_set_output_type; break; }
 #else
             return tcc_error_noabort("-run is not available in a cross compiler");
 #endif
@@ -2060,7 +2082,7 @@ PUB_FUNC int tcc_parse_args(TCCState *s, int *pargc, char ***pargv)
             continue;
         case TCC_OPTION_f:
             if (set_flag(s, options_f, optarg) < 0)
-                goto unsupported_option;
+                { TAIL_unsupported_option; break; }
             break;
 #ifdef TCC_TARGET_ARM
         case TCC_OPTION_mfloat_abi:
@@ -2076,7 +2098,7 @@ PUB_FUNC int tcc_parse_args(TCCState *s, int *pargc, char ***pargv)
         case TCC_OPTION_m:
             if (set_flag(s, options_m, optarg) < 0) {
                 if (x = atoi(optarg), x != 32 && x != 64)
-                    goto unsupported_option;
+                    { TAIL_unsupported_option; break; }
                 if (PTR_SIZE != x/8)
                     return x;
                 continue;
@@ -2084,7 +2106,7 @@ PUB_FUNC int tcc_parse_args(TCCState *s, int *pargc, char ***pargv)
             break;
         case TCC_OPTION_W:
             if (optarg[0] && set_flag(s, options_W, optarg) < 0)
-                goto unsupported_option;
+                { TAIL_unsupported_option; break; }
             break;
         case TCC_OPTION_w:
             s->warn_none = 1;
@@ -2102,7 +2124,7 @@ PUB_FUNC int tcc_parse_args(TCCState *s, int *pargc, char ***pargv)
             break;
         case TCC_OPTION_E:
             x = TCC_OUTPUT_PREPROCESS;
-            goto set_output_type;
+            { TAIL_set_output_type; break; }
         case TCC_OPTION_P:
             s->Pflag = atoi(optarg) + 1;
             break;
@@ -2161,7 +2183,7 @@ PUB_FUNC int tcc_parse_args(TCCState *s, int *pargc, char ***pargv)
 #if defined TCC_TARGET_MACHO
         case TCC_OPTION_dynamiclib:
             x = TCC_OUTPUT_DLL;
-            goto set_output_type;
+            { TAIL_set_output_type; break; }
         case TCC_OPTION_flat_namespace:
 	     break;
         case TCC_OPTION_two_levelnamespace:
@@ -2194,8 +2216,7 @@ PUB_FUNC int tcc_parse_args(TCCState *s, int *pargc, char ***pargv)
             x = OPT_AR;
             TAIL_extra_action;
         default:
-unsupported_option:
-            tcc_warning_c(warn_unsupported)("unsupported option '%s'", r);
+            TAIL_unsupported_option;
             break;
         }
         empty = 0;
