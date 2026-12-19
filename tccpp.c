@@ -2566,6 +2566,9 @@ static void parse_number(const char *p)
         break;
 
 /* return next token without macro substitution */
+/* was label parse_simple: forward goto across parse_ident_fast (crossed labels) */
+#define TAIL_parse_simple do { tok = c; p++; } while (0)
+
 static void next_nomacro(void)
 {
     int t, c, is_long, len;
@@ -2596,7 +2599,7 @@ static void next_nomacro(void)
         /* first look if it is in fact an end of buffer */
         c = handle_stray(&p);
         if (c == '\\')
-            goto parse_simple;
+            { TAIL_parse_simple; break; }
         if (c == CH_EOF) {
             TCCState *s1 = tcc_state;
             if (!(tok_flags & TOK_FLAG_BOL)) {
@@ -2678,7 +2681,7 @@ maybe_newline:
     case '$':
         if (!(isidnum_table['$' - CH_EOF] & IS_ID)
          || (parse_flags & PARSE_FLAG_ASM_FILE))
-            goto parse_simple;
+            { TAIL_parse_simple; break; }
 
     case 'a': case 'b': case 'c': case 'd':
     case 'e': case 'f': case 'g': case 'h':
@@ -2951,9 +2954,7 @@ maybe_newline:
     case ':':
     case '?':
     case '~':
-    parse_simple:
-        tok = c;
-        p++;
+        TAIL_parse_simple;
         break;
     case 0xEF: /* UTF8 BOM ? */
         if (p[1] == 0xBB && p[2] == 0xBF && p == file->buffer) {
@@ -2964,7 +2965,7 @@ maybe_newline:
         if (c >= 0x80 && c <= 0xFF) /* utf8 identifiers */
 	    goto parse_ident_fast;
         if (parse_flags & PARSE_FLAG_ASM_FILE)
-            goto parse_simple;
+            { TAIL_parse_simple; break; }
         tcc_error("unrecognized character \\x%02x", c);
         break;
     }
