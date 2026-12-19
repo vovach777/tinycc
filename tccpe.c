@@ -565,7 +565,7 @@ static void pe_add_coffsym(struct pe_info *pe)
 #endif
 
 #if 1
-    esym = (ElfSym*)s1->symtab->data;
+    esym = s1->symtab->data_sym;
     for (n = s1->symtab->data_offset / sizeof *esym; ++esym, --n;) {
         int sym_bind = ELFW(ST_BIND)(esym->st_info);
         if (sym_bind == STB_GLOBAL) {
@@ -877,7 +877,7 @@ static struct import_symbol *pe_add_import(struct pe_info *pe, int sym_index)
     struct import_symbol *s;
     ElfW(Sym) *isym;
 
-    isym = (ElfW(Sym) *)pe->s1->dynsymtab_section->data + sym_index;
+    isym = pe->s1->dynsymtab_section->data_sym + sym_index;
     dll_index = isym->st_size;
 
     i = dynarray_assoc ((void**)pe->imp_info, pe->imp_count, dll_index);
@@ -959,13 +959,13 @@ static void pe_build_imports(struct pe_info *pe)
             if (k < n) {
                 int iat_index = p->symbols[k]->iat_index;
                 int sym_index = p->symbols[k]->sym_index;
-                ElfW(Sym) *imp_sym = (ElfW(Sym) *)s1->dynsymtab_section->data + sym_index;
+                ElfW(Sym) *imp_sym = s1->dynsymtab_section->data_sym + sym_index;
                 const char *name = (char*)s1->dynsymtab_section->link->data + imp_sym->st_name;
                 int ordinal;
 
                 /* patch symbol (and possibly its underscored alias) */
                 do {
-                    ElfW(Sym) *esym = (ElfW(Sym) *)symtab_section->data + iat_index;
+                    ElfW(Sym) *esym = symtab_section->data_sym + iat_index;
                     iat_index = esym->st_value;
                     esym->st_value = thk_ptr;
                     esym->st_shndx = pe->thunk->sh_num;
@@ -1043,7 +1043,7 @@ static void pe_build_exports(struct pe_info *pe)
 
     sym_end = symtab_section->data_offset / sizeof(ElfW(Sym));
     for (sym_index = 1; sym_index < sym_end; ++sym_index) {
-        sym = (ElfW(Sym)*)symtab_section->data + sym_index;
+        sym = symtab_section->data_sym + sym_index;
         name = pe_export_name(s1, sym);
         if (sym->st_other & ST_PE_EXPORT) {
             p = tcc_malloc(sizeof *p);
@@ -1145,7 +1145,7 @@ static void pe_build_reloc (struct pe_info *pe)
             if (type != REL_TYPE_DIRECT)
                 continue;
             if (dwarf) { /* don't runtime-relocate dwarf-to-dwarf */
-                n = ((ElfSym *)s1->symtab->data + ELFW(R_SYM)(rel[-1].r_info))->st_shndx;
+                n = (s1->symtab->data_sym + ELFW(R_SYM)(rel[-1].r_info))->st_shndx;
                 if (n >= s1->dwlo && n < s1->dwhi)
                     continue;
             }
@@ -1165,7 +1165,7 @@ static void pe_build_reloc (struct pe_info *pe)
         } else if (s) {
             sr = s->reloc;
             if (sr) {
-                rel = (ElfW_Rel *)sr->data;
+                rel = sr->data_rel;
                 rel_end = (ElfW_Rel *)(sr->data + sr->data_offset);
                 sh_addr = s->sh_addr;
                 dwarf = s->sh_num >= s1->dwlo && s->sh_num < s1->dwhi;
@@ -1401,7 +1401,7 @@ static int pe_check_symbols(struct pe_info *pe)
 
     sym_end = symtab_section->data_offset / sizeof(ElfW(Sym));
     for (sym_index = 1; sym_index < sym_end; ++sym_index) {
-        ElfW(Sym) *sym = (ElfW(Sym) *)symtab_section->data + sym_index;
+        ElfW(Sym) *sym = symtab_section->data_sym + sym_index;
         if (sym->st_shndx == SHN_UNDEF) {
             const char *name = (char*)symtab_section->link->data + sym->st_name;
             unsigned type = ELFW(ST_TYPE)(sym->st_info);
@@ -1490,7 +1490,7 @@ static int pe_check_symbols(struct pe_info *pe)
 #endif
                 }
                 /* tcc_realloc might have altered sym's address */
-                sym = (ElfW(Sym) *)symtab_section->data + sym_index;
+                sym = symtab_section->data_sym + sym_index;
                 /* patch the original symbol */
                 sym->st_value = offset;
                 sym->st_shndx = text_section->sh_num;
@@ -1613,7 +1613,7 @@ static void pe_print_section(FILE * f, Section * s)
         } else if (s->sh_type == SHT_RELX) {
             ElfW_Rel *rel = (ElfW_Rel *) (p + i);
             ElfW(Sym) *sym =
-                (ElfW(Sym) *) s->link->data + ELFW(R_SYM)(rel->r_info);
+                s->link->data_sym + ELFW(R_SYM)(rel->r_info);
             const char *name = s->link->link->data + sym->st_name;
             fprintf(f, "  %04X   %02X   %04X  \"%s\"",
                     (unsigned)rel->r_offset,

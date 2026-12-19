@@ -125,7 +125,7 @@ ST_FUNC void expect(const char *msg)
 #else
 #if !defined(MEM_DEBUG)
 #define tal_free(al, p) tal_free_impl(al, p)
-#define tal_realloc(al, p, size) tal_realloc_impl(al, p, size)
+#define tal_realloc(al, p, size) ((void *)tal_realloc_impl(al, p, size))
 #define TAL_DEBUG_PARAMS
 #else
 #define TAL_DEBUG MEM_DEBUG
@@ -229,7 +229,7 @@ static void tal_free_impl(TinyAlloc **pal, void *p TAL_DEBUG_PARAMS)
 
     if (!p)
         return;
-    header = (tal_header_t *)p - 1;
+    header = (tal_header_t *)TCC_HINT_ALIGNED(p, 8) - 1;
 #if TAL_DEBUG
     if (header->line_num < 0) {
         fprintf(stderr, "%s:%d: TAL_DEBUG: double frees chunk from\n",
@@ -257,10 +257,10 @@ static void tal_free_impl(TinyAlloc **pal, void *p TAL_DEBUG_PARAMS)
     }
 }
 
-static void *tal_realloc_impl(TinyAlloc **pal, void *p, unsigned size TAL_DEBUG_PARAMS)
+static tcc_a8 *tal_realloc_impl(TinyAlloc **pal, void *p, unsigned size TAL_DEBUG_PARAMS)
 {
     tal_header_t *header;
-    void *ret;
+    tcc_a8 *ret;
     unsigned adj_size = TAL_ALIGN(size) + sizeof(tal_header_t);
     TinyAlloc *al = *pal;
 
@@ -268,16 +268,16 @@ static void *tal_realloc_impl(TinyAlloc **pal, void *p, unsigned size TAL_DEBUG_
         /* reallpc case */
         while ((uint8_t*)p < al->buffer || (uint8_t*)p > al->bufend)
             al = al->next;
-        header = (tal_header_t *)p - 1;
+        header = (tal_header_t *)TCC_HINT_ALIGNED(p, 8) - 1;
         if ((uint8_t*)p + header->size == al->p)
             al->p = (uint8_t*)header; /* maybe reuse */
         if (al->p + adj_size > al->bufend) {
-            ret = tal_realloc(pal, 0, size);
+            ret = (tcc_a8 *)tal_realloc(pal, 0, size);
             memcpy(ret, p, header->size);
             tal_free(pal, p);
             return ret;
         } else if (al->p != (uint8_t*)header) {
-            memcpy((tal_header_t*)al->p + 1, p, header->size);
+            memcpy((tal_header_t*)TCC_HINT_ALIGNED(al->p, 8) + 1, p, header->size);
 #if TAL_DEBUG
             header->line_num = -header->line_num;
 #endif
@@ -298,10 +298,10 @@ static void *tal_realloc_impl(TinyAlloc **pal, void *p, unsigned size TAL_DEBUG_
         }
         al->nb_allocs++;
     }
-    header = (tal_header_t *)al->p;
+    header = (tal_header_t *)TCC_HINT_ALIGNED(al->p, 8);
     header->size = adj_size - sizeof(tal_header_t);
     al->p += adj_size;
-    ret = header + 1;
+    ret = (tcc_a8 *)(header + 1);
 #if  TAL_DEBUG
     {
         int ofs = strlen(sfile) + 1 - sizeof header->file_name;
@@ -386,7 +386,7 @@ ST_FUNC void cstr_wccat(CString *cstr, int ch)
     size = cstr->size + sizeof(nwchar_t);
     if (size > cstr->size_allocated)
         cstr_realloc(cstr, size);
-    *(nwchar_t *)(cstr->data + size - sizeof(nwchar_t)) = ch;
+    cstr->wdata[size / sizeof(nwchar_t) - 1] = ch;
     cstr->size = size;
 }
 

@@ -511,7 +511,7 @@ static int put_stabs(TCCState *s1, const char *str, int type, int other, int des
     unsigned offset;
     if (type == N_SLINE
         && (offset = stab_section->data_offset)
-        && (sym = (Stab_Sym*)(stab_section->data + offset) - 1)
+        && (sym = stab_section->data_stab + offset / sizeof(Stab_Sym) - 1)
         && sym->n_type == type
         && sym->n_value == value) {
         /* just update line_number in previous entry */
@@ -519,7 +519,7 @@ static int put_stabs(TCCState *s1, const char *str, int type, int other, int des
         return 0;
     }
 
-    sym = section_ptr_add(stab_section, sizeof(Stab_Sym));
+    sym = sec_add_rec(stab_section, data_stab);
     if (str) {
         sym->n_strx = put_elf_str(stab_section->link, str);
     } else {

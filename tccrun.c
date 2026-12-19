@@ -259,7 +259,9 @@ LIBTCCAPI int tcc_run(TCCState *s1, int argc, char **argv)
     fflush(stdout);
     fflush(stderr);
 
-    ret = tcc_setjmp(s1, main_jb, tcc_get_symbol(s1, top_sym));
+    /* = tcc_setjmp(), with setjmp() on the typed jmp_buf instead of the void* result */
+    _tcc_setjmp(s1, main_jb, tcc_get_symbol(s1, top_sym), longjmp);
+    ret = setjmp(main_jb);
     if (0 == ret) {
         ret = prog_main(argc, argv, envp);
     } else if (RT_EXIT_ZERO == ret) {
@@ -282,7 +284,7 @@ static void cleanup_symbols(TCCState *s1)
     init_symtab(s);
     /* add global symbols again */
     for (sym_index = 1; sym_index < end_sym; ++sym_index) {
-        ElfW(Sym) *sym = &((ElfW(Sym) *)s->data)[sym_index];
+        ElfW(Sym) *sym = &(s->data_sym)[sym_index];
         const char *name = (char *)s->link->data + sym->st_name;
         if (ELFW(ST_BIND)(sym->st_info) == STB_LOCAL)
             continue;
@@ -534,11 +536,11 @@ static void bt_link(TCCState *s1)
     rt_context *rc;
     if (!s1->do_backtrace)
         return;
-    rc = tcc_get_symbol(s1, "__rt_info");
+    rc = TCC_CHECK_ALIGNED(tcc_get_symbol(s1, "__rt_info"), 8); /* address in the generated image */
     if (!rc)
         return;
-    rc->esym_start = (ElfW(Sym) *)(symtab_section->data);
-    rc->esym_end = (ElfW(Sym) *)(symtab_section->data + symtab_section->data_offset);
+    rc->esym_start = symtab_section->data_sym;
+    rc->esym_end = symtab_section->data_sym + sec_nrec(symtab_section, ElfW(Sym));
     rc->elf_str = (char *)symtab_section->link->data;
     if (PTR_SIZE == 8 && !s1->dwarf)
         rc->prog_base &= 0xffffffff00000000ULL;
@@ -563,26 +565,20 @@ static void st_link(TCCState *s1)
     rt_post_sem();
 }
 
-/* remove 'el' from 'list' */
-static void ptr_unlink(void *list, void *e, unsigned next)
-{
-    void **pp, **nn, *p;
-    for (pp = list; !!(p = *pp); pp = nn) {
-        nn = (void*)((char*)p + next); /* nn = &p->next; */
-        if (p == e) {
-            *pp = *nn;
-            break;
-        }
-    }
-}
+/* remove 'e' from 'list' (typed: T has a 'next' member) */
+#define ptr_unlink(list, e, T) do { \
+    T **pp_; \
+    for (pp_ = (list); *pp_; pp_ = &(*pp_)->next) \
+        if (*pp_ == (e)) { *pp_ = (e)->next; break; } \
+    } while (0)
 
 static void st_unlink(TCCState *s1)
 {
     rt_wait_sem();
 #ifdef CONFIG_TCC_BACKTRACE
-    ptr_unlink(&g_rc, s1->rc, offsetof(rt_context, next));
+    ptr_unlink(&g_rc, s1->rc, rt_context);
 #endif
-    ptr_unlink(&g_s1, s1, offsetof(TCCState, next));
+    ptr_unlink(&g_s1, s1, TCCState);
     rt_post_sem();
 }
 
@@ -1358,7 +1354,7 @@ static void rt_getcontext(ucontext_t *uc, rt_frame *rc)
 static void sig_error(int signum, siginfo_t *siginf, void *puc)
 {
     rt_frame f;
-    rt_getcontext(puc, &f);
+    rt_getcontext(TCC_CHECK_ALIGNED(puc, 8), &f); /* ucontext from the kernel */
 
     switch(signum) {
     case SIGFPE:

@@ -457,7 +457,7 @@ ST_FUNC ElfSym *elfsym(Sym *s)
 {
   if (!s || !s->c)
     return NULL;
-  return &((ElfSym *)symtab_section->data)[s->c];
+  return &(symtab_section->data_sym)[s->c];
 }
 
 /* apply storage attributes to Elf symbol */
@@ -1607,7 +1607,7 @@ static void gen_bounded_ptr_add(void)
     if (nocode_wanted)
         return;
     /* relocation offset of the bounding function call point */
-    vtop->c.i = (cur_text_section->reloc->data_offset - sizeof(ElfW_Rel));
+    vtop->c.i = sec_nrec(cur_text_section->reloc, ElfW_Rel) - 1; /* record index */
 }
 
 /* patch pointer addition in vtop so that pointer dereferencing is
@@ -1639,7 +1639,7 @@ static void gen_bounded_ptr_deref(void)
         put_extern_sym(sym, NULL, 0, 0);
     /* patch relocation */
     /* XXX: find a better solution ? */
-    rel = (ElfW_Rel *)(cur_text_section->reloc->data + vtop->c.i);
+    rel = cur_text_section->reloc->data_rel + vtop->c.i;
     rel->r_info = ELFW(R_INFO)(sym->c, ELFW(R_TYPE)(rel->r_info));
 }
 
@@ -1717,8 +1717,7 @@ static void add_local_bounds(Sym *s, Sym *e)
             || s->a.addrtaken) {
             /* add local bound info */
             int align, size = type_size(&s->type, &align);
-            addr_t *bounds_ptr = section_ptr_add(lbounds_section,
-                                                 2 * sizeof(addr_t));
+            addr_t *bounds_ptr = sec_add_recs(lbounds_section, data_addr, 2);
             bounds_ptr[0] = s->c;
             bounds_ptr[1] = size;
         }
@@ -7836,8 +7835,8 @@ static void decl_design_delrels(Section *sec, int c, int size)
     ElfW_Rel *rel, *rel2, *rel_end;
     if (!sec || !sec->reloc)
         return;
-    rel = rel2 = (ElfW_Rel*)sec->reloc->data;
-    rel_end = (ElfW_Rel*)(sec->reloc->data + sec->reloc->data_offset);
+    rel = rel2 = sec->reloc->data_rel;
+    rel_end = sec->reloc->data_rel + sec_nrec(sec->reloc, ElfW_Rel);
     while (rel < rel_end) {
         if (rel->r_offset >= c && rel->r_offset < c + size) {
             sec->reloc->data_offset -= sizeof *rel;
@@ -8133,10 +8132,10 @@ static void init_putv(init_params *p, CType *type, unsigned long c)
 		   includes relocations.  Use the fact that relocs are
 		   created it order, so look from the end of relocs
 		   until we hit one before the copied region.  */
-                unsigned long relofs = ssec->reloc->data_offset;
-		while (relofs >= sizeof(*rel)) {
-                    relofs -= sizeof(*rel);
-                    rel = (ElfW_Rel*)(ssec->reloc->data + relofs);
+                unsigned long ri = sec_nrec(ssec->reloc, ElfW_Rel);
+		while (ri > 0) {
+                    ri--;
+                    rel = ssec->reloc->data_rel + ri;
 		    if (rel->r_offset >= esym->st_value + size)
 		      continue;
 		    if (rel->r_offset < esym->st_value)
@@ -8714,7 +8713,7 @@ static void decl_initializer_alloc(CType *type, AttributeDef *ad, int r,
 
                 greloca(bounds_section, sym, bounds_section->data_offset, R_DATA_PTR, 0);
                 /* then add global bound info */
-                bounds_ptr = section_ptr_add(bounds_section, 2 * sizeof(addr_t));
+                bounds_ptr = sec_add_recs(bounds_section, data_addr, 2);
                 bounds_ptr[0] = 0; /* relocated */
                 bounds_ptr[1] = size - 1;
             }

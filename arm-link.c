@@ -185,7 +185,7 @@ ST_FUNC void relocate(TCCState *s1, ElfW_Rel *rel, int type, unsigned char *ptr,
     int sym_index, esym_index;
 
     sym_index = ELFW(R_SYM)(rel->r_info);
-    sym = &((ElfW(Sym) *)symtab_section->data)[sym_index];
+    sym = &(symtab_section->data_sym)[sym_index];
 
     switch(type) {
         case R_ARM_PC24:
@@ -441,7 +441,7 @@ ST_FUNC void relocate(TCCState *s1, ElfW_Rel *rel, int type, unsigned char *ptr,
                 if (s1->tls_end) {
                     x = val - s1->tls_start + 8;
                 } else {
-                    ElfW(Sym) *sym = &((ElfW(Sym) *)symtab_section->data)[sym_index];
+                    ElfW(Sym) *sym = &(symtab_section->data_sym)[sym_index];
                     Section *sec = s1->sections[sym->st_shndx];
                     x = val - sec->sh_addr - sec->data_offset + 8;
                 }

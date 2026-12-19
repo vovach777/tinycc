@@ -688,7 +688,7 @@ static void check_relocs(TCCState *s1, struct macho *mo)
                and for defined symbols that must have a place for their
                address due to codegen (i.e. a reloc requiring a got slot).  */
             sym_index = ELFW(R_SYM)(rel->r_info);
-            sym = &((ElfW(Sym) *)symtab_section->data)[sym_index];
+            sym = &(symtab_section->data_sym)[sym_index];
             if (sym->st_shndx == SHN_UNDEF
                 || gotplt_entry == ALWAYS_GOTPLT_ENTRY) {
                 attr = get_sym_attr(s1, sym_index, 1);
@@ -845,7 +845,7 @@ static void check_relocs(TCCState *s1, struct macho *mo)
                and for defined symbols that must have a place for their
                address due to codegen (i.e. a reloc requiring a got slot).  */
             sym_index = ELFW(R_SYM)(rel->r_info);
-            sym = &((ElfW(Sym) *)symtab_section->data)[sym_index];
+            sym = &(symtab_section->data_sym)[sym_index];
             if (sym->st_shndx == SHN_UNDEF
                 || gotplt_entry == ALWAYS_GOTPLT_ENTRY) {
                 attr = get_sym_attr(s1, sym_index, 1);
@@ -1009,7 +1009,7 @@ static int check_symbols(TCCState *s1, struct macho *mo)
     sym_end = symtab_section->data_offset / sizeof(ElfW(Sym));
     for (sym_index = 1; sym_index < sym_end; ++sym_index) {
         int elf_index = ((struct nlist_64 *)mo->symtab->data + sym_index - 1)->n_value;
-        ElfW(Sym) *sym = (ElfW(Sym) *)symtab_section->data + elf_index;
+        ElfW(Sym) *sym = symtab_section->data_sym + elf_index;
         const char *name = (char*)symtab_section->link->data + sym->st_name;
         unsigned type = ELFW(ST_TYPE)(sym->st_info);
         unsigned bind = ELFW(ST_BIND)(sym->st_info);
@@ -1052,7 +1052,7 @@ static int check_symbols(TCCState *s1, struct macho *mo)
 static void convert_symbol(TCCState *s1, struct macho *mo, struct nlist_64 *pn)
 {
     struct nlist_64 n = *pn;
-    ElfSym *sym = (ElfW(Sym) *)symtab_section->data + pn->n_value;
+    ElfSym *sym = symtab_section->data_sym + pn->n_value;
     const char *name = (char*)symtab_section->link->data + sym->st_name;
     switch(ELFW(ST_TYPE)(sym->st_info)) {
     case STT_NOTYPE:
@@ -1105,8 +1105,8 @@ static int machosymcmp(const void *_a, const void *_b, void *arg)
     TCCState *s1 = arg;
     int ea = ((struct nlist_64 *)_a)->n_value;
     int eb = ((struct nlist_64 *)_b)->n_value;
-    ElfSym *sa = (ElfSym *)symtab_section->data + ea;
-    ElfSym *sb = (ElfSym *)symtab_section->data + eb;
+    ElfSym *sa = symtab_section->data_sym + ea;
+    ElfSym *sb = symtab_section->data_sym + eb;
     int r;
     /* locals, then defined externals, then undefined externals, the
        last two sections also by name, otherwise stable sort */
@@ -1204,7 +1204,7 @@ static void create_symtab(TCCState *s1, struct macho *mo)
     sym_end = symtab_section->data_offset / sizeof(ElfW(Sym));
     pn = section_ptr_add(mo->symtab, sizeof(*pn) * (sym_end - 1));
     for (sym_index = 1; sym_index < sym_end; ++sym_index) {
-        ElfW(Sym) *sym = (ElfW(Sym) *)symtab_section->data + sym_index;
+        ElfW(Sym) *sym = symtab_section->data_sym + sym_index;
         const char *name = (char*)symtab_section->link->data + sym->st_name;
         pn[sym_index - 1].n_strx = put_elf_str(mo->strtab, name);
         pn[sym_index - 1].n_value = sym_index;
@@ -1286,7 +1286,7 @@ static void calc_fixup_size(TCCState *s1, struct macho *mo)
     for (i = 0; i < mo->n_bind_rebase; i++) {
 	if (mo->bind_rebase[i].bind) {
 	    int sym_index = ELFW(R_SYM)(mo->bind_rebase[i].rel.r_info);
-	    ElfW(Sym) *sym = &((ElfW(Sym) *)symtab_section->data)[sym_index];
+	    ElfW(Sym) *sym = &(symtab_section->data_sym)[sym_index];
 	    const char *name = (char *) symtab_section->link->data + sym->st_name;
 	    size += strlen(name) + 1;
 	}
@@ -1323,7 +1323,7 @@ static void bind_rebase(TCCState *s1, struct macho *mo)
     for (i = 0; i < mo->n_lazy_bind; i++) {
 	int sym_index = ELFW(R_SYM)(mo->s_lazy_bind[i].rel.r_info);
 
-	sym = &((ElfW(Sym) *)symtab_section->data)[sym_index];
+	sym = &(symtab_section->data_sym)[sym_index];
 	name = (char *) symtab_section->link->data + sym->st_name;
 	write32le(mo->stub_helper->data +
 		  mo->s_lazy_bind[i].bind_offset,
@@ -1361,7 +1361,7 @@ static void bind_rebase(TCCState *s1, struct macho *mo)
 	Section *s = s1->sections[mo->bind[i].section];
 	Section *binding;
 
-	sym = &((ElfW(Sym) *)symtab_section->data)[sym_index];
+	sym = &(symtab_section->data_sym)[sym_index];
 	name = (char *) symtab_section->link->data + sym->st_name;
 	binding = ELFW(ST_BIND)(sym->st_info) == STB_WEAK
 	    ? mo->weak_binding : mo->binding;
@@ -1542,7 +1542,7 @@ static void export_trie(TCCState *s1, struct macho *mo)
     addr_t vm_addr = get_segment(mo, s1->output_type == TCC_OUTPUT_EXE)->vmaddr;
 
     for (sym_index = 1; sym_index < sym_end; ++sym_index) {
-	ElfW(Sym) *sym = (ElfW(Sym) *)symtab_section->data + sym_index;
+	ElfW(Sym) *sym = symtab_section->data_sym + sym_index;
 	const char *name = (char*)symtab_section->link->data + sym->st_name;
 
 	if (sym->st_shndx != SHN_UNDEF && sym->st_shndx < SHN_LORESERVE &&
@@ -2040,7 +2040,7 @@ ST_FUNC void bind_rebase_import(TCCState *s1, struct macho *mo)
 	if (mo->bind_rebase[i].section == mo->bind_rebase[i + 1].section &&
 	    mo->bind_rebase[i].rel.r_offset == mo->bind_rebase[i + 1].rel.r_offset) {
 	    sym_index = ELFW(R_SYM)(mo->bind_rebase[i].rel.r_info);
-            sym = &((ElfW(Sym) *)symtab_section->data)[sym_index];
+            sym = &(symtab_section->data_sym)[sym_index];
 	    name = (char *) symtab_section->link->data + sym->st_name;
 	    tcc_error("Overlap %s/%s %s:%s",
 		      mo->bind_rebase[i].bind ? "bind" : "rebase",
@@ -2163,7 +2163,7 @@ ST_FUNC void bind_rebase_import(TCCState *s1, struct macho *mo)
 	    import[bind_index].name_offset =
 		(data - mo->chained_fixups->data) - header->symbols_offset;
 	    sym_index = ELFW(R_SYM)(mo->bind_rebase[i].rel.r_info);
-	    sym = &((ElfW(Sym) *)symtab_section->data)[sym_index];
+	    sym = &(symtab_section->data_sym)[sym_index];
 	    import[bind_index].weak_import =
 		ELFW(ST_BIND)(sym->st_info) == STB_WEAK;
 	    name = (char *) symtab_section->link->data + sym->st_name;
