@@ -1496,11 +1496,11 @@ ST_FUNC int get_reg(int rc)
             for(p=vstack;p<=vtop;p++) {
                 if ((p->r & VT_VALMASK) == r ||
                     p->r2 == r)
-                    goto notfound;
+                    break; /* in use (was: goto notfound) */
             }
-            return r;
+            if (p > vtop)
+                return r;
         }
-    notfound: ;
     }
     
     /* no register left : free the first one on the stack (VERY
@@ -1937,6 +1937,7 @@ ST_FUNC int gv(int rc)
             if (rc2) {
                 int load_type = (bt == VT_QFLOAT) ? VT_DOUBLE : VT_PTRDIFF_T;
                 int original_type = vtop->type.t;
+                int have_r2 = 0; /* both registers already loaded (was: goto done) */
 
                 /* two register type load :
                    expand to two words temporarily */
@@ -1962,12 +1963,15 @@ ST_FUNC int gv(int rc)
                     /* move registers */
                     if (!r_ok)
                         load(r, vtop);
-                    if (r2_ok && vtop->r2 < VT_CONST)
-                        goto done;
+                    if (r2_ok && vtop->r2 < VT_CONST) {
+                        have_r2 = 1;
+                    } else {
                     vdup();
                     vtop[-1].r = r; /* save register value */
                     vtop->r = vtop[-1].r2;
+                    }
                 }
+                if (!have_r2) {
                 /* Allocate second register. Here we rely on the fact that
                    get_reg() tries first to free r2 of an SValue. */
                 r2 = get_reg(rc2);
@@ -1975,7 +1979,7 @@ ST_FUNC int gv(int rc)
                 vpop();
                 /* write second register */
                 vtop->r2 = r2;
-            done:
+                }
                 vtop->type.t = original_type;
             } else {
                 if (vtop->r == VT_CMP)
@@ -2096,6 +2100,14 @@ static void gv_dup(void)
 }
 
 #if PTR_SIZE == 4
+/* call generic long long function (was: label gen_func) */
+#define TAIL_gen_func do { \
+        vpush_helper_func(func); \
+        vrott(3); \
+        gfunc_call(2); \
+        vpushi(0); \
+        vtop->r = reg_iret; \
+        vtop->r2 = reg_lret; } while (0)
 /* generate CPU independent (unsigned) long long operations */
 static void gen_opl(int op)
 {
@@ -2108,29 +2120,19 @@ static void gen_opl(int op)
     switch(op) {
     case '/':
     case TOK_PDIV:
-        func = TOK___divdi3;
-        goto gen_func;
     case TOK_UDIV:
-        func = TOK___udivdi3;
-        goto gen_func;
+        func = op == TOK_UDIV ? TOK___udivdi3 : TOK___divdi3;
+        TAIL_gen_func;
+        break;
     case '%':
-        func = TOK___moddi3;
-        goto gen_mod_func;
     case TOK_UMOD:
-        func = TOK___umoddi3;
-    gen_mod_func:
+        func = op == '%' ? TOK___moddi3 : TOK___umoddi3;
+        /* was: label gen_mod_func */
 #ifdef TCC_ARM_EABI
         reg_iret = TREG_R2;
         reg_lret = TREG_R3;
 #endif
-    gen_func:
-        /* call generic long long function */
-        vpush_helper_func(func);
-        vrott(3);
-        gfunc_call(2);
-        vpushi(0);
-        vtop->r = reg_iret;
-        vtop->r2 = reg_lret;
+        TAIL_gen_func;
         break;
     case '^':
     case '&':
@@ -2257,13 +2259,16 @@ static void gen_opl(int op)
             switch(op) {
             case TOK_SAR:
                 func = TOK___ashrdi3;
-                goto gen_func;
+                TAIL_gen_func;
+                break;
             case TOK_SHR:
                 func = TOK___lshrdi3;
-                goto gen_func;
+                TAIL_gen_func;
+                break;
             case TOK_SHL:
                 func = TOK___ashldi3;
-                goto gen_func;
+                TAIL_gen_func;
+                break;
             }
         }
         break;
@@ -2544,8 +2549,7 @@ void gen_negf(int op)
     if (bt == VT_LDOUBLE)
         size = 10;
 #endif
-    if (nocode_wanted) /* save_reg() wont work */
-        goto gv2;
+    if (!nocode_wanted) { /* save_reg() wont work (was: goto gv2) */
     save_reg(gv(RC_TYPE(bt)));
     vdup();
     incr_bf_adr(size - 1);
@@ -2554,7 +2558,7 @@ void gen_negf(int op)
     gen_op('^');
     vstore();
     vpop();
-gv2:
+    }
     gv(RC_TYPE(bt)); /* -n is not a lvalue */
 }
 #endif
@@ -2602,6 +2606,7 @@ static void gen_opif(int op)
            NaN or infinity) (ANSI spec) */
         if (!(ieee_finite(f1) || !ieee_finite(f2)) && !CONST_WANTED)
             { TAIL_general_case; return; }
+#define TAIL_make_int do { vtop -= 2; vpushi(i); return; } while (0) /* was: label make_int */
         switch(op) {
         case '+': f1 += f2; break;
         case '-': f1 -= f2; break;
@@ -2628,33 +2633,30 @@ static void gen_opif(int op)
             break;
         case TOK_NEG:
             f1 = -f1;
-            goto unary_result;
+            break; /* unary: no operand to pop (was: goto unary_result) */
         case TOK_EQ:
             i = f1 == f2;
-	make_int:
-            vtop -= 2;
-            vpushi(i);
-            return;
+            TAIL_make_int;
         case TOK_NE:
             i = f1 != f2;
-	    goto make_int;
+            TAIL_make_int;
         case TOK_LT:
             i = f1 < f2;
-	    goto make_int;
+            TAIL_make_int;
         case TOK_GE:
             i = f1 >= f2;
-	    goto make_int;
+            TAIL_make_int;
         case TOK_LE:
             i = f1 <= f2;
-	    goto make_int;
+            TAIL_make_int;
         case TOK_GT:
             i = f1 > f2;
-	    goto make_int;
+            TAIL_make_int;
         default:
             { TAIL_general_case; return; }
         }
-        vtop--;
-    unary_result:
+        if (op != TOK_NEG)
+            vtop--;
         /* XXX: overflow test ? */
         if (bt == VT_FLOAT) {
             v1->c.f = f1;
@@ -2667,6 +2669,7 @@ static void gen_opif(int op)
         TAIL_general_case;
     }
 #undef TAIL_general_case
+#undef TAIL_make_int
 }
 
 /* print a type. If 'varstr' is not NULL, then the variable is also
@@ -2709,54 +2712,64 @@ static void type_to_str(char *buf, int buf_size,
     buf_size -= strlen(buf);
     buf += strlen(buf);
 
+#define TAIL_add_tstr pstrcat(buf, buf_size, tstr) /* was: label add_tstr */
+#define TAIL_tstruct do { /* was: label tstruct */ \
+        pstrcat(buf, buf_size, tstr); \
+        v = type->ref->v & ~SYM_STRUCT; \
+        if (v >= SYM_FIRST_ANOM) \
+            pstrcat(buf, buf_size, "<anonymous>"); \
+        else \
+            pstrcat(buf, buf_size, get_tok_str(v, NULL)); \
+    } while (0)
     switch(bt) {
     case VT_VOID:
         tstr = "void";
-        goto add_tstr;
+        TAIL_add_tstr;
+        break;
     case VT_BOOL:
         tstr = "_Bool";
-        goto add_tstr;
+        TAIL_add_tstr;
+        break;
     case VT_BYTE:
         tstr = "char";
-        goto add_tstr;
+        TAIL_add_tstr;
+        break;
     case VT_SHORT:
         tstr = "short";
-        goto add_tstr;
+        TAIL_add_tstr;
+        break;
     case VT_INT:
-        tstr = "int";
-        goto maybe_long;
     case VT_LLONG:
-        tstr = "long long";
-    maybe_long:
+        tstr = bt == VT_INT ? "int" : "long long";
+        /* was: label maybe_long */
         if (t & VT_LONG)
             tstr = "long";
-        if (!IS_ENUM(t))
-            goto add_tstr;
+        if (!IS_ENUM(t)) {
+            TAIL_add_tstr;
+            break;
+        }
         tstr = "enum ";
-        goto tstruct;
+        TAIL_tstruct;
+        break;
     case VT_FLOAT:
         tstr = "float";
-        goto add_tstr;
+        TAIL_add_tstr;
+        break;
     case VT_DOUBLE:
         tstr = "double";
-        if (!(t & VT_LONG))
-            goto add_tstr;
+        if (!(t & VT_LONG)) {
+            TAIL_add_tstr;
+            break;
+        }
     case VT_LDOUBLE:
         tstr = "long double";
-    add_tstr:
-        pstrcat(buf, buf_size, tstr);
+        TAIL_add_tstr;
         break;
     case VT_STRUCT:
         tstr = "struct ";
         if (IS_UNION(t))
             tstr = "union ";
-    tstruct:
-        pstrcat(buf, buf_size, tstr);
-        v = type->ref->v & ~SYM_STRUCT;
-        if (v >= SYM_FIRST_ANOM)
-            pstrcat(buf, buf_size, "<anonymous>");
-        else
-            pstrcat(buf, buf_size, get_tok_str(v, NULL));
+        TAIL_tstruct;
         break;
     case VT_FUNC:
         s = type->ref;
@@ -2780,7 +2793,7 @@ static void type_to_str(char *buf, int buf_size,
             pstrcat(buf1, sizeof(buf1), ", ...");
         pstrcat(buf1, sizeof(buf1), ")");
         type_to_str(buf, buf_size, &s->type, buf1);
-        goto no_var;
+        return; /* was: goto no_var */
     case VT_PTR:
         s = type->ref;
         if (t & (VT_ARRAY|VT_VLA)) {
@@ -2789,7 +2802,7 @@ static void type_to_str(char *buf, int buf_size,
             else
                 snprintf(buf1, sizeof(buf1), "%s[%d]", varstr ? varstr : "", s->c);
             type_to_str(buf, buf_size, &s->type, buf1);
-            goto no_var;
+            return; /* was: goto no_var */
         }
         pstrcpy(buf1, sizeof(buf1), "*");
         if (t & VT_CONSTANT)
@@ -2799,14 +2812,15 @@ static void type_to_str(char *buf, int buf_size,
         if (varstr)
             pstrcat(buf1, sizeof(buf1), varstr);
         type_to_str(buf, buf_size, &s->type, buf1);
-        goto no_var;
+        return; /* was: goto no_var */
     }
     if (varstr) {
         pstrcat(buf, buf_size, " ");
         pstrcat(buf, buf_size, varstr);
     }
- no_var: ;
 }
+#undef TAIL_add_tstr
+#undef TAIL_tstruct
 
 static void type_incompatibility_error(CType* st, CType* dt, const char* fmt)
 {
@@ -3097,7 +3111,7 @@ ST_FUNC void gen_op(int op)
     else if (TOK_ISCOND(op)) /* == != > ... */
         op_class = CMP_OP;
 
-redo:
+  for (;;) { /* 'continue' = re-evaluate after function-to-pointer decay (was: goto redo) */
     t1 = vtop[-1].type.t;
     t2 = vtop[0].type.t;
     bt1 = t1 & VT_BTYPE;
@@ -3114,8 +3128,11 @@ redo:
 	    gaddrof();
 	    vswap();
 	}
-	goto redo;
-    } else if (!combine_types(&combtype, vtop - 1, vtop, op_class)) {
+	continue;
+    }
+    break;
+  }
+    if (!combine_types(&combtype, vtop - 1, vtop, op_class)) {
         TAIL_op_err;
     } else if ((bt1 == VT_PTR || bt2 == VT_PTR)
                /* relational op on pointers: handled as std_op below
@@ -3318,7 +3335,7 @@ static void gen_cast(CType *type)
     if (sbt == VT_FUNC)
         sbt = VT_PTR;
 
-again:
+  for (;;) { /* 'continue' = was: label again, 'break' = was: label done */
     if (sbt != dbt) {
         sf = is_float(sbt);
         df = is_float(dbt);
@@ -3327,7 +3344,7 @@ again:
         if (dbt_bt == VT_VOID) {
             /* do not confuse backends with VT_VOID in registers */
             vpop(), vpushi(0);
-            goto done;
+            break; /* was: goto done */
         }
         if (sbt_bt == VT_VOID) {
             cast_error(&vtop->type, type);
@@ -3390,7 +3407,7 @@ again:
                         vtop->c.i |= -(vtop->c.i & ((m >> 1) + 1));
                 }
             }
-            goto done;
+            break; /* was: goto done */
 
         } else if (dbt == VT_BOOL
             && (vtop->r & (VT_VALMASK | VT_LVAL | VT_SYM))
@@ -3398,20 +3415,20 @@ again:
             /* addresses are considered non-zero (see tcctest.c:sinit23) */
             vtop->r = VT_CONST;
             vtop->c.i = 1;
-            goto done;
+            break; /* was: goto done */
         }
 
         /* cannot generate code for global or static initializers */
         if (nocode_wanted & DATA_ONLY_WANTED) {
             if (df)
                 vtop->r = get_reg(RC_FLOAT); /* don't confuse backends */
-            goto done;
+            break; /* was: goto done */
         }
 
         /* non constant case: generate code */
         if (dbt == VT_BOOL) {
             gen_test_zero(TOK_NE);
-            goto done;
+            break; /* was: goto done */
         }
 
         if (sf || df) {
@@ -3427,9 +3444,9 @@ again:
                 if (dbt_bt != VT_LLONG && dbt_bt != VT_INT)
                     sbt = VT_INT;
                 gen_cvt_ftoi1(sbt);
-                goto again; /* may need char/short cast */
+                continue; /* may need char/short cast (was: goto again) */
             }
-            goto done;
+            break; /* was: goto done */
         }
 
         ds = btype_size(dbt_bt);
@@ -3439,7 +3456,7 @@ again:
 
         /* same size and no sign conversion needed */
         if (ds == ss && ds >= 4)
-            goto done;
+            break; /* was: goto done */
         if (dbt_bt == VT_PTR || sbt_bt == VT_PTR) {
             tcc_warning("cast between pointer and integer of different size");
             if (sbt_bt == VT_PTR) {
@@ -3456,11 +3473,11 @@ again:
         if (ALLOW_SUBTYPE_ACCESS && (vtop->r & VT_LVAL)) {
             /* value still in memory */
             if (ds <= ss)
-                goto done;
+                break; /* was: goto done */
             /* ss <= 4 here */
             if (ds <= 4 && !(dbt == (VT_SHORT | VT_UNSIGNED) && sbt == VT_BYTE)) {
                 gv(RC_INT);
-                goto done; /* no 64bit envolved */
+                break; /* was: goto done */ /* no 64bit envolved */
             }
         }
         gv(RC_INT);
@@ -3494,11 +3511,11 @@ again:
                    So here we need a zero-extension.  */
                 trunc = 32;
 #else
-                goto done;
+                break; /* was: goto done */
 #endif
             } else {
                 gen_cvt_sxtw();
-                goto done;
+                break; /* was: goto done */
             }
             ss = ds, ds = 4, dbt = sbt;
         } else if (ss == 8) {
@@ -3514,11 +3531,11 @@ again:
 #endif
 
         if (ds >= ss)
-            goto done;
+            break; /* was: goto done */
 #if defined TCC_TARGET_I386 || defined TCC_TARGET_X86_64 || defined TCC_TARGET_ARM64 || defined TCC_TARGET_RISCV64
     if (ss == 4) {
         gen_cvt_csti(dbt);
-        goto done;
+        break; /* was: goto done */
     }
 #endif
         bits = (ss - ds) * 8;
@@ -3531,7 +3548,8 @@ again:
         vpushi(trunc);
         gen_op(TOK_SHR);
     }
-done:
+    break;
+  }
     vtop->type = *type;
     vtop->type.t &= ~ ( VT_QUAL | VT_ARRAY | VT_TLS );
 }
@@ -3748,7 +3766,10 @@ static void verify_assign_cast(CType *dt)
         if (sbt == VT_PTR || sbt == VT_FUNC) {
             tcc_warning("assignment makes integer from pointer without a cast");
         } else if (sbt == VT_STRUCT) {
-            goto case_VT_STRUCT;
+            /* was: goto case_VT_STRUCT */
+            if (!is_compatible_unqualified_types(dt, st)) {
+                cast_error(st, dt);
+            }
         }
         /* XXX: more tests */
         break;
@@ -3760,7 +3781,6 @@ static void verify_assign_cast(CType *dt)
         /* XXX: more tests */
         break;
     case VT_STRUCT:
-    case_VT_STRUCT:
         if (!is_compatible_unqualified_types(dt, st)) {
             cast_error(st, dt);
         }
@@ -3999,13 +4019,26 @@ ST_FUNC int exact_log2p1(int i)
 }
 
 /* Parse __attribute__((...)) GNUC extension. */
+/* skip an attribute's parameter list (was: label skip_param) */
+#define TAIL_skip_param do { \
+            if (tok == '(') { \
+                int parenthesis = 0; \
+                do { \
+                    if (tok == '(') \
+                        parenthesis++; \
+                    else if (tok == ')') \
+                        parenthesis--; \
+                    next(); \
+                } while (parenthesis && tok != -1); \
+            } \
+        } while (0)
 static void parse_attribute(AttributeDef *ad)
 {
     int t, n;
     char *astr;
     AttributeDef ad_tmp;
     
-redo:
+  for (;;) { /* one __attribute__((...)) per iteration (was: label redo) */
     if (tok != TOK_ATTRIBUTE1 && tok != TOK_ATTRIBUTE2)
         return;
     if (NULL == ad) /* skip over / ignore attributes */
@@ -4130,7 +4163,8 @@ redo:
         case TOK_FORMAT1:
         case TOK_FORMAT2:
 	    /* ignored */
-            goto skip_param;
+            TAIL_skip_param;
+            break;
         case TOK_NORETURN1:
         case TOK_NORETURN2:
             ad->f.func_noreturn = 1;
@@ -4204,17 +4238,7 @@ redo:
         default:
             tcc_warning_c(warn_unsupported)("'%s' attribute ignored", get_tok_str(t, NULL));
             /* skip parameters */
-skip_param:
-            if (tok == '(') {
-                int parenthesis = 0;
-                do {
-                    if (tok == '(') 
-                        parenthesis++;
-                    else if (tok == ')') 
-                        parenthesis--;
-                    next();
-                } while (parenthesis && tok != -1);
-            }
+            TAIL_skip_param;
             break;
         }
         if (tok != ',')
@@ -4223,7 +4247,7 @@ skip_param:
     }
     skip(')');
     skip(')');
-    goto redo;
+  }
 }
 
 static Sym * find_field (CType *type, int v, int *cumofs)
@@ -4541,7 +4565,7 @@ static int in_range(long long n, int t)
 static void struct_decl(CType *type, int u)
 {
     int v, c, size, align, flexible;
-    int bit_size, bsize, bt, ut;
+    int bit_size, bsize, bt, ut, found_tag = 0;
     Sym *s, *ss, **ps;
     AttributeDef ad, ad1;
     CType type1, btype;
@@ -4571,23 +4595,25 @@ static void struct_decl(CType *type, int u)
         s = struct_find(v);
         if (s && (s->sym_scope == local_scope || (tok != '{' && tok != ';'))) {
             if (u == s->type.t)
-                goto do_decl;
-            if (u == VT_ENUM && IS_ENUM(s->type.t)) /* XXX: check integral types */
-                goto do_decl;
-            tcc_error("redeclaration of '%s'", get_tok_str(v, NULL));
+                found_tag = 1; /* was: goto do_decl */
+            else if (u == VT_ENUM && IS_ENUM(s->type.t)) /* XXX: check integral types */
+                found_tag = 1;
+            else
+                tcc_error("redeclaration of '%s'", get_tok_str(v, NULL));
         }
     } else {
         if (tok != '{')
             expect("struct/union/enum name");
         v = anon_sym++;
     }
+    if (!found_tag) {
     /* Record the original enum/struct/union token.  */
     type1.t = u | ut;
     type1.ref = NULL;
     /* we put an undefined size for struct/union */
     s = sym_push(v | SYM_STRUCT, &type1, 0, bt ? 0 : -1);
     s->r = 0; /* default alignment is zero as gcc */
-do_decl:
+    }
     type->t = s->type.t;
     type->ref = s;
 
@@ -4641,9 +4667,7 @@ do_decl:
             if (bt) {
                 t.t = bt;
                 s->c = 2;
-                goto enum_done;
-            }
-
+            } else { /* was: goto enum_done */
             /* set integral type of the enum */
             t.t = VT_INT;
             if (nl >= 0) {
@@ -4667,7 +4691,7 @@ do_decl:
                     | (LONG_SIZE==8 ? VT_LLONG|VT_LONG : VT_LLONG);
             }
             s->c = 1;
-        enum_done:
+            }
             s->type.t = type->t = t.t | VT_ENUM;
 
         } else {
@@ -4809,9 +4833,28 @@ static void parse_btype_qualify(CType *type, int qualifiers)
 /* return 0 if no type declaration. otherwise, return the basic type
    and skip it. 
  */
+/* tails of the type-specifier switch in parse_btype() (were labels) */
+#define TAIL_basic_type1 do { \
+            if (u == VT_SHORT || u == VT_LONG) { \
+                if (st != -1 || (bt != -1 && bt != VT_INT)) \
+                    tcc_error("too many basic types"); \
+                st = u; \
+            } else { \
+                if (bt != -1 || (st != -1 && u != VT_INT)) \
+                    tcc_error("too many basic types"); \
+                if ((t & VT_DEFSIGN) && (u == VT_VOID || u > VT_LLONG)) \
+                    tcc_error("too many basic types"); \
+                bt = u; \
+            } \
+            if (u != VT_INT) \
+                t = (t & ~(VT_BTYPE|VT_LONG)) | u; \
+            typespec_found = 1; \
+        } while (0)
+#define TAIL_basic_type do { next(); TAIL_basic_type1; } while (0)
+#define TAIL_basic_type2 do { u = type1.t; type->ref = type1.ref; TAIL_basic_type1; } while (0)
 static int parse_btype(CType *type, AttributeDef *ad, int ignore_label)
 {
-    int t, u, bt, st, type_found, typespec_found, g, n;
+    int t, u, bt, st, type_found, typespec_found, g, n, end_found = 0;
     Sym *s;
     CType type1;
 
@@ -4832,33 +4875,17 @@ static int parse_btype(CType *type, AttributeDef *ad, int ignore_label)
             /* basic types */
         case TOK_CHAR:
             u = VT_BYTE;
-        basic_type:
-            next();
-        basic_type1:
-            if (u == VT_SHORT || u == VT_LONG) {
-                if (st != -1 || (bt != -1 && bt != VT_INT))
-                    tcc_error("too many basic types");
-                st = u;
-            } else {
-                if (bt != -1 || (st != -1 && u != VT_INT))
-                    tcc_error("too many basic types"); /* was: goto tmbt */
-                if ((t & VT_DEFSIGN) && (u == VT_VOID || u > VT_LLONG))
-                    tcc_error("too many basic types"); /* was: goto tmbt */
-                bt = u;
-            }
-            if (u != VT_INT)
-                t = (t & ~(VT_BTYPE|VT_LONG)) | u;
-            typespec_found = 1;
+            TAIL_basic_type;
             break;
         case TOK_VOID:
             u = VT_VOID;
-            goto basic_type;
+            { TAIL_basic_type; break; }
         case TOK_SHORT:
             u = VT_SHORT;
-            goto basic_type;
+            { TAIL_basic_type; break; }
         case TOK_INT:
             u = VT_INT;
-            goto basic_type;
+            { TAIL_basic_type; break; }
         case TOK_ALIGNAS:
             { int n;
               AttributeDef ad1;
@@ -4887,39 +4914,37 @@ static int parse_btype(CType *type, AttributeDef *ad, int ignore_label)
                 t = (t & ~(VT_BTYPE|VT_LONG)) | VT_LLONG;
             } else {
                 u = VT_LONG;
-                goto basic_type;
+                { TAIL_basic_type; break; }
             }
             next();
             break;
         case TOK_BOOL:
             u = VT_BOOL;
-            goto basic_type;
+            { TAIL_basic_type; break; }
         case TOK_COMPLEX:
             tcc_error("_Complex is not yet supported");
         case TOK_FLOAT:
             u = VT_FLOAT;
-            goto basic_type;
+            { TAIL_basic_type; break; }
         case TOK_DOUBLE:
             if ((t & (VT_BTYPE|VT_LONG)) == VT_LONG) {
                 t = (t & ~(VT_BTYPE|VT_LONG)) | VT_LDOUBLE;
             } else {
                 u = VT_DOUBLE;
-                goto basic_type;
+                { TAIL_basic_type; break; }
             }
             next();
             break;
         case TOK_ENUM:
             struct_decl(&type1, VT_ENUM);
-        basic_type2:
-            u = type1.t;
-            type->ref = type1.ref;
-            goto basic_type1;
+            TAIL_basic_type2;
+            break;
         case TOK_STRUCT:
             struct_decl(&type1, VT_STRUCT);
-            goto basic_type2;
+            { TAIL_basic_type2; break; }
         case TOK_UNION:
             struct_decl(&type1, VT_UNION);
-            goto basic_type2;
+            { TAIL_basic_type2; break; }
 
             /* type modifiers */
         case TOK__Atomic:
@@ -4933,7 +4958,7 @@ static int parse_btype(CType *type, AttributeDef *ad, int ignore_label)
                 type1.t &= ~(VT_STORAGE&~VT_TYPEDEF);
                 if (type1.ref)
                     sym_to_attr(ad, type1.ref);
-                goto basic_type2;
+                { TAIL_basic_type2; break; }
             }
             break;
         case TOK_CONST1:
@@ -4978,15 +5003,10 @@ static int parse_btype(CType *type, AttributeDef *ad, int ignore_label)
 
             /* storage */
         case TOK_EXTERN:
-            g = VT_EXTERN;
-            goto storage;
         case TOK_STATIC:
-            g = VT_STATIC;
-            goto storage;
         case TOK_TYPEDEF:
-            g = VT_TYPEDEF;
-            goto storage;
-       storage:
+            g = tok == TOK_EXTERN ? VT_EXTERN : tok == TOK_STATIC ? VT_STATIC : VT_TYPEDEF;
+            /* was: label storage */
             if (t & (VT_EXTERN|VT_STATIC|VT_TYPEDEF) & ~g)
                 tcc_error("multiple storage classes");
             t |= g;
@@ -5031,7 +5051,7 @@ static int parse_btype(CType *type, AttributeDef *ad, int ignore_label)
                 if (type1.t & VT_ARRAY)
                     type1.t |= VT_BT_ARRAY;
             }
-            goto basic_type2;
+            { TAIL_basic_type2; break; }
         case TOK_THREAD_LOCAL:
         case TOK___thread:
             if (t & VT_TLS)
@@ -5041,16 +5061,16 @@ static int parse_btype(CType *type, AttributeDef *ad, int ignore_label)
             break;
         default:
             if (typespec_found)
-                goto the_end;
+                { end_found = 1; break; } /* was: goto the_end */
             s = sym_find(tok);
             if (!s || !(s->type.t & VT_TYPEDEF))
-                goto the_end;
+                { end_found = 1; break; } /* was: goto the_end */
 
             n = tok, next();
             if (tok == ':' && ignore_label) {
                 /* ignore if it's a label */
                 unget_tok(n);
-                goto the_end;
+                { end_found = 1; break; } /* was: goto the_end */
             }
 
             t &= ~(VT_BTYPE|VT_LONG);
@@ -5068,9 +5088,11 @@ static int parse_btype(CType *type, AttributeDef *ad, int ignore_label)
             st = bt = -2;
             break;
         }
+        if (end_found)
+            break;
         type_found = 1;
     }
-the_end:
+    /* was: label the_end */
     if (tcc_state->char_is_unsigned) {
         if ((t & (VT_DEFSIGN|VT_BTYPE)) == VT_BYTE)
             t |= VT_UNSIGNED;
@@ -5366,32 +5388,34 @@ static CType *type_decl(CType *type, AttributeDef *ad, int *v, int td)
 
     while (tok == '*') {
         qualifiers = 0;
-    redo:
+      for (;;) { /* 'continue' = next qualifier (was: goto redo) */
         next();
         switch(tok) {
         case TOK__Atomic:
             qualifiers |= VT_ATOMIC;
-            goto redo;
+            continue;
         case TOK_CONST1:
         case TOK_CONST2:
         case TOK_CONST3:
             qualifiers |= VT_CONSTANT;
-            goto redo;
+            continue;
         case TOK_VOLATILE1:
         case TOK_VOLATILE2:
         case TOK_VOLATILE3:
             qualifiers |= VT_VOLATILE;
-            goto redo;
+            continue;
         case TOK_RESTRICT1:
         case TOK_RESTRICT2:
         case TOK_RESTRICT3:
-            goto redo;
+            continue;
 	/* XXX: clarify attribute handling */
 	case TOK_ATTRIBUTE1:
 	case TOK_ATTRIBUTE2:
 	    parse_attribute(ad);
 	    break;
         }
+        break;
+      }
         mk_pointer(type);
         type->t |= qualifiers;
 	if (ret == type)
@@ -5704,9 +5728,21 @@ static void parse_atomic(int atok)
     }
 }
 
+/* tails of the token switch in unary() (were labels push_tokc, str_init) */
+#define TAIL_push_tokc do { type.t = t; vsetc(&type, VT_CONST, &tokc); next(); } while (0)
+#define TAIL_str_init do { \
+        if (tcc_state->warn_write_strings & WARN_ON) \
+            t |= VT_CONSTANT; \
+        type.t = t; \
+        mk_pointer(&type); \
+        type.t |= VT_ARRAY; \
+        memset(&ad, 0, sizeof(AttributeDef)); \
+        ad.section = rodata_section; \
+        decl_initializer_alloc(&type, &ad, VT_CONST, 2, 0, 0); \
+    } while (0)
 ST_FUNC void unary(void)
 {
-    int n, t, align, size, r;
+    int n, t, align, size, r, sw;
     CType type;
     Sym *s;
     AttributeDef ad;
@@ -5718,39 +5754,46 @@ ST_FUNC void unary(void)
     type.ref = NULL;
     /* XXX: GCC 2.95.3 does not generate a table although it should be
        better here */
- tok_next:
-    switch(tok) {
+  for (;;) { /* 'continue' = was: goto tok_next */
+    sw = tok;
+    /* without gnu extensions these are plain identifiers (was: goto tok_identifier) */
+    if ((sw == TOK___FUNCTION__ || sw == TOK_LAND) && !gnu_ext)
+        sw = -2; /* no such case: default (identifier) */
+    switch(sw) {
     case TOK_EXTENSION:
         next();
-        goto tok_next;
+        continue;
     case TOK_LCHAR:
 #ifdef TCC_TARGET_PE
         t = VT_SHORT|VT_UNSIGNED;
-        goto push_tokc;
+        TAIL_push_tokc;
+        break;
 #endif
     case TOK_CINT:
     case TOK_CCHAR: 
 	t = VT_INT;
- push_tokc:
-	type.t = t;
-	vsetc(&type, VT_CONST, &tokc);
-        next();
+        TAIL_push_tokc;
         break;
     case TOK_CUINT:
         t = VT_INT | VT_UNSIGNED;
-        goto push_tokc;
+        TAIL_push_tokc;
+        break;
     case TOK_CLLONG:
         t = VT_LLONG;
-	goto push_tokc;
+	TAIL_push_tokc;
+	break;
     case TOK_CULLONG:
         t = VT_LLONG | VT_UNSIGNED;
-	goto push_tokc;
+	TAIL_push_tokc;
+	break;
     case TOK_CFLOAT:
         t = VT_FLOAT;
-	goto push_tokc;
+	TAIL_push_tokc;
+	break;
     case TOK_CDOUBLE:
         t = VT_DOUBLE;
-	goto push_tokc;
+	TAIL_push_tokc;
+	break;
     case TOK_CLDOUBLE:
 #ifdef TCC_USING_DOUBLE_FOR_LDOUBLE
         t = VT_DOUBLE | VT_LONG;
@@ -5758,16 +5801,17 @@ ST_FUNC void unary(void)
 #else
         t = VT_LDOUBLE;
 #endif
-	goto push_tokc;
+	TAIL_push_tokc;
+	break;
     case TOK_CLONG:
         t = (LONG_SIZE == 8 ? VT_LLONG : VT_INT) | VT_LONG;
-	goto push_tokc;
+	TAIL_push_tokc;
+	break;
     case TOK_CULONG:
         t = (LONG_SIZE == 8 ? VT_LLONG : VT_INT) | VT_LONG | VT_UNSIGNED;
-	goto push_tokc;
+	TAIL_push_tokc;
+	break;
     case TOK___FUNCTION__:
-        if (!gnu_ext)
-            goto tok_identifier;
         /* fall thru */
     case TOK___FUNC__:
         tok = TOK_STR;
@@ -5775,27 +5819,21 @@ ST_FUNC void unary(void)
         cstr_cat(&tokcstr, funcname, 0);
         tokc.str.size = tokcstr.size;
         tokc.str.data = tokcstr.data;
-        goto case_TOK_STR;
+        t = char_type.t; /* was: goto case_TOK_STR */
+        TAIL_str_init;
+        break;
     case TOK_LSTR:
 #ifdef TCC_TARGET_PE
         t = VT_SHORT | VT_UNSIGNED;
 #else
         t = VT_INT;
 #endif
-        goto str_init;
+        TAIL_str_init;
+        break;
     case TOK_STR:
-    case_TOK_STR:
         /* string parsing */
         t = char_type.t;
-    str_init:
-        if (tcc_state->warn_write_strings & WARN_ON)
-            t |= VT_CONSTANT;
-        type.t = t;
-        mk_pointer(&type);
-        type.t |= VT_ARRAY;
-        memset(&ad, 0, sizeof(AttributeDef));
-        ad.section = rodata_section;
-        decl_initializer_alloc(&type, &ad, VT_CONST, 2, 0, 0);
+        TAIL_str_init;
         break;
     case TOK_SOTYPE:
     case '(':
@@ -6129,8 +6167,6 @@ ST_FUNC void unary(void)
         }
         break;
     case TOK_LAND:
-        if (!gnu_ext)
-            goto tok_identifier;
         next();
         /* allow to take the address of a label */
         if (tok < TOK_UIDENT)
@@ -6218,21 +6254,18 @@ ST_FUNC void unary(void)
     }
     // special qnan , snan and infinity values
     case TOK___NAN__:
-        n = 0x7fc00000;
-special_math_val:
+    case TOK___SNAN__:
+    case TOK___INF__:
+        n = tok == TOK___NAN__ ? 0x7fc00000
+          : tok == TOK___SNAN__ ? 0x7f800001
+          : 0x7f800000;
+        /* was: label special_math_val */
 	vpushi(n);
 	vtop->type.t = VT_FLOAT;
         next();
         break;
-    case TOK___SNAN__:
-	n = 0x7f800001;
-	goto special_math_val;
-    case TOK___INF__:
-	n = 0x7f800000;
-	goto special_math_val;
 
-    default:
-    tok_identifier:
+    default: /* identifier (was: label tok_identifier) */
         if (tok < TOK_UIDENT)
             tcc_error("expression expected before '%s'", get_tok_str(tok, &tokc));
         t = tok;
@@ -6276,6 +6309,8 @@ special_math_val:
         }
         break;
     }
+    break;
+  }
     
     /* post operations */
     while (1) {
@@ -6622,13 +6657,13 @@ static int precedence(int tok)
 	case '^': return 4;
 	case '&': return 5;
 	case TOK_EQ: case TOK_NE: return 6;
- relat: case TOK_ULT: case TOK_UGE: return 7;
+	case TOK_ULT: case TOK_UGE: return 7;
 	case TOK_SHL: case TOK_SAR: return 8;
 	case '+': case '-': return 9;
 	case '*': case '/': case '%': return 10;
 	default:
 	    if (tok >= TOK_ULE && tok <= TOK_GT)
-	        goto relat;
+	        return 7; /* relational (was: goto relat) */
 	    return 0;
     }
 }
@@ -7307,8 +7342,9 @@ static void block(int flags)
     if (debug_modes) \
         tcc_tcov_check_line (tcc_state, 0), tcc_tcov_block_end (tcc_state, 0); \
     } while (0)
-/* was: label 'block_after_label' inside the label-statement branch */
-#define TAIL_block_after_label do { \
+/* was: label 'block_after_label' inside the label-statement branch;
+   plain block (not do/while) because it may 'continue' the restart loop */
+#define TAIL_block_after_label { \
             /* Accept attributes after labels (e.g. 'unused') */ \
             parse_attribute(NULL); \
  \
@@ -7318,15 +7354,15 @@ static void block(int flags)
  \
             if (tok != '}') { \
                 if (0 == (flags & STMT_COMPOUND)) \
-                    goto again; \
+                    continue; /* was: goto again */ \
                 /* C23: insert implicit null-statement whithin compound statement */ \
             } else { \
                 /* we accept this, but it is a mistake */ \
                 tcc_warning_c(warn_all)("deprecated use of label at end of compound statement"); \
             } \
-        } while (0)
+        }
 
-again:
+  for (;;) { /* 'continue' = parse the statement after a label (was: label again) */
     t = tok;
     /* If the token carries a value, next() might destroy it. Only with
        invalid code such as f(){"123"4;} */
@@ -7526,8 +7562,7 @@ again:
         /* case lookup */
         gsym(b);
         prev_scope_s(&o);
-        if (sw->nocode_wanted)
-            goto skip_switch;
+        if (!sw->nocode_wanted) { /* was: goto skip_switch */
         case_sort(sw);
         sw->bsym = NULL; /* marker for 32bit:gen_opl() */
         vpushv(&sw->sv);
@@ -7538,7 +7573,7 @@ again:
             gsym_addr(d, sw->def_sym);
         else
             gsym(d);
-    skip_switch:
+        }
         /* break label */
         gsym(a);
         end_switch();
@@ -7645,6 +7680,8 @@ again:
             }
         }
     }
+    break;
+  }
 
     TAIL_block_end;
 #undef TAIL_expr
@@ -7961,9 +7998,8 @@ static void write_ldouble(unsigned char *d, void *s)
         int e = m >> 48;
         int f = e >> 4 & 0x7FF;
         m <<= 11;
+        if (0 != f || 0 != m) { /* zero keeps e, m as is (was: goto set) */
         if (0 == f) {
-            if (0 == m)
-                goto set;
             for (f = 1; !(m & 1ULL<<63); --f)
                 m <<= 1;
         }
@@ -7971,7 +8007,7 @@ static void write_ldouble(unsigned char *d, void *s)
             f = 0x43FF;
         e = (e & 0x8000) | (f + 0x3C00);
         m |= 1ULL<<63;
-    set:
+        }
     #if (defined TCC_TARGET_I386 || defined TCC_TARGET_X86_64)
         /* double -> extended */
         write64le(d, m);
@@ -8428,6 +8464,13 @@ static void decl_initializer_alloc(CType *type, AttributeDef *ad, int r,
 #endif
     init_params p = {0};
 /* was: label 'do_init' inside the last else-if branch */
+#define TAIL_no_alloc do { \
+    if (init_str) { \
+        end_macro(); \
+        next(); \
+    } \
+    nocode_wanted = saved_nocode_wanted; \
+    return; } while (0)
 #define TAIL_do_init do { \
         p.sec = sec; \
         decl_initializer(&p, type, addr, DIF_FIRST); \
@@ -8613,7 +8656,7 @@ static void decl_initializer_alloc(CType *type, AttributeDef *ad, int r,
                    previously without 'has_init' on a new section */
                 addr = elfsym(sym)->st_value;
                 TAIL_do_init; /* was: goto do_init */
-                goto no_alloc;
+                TAIL_no_alloc;
             }
         }
 
@@ -8664,7 +8707,7 @@ static void decl_initializer_alloc(CType *type, AttributeDef *ad, int r,
             tcc_error("variable length array cannot be initialized");
 
         if (NODATA_WANTED)
-            goto no_alloc;
+            TAIL_no_alloc;
 
         /* save before-VLA stack pointer if needed */
         if (cur_scope->vla.num == 0) {
@@ -8691,14 +8734,14 @@ static void decl_initializer_alloc(CType *type, AttributeDef *ad, int r,
     }
 #undef TAIL_do_init
 
- no_alloc:
-    /* restore parse state if needed */
+    /* restore parse state if needed (was: label no_alloc) */
     if (init_str) {
         end_macro();
         next();
     }
 
     nocode_wanted = saved_nocode_wanted;
+#undef TAIL_no_alloc
 }
 
 /* generate vla code saved in post_type() */
@@ -9086,10 +9129,10 @@ static int decl(int l)
 		    /* find parameter in function parameter list */
 		    for (sym = func_vt.ref->next; sym; sym = sym->next)
 			if ((sym->v & ~SYM_FIELD) == v)
-			    goto found;
-		    tcc_error("declaration for parameter '%s' but no such parameter",
+			    break; /* was: goto found */
+		    if (!sym)
+		        tcc_error("declaration for parameter '%s' but no such parameter",
 			      get_tok_str(v, NULL));
-                found:
 		    if (type.t & VT_STORAGE) /* 'register' is okay */
 		        tcc_error("storage class specified for '%s'",
 				  get_tok_str(v, NULL));
