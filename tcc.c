@@ -296,7 +296,7 @@ int main(int argc, char **argv)
     char **argv0 = argv;
     FILE *ppfp = NULL;
 
-redo:
+    do { /* was: label redo, re-run for each '-c' batch */
     argc = argc0, argv = argv0;
     s = s1 = tcc_new();
     opt = tcc_parse_args(s, &argc, &argv);
@@ -427,8 +427,7 @@ redo:
         tcc_print_stats(s, end_time - start_time);
 
     tcc_delete(s);
-    if (!done)
-        goto redo;
+    } while (!done);
     if (ppfp)
         tcc_fclose(ppfp);
     return ret;
