@@ -1072,16 +1072,17 @@ ST_FUNC void tcc_eh_frame_hdr(TCCState *s1, int final)
 	unsigned int cie_offset, version, length = dwarf_read_4(rd, end);
 	unsigned int pc_offset, fde_offset;
 
+      do { /* 'break' = skip this entry (was: goto next) */
 	if (length == 0)
-	    goto next;
+	    break;
         cie_offset = dwarf_read_4(rd, end);
 	if (cie_offset == 0)
-	    goto next;
+	    break;
 	if (cie_offset != last_cie_offset) {
 	    unsigned char *cie = rd - cie_offset + 4;
 
 	    if (cie < eh_frame_section->data)
-		goto next;
+		break;
 	    version = dwarf_read_1(cie, end);
 	    if ((version == 1 || version == 3) &&
 	        dwarf_read_1(cie, end) == 'z' && // Augmentation String
@@ -1095,10 +1096,10 @@ ST_FUNC void tcc_eh_frame_hdr(TCCState *s1, int final)
 		    last_cie_offset = cie_offset;
 		}
 		else
-		    goto next;
+		    break;
 	    }
 	    else
-		goto next;
+		break;
 	}
 	count++;
 	fde_offset = eh_frame_section->sh_addr +
@@ -1107,7 +1108,7 @@ ST_FUNC void tcc_eh_frame_hdr(TCCState *s1, int final)
 	pc_offset = dwarf_read_4(rd, end) + fde_offset + 8;
 	dwarf_data4(eh_frame_hdr_section, pc_offset);
 	dwarf_data4(eh_frame_hdr_section, fde_offset);
-next:
+      } while (0);
 	ln += length + 4;
     }
     add32le(eh_frame_hdr_section->data + count_offset, count);
