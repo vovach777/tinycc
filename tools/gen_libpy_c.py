@@ -130,6 +130,21 @@ int fclose(long fp) {
     __asm__("%0 = _libpy_rt.stdio.fclose(%1)" : "=r"(r) : "r"(fp));
     return r;
 }
+int fgetc(long fp) {
+    int r;
+    __asm__("%0 = _libpy_rt.stdio.fgetc(%1)" : "=r"(r) : "r"(fp));
+    return r;
+}
+int getc(long fp) {
+    int r;
+    __asm__("%0 = _libpy_rt.stdio.fgetc(%1)" : "=r"(r) : "r"(fp));
+    return r;
+}
+long fgets(long s, int size, long fp) {
+    long r;
+    __asm__("%0 = _libpy_rt.stdio.fgets(%1, %2, %3)" : "=r"(r) : "r"(s), "r"(size), "r"(fp));
+    return r;
+}
 long fread(long ptr, long sz, long nmemb, long fp) {
     long r;
     __asm__("%0 = _libpy_rt.stdio.fread(%1, %2, %3, %4)" : "=r"(r) : "r"(ptr), "r"(sz), "r"(nmemb), "r"(fp));
@@ -178,6 +193,62 @@ int strcmp(long a, long b) {
 long strcpy(long dst, long src) {
     long r;
     __asm__("%0 = _libpy_rt.libc.strcpy(%1, %2)" : "=r"(r) : "r"(dst), "r"(src));
+    return r;
+}
+long strncpy(long dst, long src, long n) {
+    long r;
+    __asm__("%0 = _libpy_rt.libc.strncpy(%1, %2, %3)" : "=r"(r) : "r"(dst), "r"(src), "r"(n));
+    return r;
+}
+long strcat(long dst, long src) {
+    long r;
+    __asm__("%0 = _libpy_rt.libc.strcat(%1, %2)" : "=r"(r) : "r"(dst), "r"(src));
+    return r;
+}
+long strncat(long dst, long src, long n) {
+    long r;
+    __asm__(
+        "_e = builtin_mem.find(b'\\x00', %1); _s = builtin_mem.find(b'\\x00', %2); "
+        "_b = bytes(builtin_mem[%2:_s])[:%3]; "
+        "builtin_mem[_e:_e+len(_b)+1] = _b + b'\\x00'; %0 = %1"
+        : "=r"(r) : "r"(dst), "r"(src), "r"(n)
+    );
+    return r;
+}
+int strncmp(long a, long b, long n) {
+    int r;
+    __asm__(
+        "_ea = builtin_mem.find(b'\\x00', %1); _eb = builtin_mem.find(b'\\x00', %2); "
+        "_sa = bytes(builtin_mem[%1:_ea])[:%3]; _sb = bytes(builtin_mem[%2:_eb])[:%3]; "
+        "%0 = (0 if _sa == _sb else (-1 if _sa < _sb else 1))"
+        : "=r"(r) : "r"(a), "r"(b), "r"(n)
+    );
+    return r;
+}
+long strchr(long s, int c) {
+    long r;
+    __asm__(
+        "_e = builtin_mem.find(b'\\x00', %1); _ch = %2 & 0xff; "
+        "_i = builtin_mem.find(bytes([_ch]), %1, _e + 1); "
+        "%0 = (_i if _i >= 0 else 0)"
+        : "=r"(r) : "r"(s), "r"(c)
+    );
+    return r;
+}
+long strrchr(long s, int c) {
+    long r;
+    __asm__("%0 = _libpy_rt.libc.strrchr(%1, %2)" : "=r"(r) : "r"(s), "r"(c));
+    return r;
+}
+long strstr(long hay, long ndl) {
+    long r;
+    __asm__(
+        "_eh = builtin_mem.find(b'\\x00', %1); _en = builtin_mem.find(b'\\x00', %2); "
+        "_nb = bytes(builtin_mem[%2:_en]); "
+        "_i = builtin_mem.find(_nb, %1, _eh); "
+        "%0 = (%1 if not _nb else (_i if _i >= 0 else 0))"
+        : "=r"(r) : "r"(hay), "r"(ndl)
+    );
     return r;
 }
 int atoi(long s) {

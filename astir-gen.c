@@ -329,12 +329,13 @@ static AStrBuf func_body;
 static void flush_pending_calls_except(int skip_r)
 {
     int i;
+    if (nocode_wanted)
+        return;
     for (i = 0; i < NB_REGS; i++) {
         if (i == skip_r)
             continue;
         if (reg_has_call[i] && reg_expr[i]) {
-            if (!nocode_wanted)
-                asb_printf(&func_body, "  CALL %s\n", reg_expr[i]);
+            asb_printf(&func_body, "  CALL %s\n", reg_expr[i]);
             reg_has_call[i] = 0;
         }
     }
@@ -344,15 +345,18 @@ static void set_reg(int r, char *expr, const char *ty, int has_call)
 {
     if (r < 0 || r >= NB_REGS)
         return;
+    if (nocode_wanted) {
+        tcc_free(expr);
+        return;
+    }
     if (reg_has_call[r] && reg_expr[r]) {
-        if (!nocode_wanted)
-            asb_printf(&func_body, "  CALL %s\n", reg_expr[r]);
+        asb_printf(&func_body, "  CALL %s\n", reg_expr[r]);
         reg_has_call[r] = 0;
     }
     tcc_free(reg_expr[r]);
     reg_expr[r] = expr;
     snprintf(reg_ty[r], sizeof(reg_ty[r]), "%s", ty ? ty : "i64");
-    reg_has_call[r] = nocode_wanted ? 0 : has_call;
+    reg_has_call[r] = has_call;
 }
 
 static const char *get_reg_expr(int r)
@@ -369,6 +373,8 @@ static int get_reg_has_call(int r)
 
 static void clear_reg_has_call(int r)
 {
+    if (nocode_wanted)
+        return;
     if (r >= 0 && r < NB_REGS)
         reg_has_call[r] = 0;
 }
@@ -438,7 +444,9 @@ static char *sv_to_expr(SValue *sv, char *ty_out, int ty_sz)
             return astr_fmt("%s", sname);
         }
         if ((sv->type.t & VT_BTYPE) == VT_FLOAT)
-            return astr_fmt("%.9g", (double)sv->c.f);
+            return astr_fmt("f32(%.9g)", (double)sv->c.f);
+        if ((sv->type.t & VT_BTYPE) == VT_LDOUBLE)
+            return astr_fmt("%.17g", (double)sv->c.ld);
         if (astir_is_float_ty(ty))
             return astr_fmt("%.17g", (double)sv->c.d);
         if (sv->type.t & VT_UNSIGNED) {
@@ -530,10 +538,202 @@ static char *sv_to_expr(SValue *sv, char *ty_out, int ty_sz)
 
 /* ---------- Semantic block markers (called from tccgen.c under TCC_TARGET_ASTIR) ---------- */
 
-ST_FUNC void astir_mark(const char *tag)
+static int dead_block_depth = 0;
+
+typedef struct {
+    int id;
+    int body_open;
+    int has_default;
+    int dead;
+    int nest;
+    int def_patch_pos;
+    AStrBuf all_cases;
+} AstirSwCtx;
+
+static AstirSwCtx sw_stk[32];
+static int sw_sp = 0;
+static int sw_seq = 0;
+static int brk_stk[64];
+static int brk_sp = 0;
+
+static void asb_insert(AStrBuf *sb, int pos, const char *s, int n)
+{
+    if (n <= 0 || pos < 0 || pos > sb->len)
+        return;
+    if (sb->len + n + 1 > sb->cap) {
+        int nc = sb->cap ? sb->cap * 2 : 256;
+        while (nc < sb->len + n + 1)
+            nc *= 2;
+        sb->data = tcc_realloc(sb->data, nc);
+        sb->cap = nc;
+    }
+    memmove(sb->data + pos + n, sb->data + pos, sb->len - pos + 1);
+    memcpy(sb->data + pos, s, n);
+    sb->len += n;
+}
+
+ST_FUNC void astir_switch_begin(SValue *sv)
 {
     if (nocode_wanted & ~0x20000000)
         return;
+    if (sw_sp >= 32)
+        tcc_error("astir: switch nesting too deep");
+    AstirSwCtx *ctx = &sw_stk[sw_sp++];
+    memset(ctx, 0, sizeof(*ctx));
+    if (dead_block_depth > 0 || nocode_wanted) {
+        ctx->dead = 1;
+        dead_block_depth++;
+        return;
+    }
+    flush_pending_calls_except(-1);
+    ctx->id = ++sw_seq;
+    if (brk_sp < 64)
+        brk_stk[brk_sp++] = ctx->id;
+    char ty[16];
+    char *e = sv_to_expr(sv, ty, sizeof(ty));
+    asb_printf(&func_body, "  SET _sw_%d:%s = %s\n", ctx->id, ty, e);
+    tcc_free(e);
+    asb_printf(&func_body, "  SET _sw_%d_m:i32 = 0\n", ctx->id);
+    ctx->def_patch_pos = func_body.len;
+    asb_printf(&func_body, "  @TRY_BEGIN\n");
+    asb_printf(&func_body, "  @IF_BEGIN\n");
+    asb_printf(&func_body, "  COND (_sw_%d_m != 0)\n", ctx->id);
+    asb_printf(&func_body, "  @IF_THEN\n");
+    ctx->body_open = 1;
+}
+
+ST_FUNC void astir_switch_case(uint64_t v1, uint64_t v2, int is_unsigned)
+{
+    if ((nocode_wanted & ~0x20000000) || sw_sp <= 0)
+        return;
+    AstirSwCtx *ctx = &sw_stk[sw_sp - 1];
+    if (ctx->dead || dead_block_depth > 0)
+        return;
+    flush_pending_calls_except(-1);
+    if (ctx->body_open) {
+        asb_printf(&func_body, "  @IF_END\n");
+        ctx->body_open = 0;
+    }
+    char mc[160];
+    if (v1 == v2) {
+        if (is_unsigned)
+            snprintf(mc, sizeof(mc), "(_sw_%d == %llu)", ctx->id, (unsigned long long)v1);
+        else
+            snprintf(mc, sizeof(mc), "(_sw_%d == %lld)", ctx->id, (long long)v1);
+    } else {
+        if (is_unsigned)
+            snprintf(mc, sizeof(mc), "((_sw_%d >= %llu) and (_sw_%d <= %llu))",
+                     ctx->id, (unsigned long long)v1, ctx->id, (unsigned long long)v2);
+        else
+            snprintf(mc, sizeof(mc), "((_sw_%d >= %lld) and (_sw_%d <= %lld))",
+                     ctx->id, (long long)v1, ctx->id, (long long)v2);
+    }
+    if (ctx->all_cases.len > 0)
+        asb_append(&ctx->all_cases, " or ", 4);
+    asb_append(&ctx->all_cases, mc, (int)strlen(mc));
+    asb_printf(&func_body, "  @IF_BEGIN\n");
+    asb_printf(&func_body, "  COND ((_sw_%d_m == 0) and %s)\n", ctx->id, mc);
+    asb_printf(&func_body, "  @IF_THEN\n");
+    asb_printf(&func_body, "  SET _sw_%d_m:i32 = 1\n", ctx->id);
+    asb_printf(&func_body, "  @IF_END\n");
+    asb_printf(&func_body, "  @IF_BEGIN\n");
+    asb_printf(&func_body, "  COND (_sw_%d_m != 0)\n", ctx->id);
+    asb_printf(&func_body, "  @IF_THEN\n");
+    ctx->body_open = 1;
+}
+
+ST_FUNC void astir_switch_default(void)
+{
+    if ((nocode_wanted & ~0x20000000) || sw_sp <= 0)
+        return;
+    AstirSwCtx *ctx = &sw_stk[sw_sp - 1];
+    if (ctx->dead || dead_block_depth > 0)
+        return;
+    flush_pending_calls_except(-1);
+    if (ctx->body_open) {
+        asb_printf(&func_body, "  @IF_END\n");
+        ctx->body_open = 0;
+    }
+    ctx->has_default = 1;
+    asb_printf(&func_body, "  @IF_BEGIN\n");
+    asb_printf(&func_body, "  COND ((_sw_%d_m == 0) and (_sw_%d_def != 0))\n", ctx->id, ctx->id);
+    asb_printf(&func_body, "  @IF_THEN\n");
+    asb_printf(&func_body, "  SET _sw_%d_m:i32 = 1\n", ctx->id);
+    asb_printf(&func_body, "  @IF_END\n");
+    asb_printf(&func_body, "  @IF_BEGIN\n");
+    asb_printf(&func_body, "  COND (_sw_%d_m != 0)\n", ctx->id);
+    asb_printf(&func_body, "  @IF_THEN\n");
+    ctx->body_open = 1;
+}
+
+ST_FUNC void astir_switch_end(void)
+{
+    if ((nocode_wanted & ~0x20000000) || sw_sp <= 0)
+        return;
+    AstirSwCtx ctx = sw_stk[--sw_sp];
+    if (ctx.dead) {
+        if (dead_block_depth > 0)
+            dead_block_depth--;
+        return;
+    }
+    if (brk_sp > 0)
+        brk_sp--;
+    flush_pending_calls_except(-1);
+    if (ctx.body_open)
+        asb_printf(&func_body, "  @IF_END\n");
+    asb_printf(&func_body, "  EXCEPT _G_SW_%d\n", ctx.id);
+    asb_printf(&func_body, "  @TRY_END\n");
+    if (ctx.has_default) {
+        AStrBuf def_line = {0};
+        if (ctx.all_cases.len > 0)
+            asb_printf(&def_line, "  SET _sw_%d_def:i32 = (0 if (%s) else 1)\n", ctx.id, ctx.all_cases.data);
+        else
+            asb_printf(&def_line, "  SET _sw_%d_def:i32 = 1\n", ctx.id);
+        asb_insert(&func_body, ctx.def_patch_pos, def_line.data, def_line.len);
+        tcc_free(def_line.data);
+    }
+    tcc_free(ctx.all_cases.data);
+}
+
+ST_FUNC void astir_mark(const char *tag)
+{
+    int is_loop_begin = (strcmp(tag, "WHILE_BEGIN") == 0 || strcmp(tag, "FOR_BEGIN") == 0 ||
+                         strcmp(tag, "DO_BEGIN") == 0);
+    int is_loop_end = (strcmp(tag, "WHILE_END") == 0 || strcmp(tag, "FOR_END") == 0 ||
+                       strcmp(tag, "DO_END") == 0);
+    int is_begin = is_loop_begin || (strcmp(tag, "IF_BEGIN") == 0);
+    int is_end = is_loop_end || (strcmp(tag, "IF_END") == 0);
+    if (nocode_wanted & ~0x20000000)
+        return;
+    if (dead_block_depth > 0) {
+        if (is_begin)
+            dead_block_depth++;
+        else if (is_end)
+            dead_block_depth--;
+        return;
+    }
+    if (nocode_wanted) {
+        if (is_begin) {
+            dead_block_depth++;
+            return;
+        }
+        if (strcmp(tag, "BREAK") == 0 || strcmp(tag, "CONTINUE") == 0 ||
+            strcmp(tag, "RETURN_VAL") == 0 || strcmp(tag, "RETURN_VOID") == 0)
+            return;
+    }
+    if (is_begin && sw_sp > 0 && !sw_stk[sw_sp - 1].dead)
+        sw_stk[sw_sp - 1].nest++;
+    else if (is_end && sw_sp > 0 && !sw_stk[sw_sp - 1].dead && sw_stk[sw_sp - 1].nest > 0)
+        sw_stk[sw_sp - 1].nest--;
+    if (is_loop_begin && brk_sp < 64)
+        brk_stk[brk_sp++] = 0;
+    else if (is_loop_end && brk_sp > 0)
+        brk_sp--;
+    if (strcmp(tag, "BREAK") == 0 && brk_sp > 0 && brk_stk[brk_sp - 1] > 0) {
+        flush_pending_calls_except(-1);
+        asb_printf(&func_body, "  RAISE _G_SW_%d\n", brk_stk[brk_sp - 1]);
+        return;
+    }
     if (strcmp(tag, "RETURN_VAL") == 0) {
         int r = astir_is_float_ty(cur_func_ret_ty) ? REG_FRET : REG_IRET;
         clear_reg_has_call(r);
@@ -552,13 +752,26 @@ ST_FUNC void astir_mark(const char *tag)
 
 ST_FUNC void astir_emit_goto(const char *name)
 {
+    if (nocode_wanted || dead_block_depth > 0)
+        return;
     flush_pending_calls_except(-1);
     asb_printf(&func_body, "  @GOTO %s\n", name);
 }
 
 ST_FUNC void astir_emit_label(const char *name)
 {
+    if ((nocode_wanted & ~0x20000000) || dead_block_depth > 0)
+        return;
     flush_pending_calls_except(-1);
+    if (sw_sp > 0 && !sw_stk[sw_sp - 1].dead && sw_stk[sw_sp - 1].nest == 0 && sw_stk[sw_sp - 1].body_open) {
+        int id = sw_stk[sw_sp - 1].id;
+        asb_printf(&func_body, "  @IF_END\n");
+        asb_printf(&func_body, "  @LABEL %s\n", name);
+        asb_printf(&func_body, "  @IF_BEGIN\n");
+        asb_printf(&func_body, "  COND (_sw_%d_m != 0)\n", id);
+        asb_printf(&func_body, "  @IF_THEN\n");
+        return;
+    }
     asb_printf(&func_body, "  @LABEL %s\n", name);
 }
 
@@ -1124,6 +1337,9 @@ ST_FUNC void gfunc_prolog(Sym *func_sym)
     clear_regs();
     asb_reset(&func_body);
     tmp_seq = 0;
+    dead_block_depth = 0;
+    sw_sp = 0;
+    brk_sp = 0;
 
     astir_sym_ident(func_sym, cur_func_name, sizeof(cur_func_name));
     snprintf(cur_func_ret_ty, sizeof(cur_func_ret_ty), "%s", astir_ty(&func_vt));

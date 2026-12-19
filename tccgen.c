@@ -8201,6 +8201,9 @@ again:
         if (!is_integer_btype(vtop->type.t & VT_BTYPE))
             tcc_error("switch value not an integer");
         skip(')');
+#ifdef TCC_TARGET_ASTIR
+        astir_switch_begin(vtop);
+#endif
         sw->sv = *vtop--; /* save switch value */
         a = 0;
         b = gjmp(0); /* jump to first case */
@@ -8209,6 +8212,7 @@ again:
         /* case lookup */
         gsym(b);
         prev_scope_s(&o);
+#ifndef TCC_TARGET_ASTIR
         if (sw->nocode_wanted)
             goto skip_switch;
         case_sort(sw);
@@ -8222,8 +8226,12 @@ again:
         else
             gsym(d);
     skip_switch:
+#endif
         /* break label */
         gsym(a);
+#ifdef TCC_TARGET_ASTIR
+        astir_switch_end();
+#endif
         end_switch();
 
     } else if (t == TOK_CASE) {
@@ -8243,6 +8251,9 @@ again:
         /* case and default are unreachable from a switch under nocode_wanted */
         if (!cur_switch->nocode_wanted)
             cr->ind = gind();
+#ifdef TCC_TARGET_ASTIR
+        astir_switch_case(cr->v1, cr->v2, (t & VT_UNSIGNED) != 0);
+#endif
         cr->line = file->line_num;
         skip(':');
         goto block_after_label;
@@ -8253,6 +8264,9 @@ again:
         if (cur_switch->def_sym)
             tcc_error("too many 'default'");
         cur_switch->def_sym = cur_switch->nocode_wanted ? -1 : gind();
+#ifdef TCC_TARGET_ASTIR
+        astir_switch_default();
+#endif
         skip(':');
         goto block_after_label;
 
