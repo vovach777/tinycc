@@ -14,7 +14,6 @@
 39_typedef.c | расходится, причина: инициализация локальных struct/массивов через typedef в ASTIR
 40_stdio.c | расходится, причина: нет обёртки fgetc в libpy_c
 47_switch_return.c | расходится, причина: switch/case не материализуется в ASTIR (break вне цикла)
-70_floating_point_literals.c | расходится, причина: f32 литералы в ASTIR не округляются до IEEE-754 float32
 87_dead_code.c | ошибка компиляции ASTIR: переходы/метки внутри statement-expression в мёртвой ветке
 89_nocode_wanted.c | расходится, причина: бесконечный цикл (timeout) в statement-expression внутри мёртвой ветки тернарного оператора
 92_enum_bitfield.c | расходится, причина: switch/case не материализуется в ASTIR (break вне цикла)
@@ -28,7 +27,6 @@
 121_struct_return.c | расходится, причина: возврат struct по значению в ASTIR (NameError 'data')
 130_large_argument.c | расходится, причина: передача большой struct по значению в ASTIR (нет ld_struct)
 131_return_struct_in_reg.c | расходится, причина: возврат struct (несоответствие числа аргументов из-за скрытого sret)
-142_int_conversion.c | расходится, причина: расширение знака/нуля при возврате char/short через указатель на функцию в ASTIR
 152_designator_chain.c | расходится, причина: локальный designated-инициализатор в ASTIR (NameError '_tmp196')
 153_large_struct_args.c | расходится, причина: передача больших struct по значению в ASTIR (NameError 's')
 161_pack_field_align.c | расходится, причина: локальные packed-структуры и &s в ASTIR

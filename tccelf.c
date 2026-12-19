@@ -3349,6 +3349,23 @@ LIBTCCAPI int tcc_output_file(TCCState *s, const char *filename)
                     found = 1;
                 }
             }
+            if (!found) {
+                char exe_buf[960];
+                ssize_t n = readlink("/proc/self/exe", exe_buf, sizeof(exe_buf) - 1);
+                if (n > 0) {
+                    char *sl;
+                    exe_buf[n] = '\0';
+                    sl = strrchr(exe_buf, '/');
+                    if (sl) {
+                        *sl = '\0';
+                        snprintf(buf, sizeof(buf), "%s/%s", exe_buf, libname);
+                        if (access(buf, R_OK) == 0) {
+                            tcc_add_file_internal(s, buf, AFF_TYPE_BIN);
+                            found = 1;
+                        }
+                    }
+                }
+            }
             if (!found && access(libname, R_OK) == 0) {
                 tcc_add_file_internal(s, libname, AFF_TYPE_BIN);
             }

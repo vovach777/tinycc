@@ -235,6 +235,24 @@ static const char *astir_py_ident(const char *raw, char *buf, int bufsz)
     return buf;
 }
 
+static const char *astir_sym_ident(Sym *sym, char *buf, int bufsz)
+{
+    const char *raw;
+    if (!sym)
+        return astir_py_ident("_null", buf, bufsz);
+    if (!sym->c)
+        put_extern_sym(sym, NULL, 0, 0);
+    if (sym->c > 0 && symtab_section && symtab_section->data &&
+        symtab_section->link && symtab_section->link->data &&
+        sym->c < (int)(symtab_section->data_offset / sizeof(ElfW(Sym)))) {
+        ElfW(Sym) *esym = &((ElfW(Sym) *)symtab_section->data)[sym->c];
+        raw = (const char *)symtab_section->link->data + esym->st_name;
+    } else {
+        raw = get_tok_str(sym->v, NULL);
+    }
+    return astir_py_ident(raw, buf, bufsz);
+}
+
 static const char *register_slot(long long off, const char *raw_name, const char *ty, int is_param)
 {
     int i, dup = 0;
@@ -414,7 +432,7 @@ static char *sv_to_expr(SValue *sv, char *ty_out, int ty_sz)
     if (v == VT_CONST && !(fr & VT_LVAL)) {
         if (fr & VT_SYM) {
             char sbuf[256];
-            const char *sname = astir_py_ident(get_tok_str(sv->sym->v, NULL), sbuf, sizeof(sbuf));
+            const char *sname = astir_sym_ident(sv->sym, sbuf, sizeof(sbuf));
             if (sv->c.i)
                 return astr_fmt("(%s + %lld)", sname, (long long)sv->c.i);
             return astr_fmt("%s", sname);
@@ -423,9 +441,26 @@ static char *sv_to_expr(SValue *sv, char *ty_out, int ty_sz)
             return astr_fmt("%.9g", (double)sv->c.f);
         if (astir_is_float_ty(ty))
             return astr_fmt("%.17g", (double)sv->c.d);
-        if ((sv->type.t & VT_UNSIGNED) && (sv->type.t & VT_BTYPE) == VT_LLONG)
+        if (sv->type.t & VT_UNSIGNED) {
+            int bt = sv->type.t & VT_BTYPE;
+            if (bt == VT_BYTE)
+                return astr_fmt("%u", (unsigned int)(unsigned char)sv->c.i);
+            if (bt == VT_SHORT)
+                return astr_fmt("%u", (unsigned int)(unsigned short)sv->c.i);
+            if (bt == VT_INT)
+                return astr_fmt("%u", (unsigned int)sv->c.i);
             return astr_fmt("%llu", (unsigned long long)sv->c.i);
-        return astr_fmt("%lld", (long long)sv->c.i);
+        }
+        {
+            int bt = sv->type.t & VT_BTYPE;
+            if (bt == VT_BYTE)
+                return astr_fmt("%d", (int)(signed char)sv->c.i);
+            if (bt == VT_SHORT)
+                return astr_fmt("%d", (int)(short)sv->c.i);
+            if (bt == VT_INT)
+                return astr_fmt("%d", (int)sv->c.i);
+            return astr_fmt("%lld", (long long)sv->c.i);
+        }
     }
     if (v == VT_LOCAL && (fr & VT_LVAL)) {
         return astr_fmt("%s", lookup_slot(sv->c.i, ty));
@@ -461,7 +496,7 @@ static char *sv_to_expr(SValue *sv, char *ty_out, int ty_sz)
         }
         {
             char sbuf[256];
-            const char *sname = astir_py_ident(get_tok_str(sv->sym->v, NULL), sbuf, sizeof(sbuf));
+            const char *sname = astir_sym_ident(sv->sym, sbuf, sizeof(sbuf));
             if (sv->sym && is_func_type(&sv->sym->type))
                 return astr_fmt("%s", sname);
             char *addr = sv->c.i ? astr_fmt("(%s + %lld)", sname, (long long)sv->c.i)
@@ -792,13 +827,22 @@ ST_FUNC void store(int r, SValue *sv)
     if (v == VT_LOCAL) {
         const char *name = lookup_slot(sv->c.i, ty);
         snapshot_dependent_regs(name, r);
-        asb_printf(&func_body, "  SET %s:%s = %s\n", name, ty, val);
+        if (strcmp(ty, "bool") == 0)
+            asb_printf(&func_body, "  SET %s:%s = (1 if ((%s) != 0) else 0)\n", name, ty, val);
+        else if (strcmp(ty, "i8") == 0 || strcmp(ty, "u8") == 0 ||
+                 strcmp(ty, "i16") == 0 || strcmp(ty, "u16") == 0 ||
+                 strcmp(ty, "i32") == 0 || strcmp(ty, "u32") == 0 ||
+                 strcmp(ty, "i64") == 0 || strcmp(ty, "u64") == 0 ||
+                 strcmp(ty, "f32") == 0 || strcmp(ty, "f64") == 0)
+            asb_printf(&func_body, "  SET %s:%s = %s(%s)\n", name, ty, ty, val);
+        else
+            asb_printf(&func_body, "  SET %s:%s = %s\n", name, ty, val);
         set_reg(r, astr_fmt("%s", name), ty, 0);
     } else if (v == VT_CONST && (fr & VT_SYM)) {
         int unal = astir_is_unaligned(sv, ty);
         const char *pfx = unal ? "u:" : "";
         char sbuf[256];
-        const char *name = astir_py_ident(get_tok_str(sv->sym->v, NULL), sbuf, sizeof(sbuf));
+        const char *name = astir_sym_ident(sv->sym, sbuf, sizeof(sbuf));
         char *addr = sv->c.i ? astr_fmt("(%s + %lld)", name, (long long)sv->c.i)
                              : astr_fmt("%s", name);
         if (is_fnptr_type(&sv->type))
@@ -880,10 +924,30 @@ static void gen_binop_common(int op, int is_fp)
     }
 
     char *res;
-    if (is_fp)
-        res = astr_fmt("(%s %s %s)", e1, os, e2);
-    else
+    if (is_fp) {
+        if (strcmp(res_ty, "f32") == 0)
+            res = astr_fmt("f32(%s %s %s)", e1, os, e2);
+        else
+            res = astr_fmt("(%s %s %s)", e1, os, e2);
+    } else if (op == '/' || op == TOK_PDIV) {
+        res = astr_fmt("%s(_c_div(%s, %s))", res_ty, e1, e2);
+    } else if (op == TOK_UDIV) {
+        const char *uty = (strcmp(res_ty, "u64") == 0 || strcmp(res_ty, "i64") == 0 || strcmp(res_ty, "ptr") == 0) ? "u64" : "u32";
+        res = astr_fmt("%s(%s(%s) // %s(%s))", res_ty, uty, e1, uty, e2);
+    } else if (op == '%') {
+        res = astr_fmt("%s(_c_mod(%s, %s))", res_ty, e1, e2);
+    } else if (op == TOK_UMOD) {
+        const char *uty = (strcmp(res_ty, "u64") == 0 || strcmp(res_ty, "i64") == 0 || strcmp(res_ty, "ptr") == 0) ? "u64" : "u32";
+        res = astr_fmt("%s(%s(%s) %% %s(%s))", res_ty, uty, e1, uty, e2);
+    } else if (op == TOK_SHR) {
+        const char *uty = (strcmp(res_ty, "u64") == 0 || strcmp(res_ty, "i64") == 0 || strcmp(res_ty, "ptr") == 0) ? "u64" : "u32";
+        res = astr_fmt("%s(%s(%s) >> (%s))", res_ty, uty, e1, e2);
+    } else if (op == TOK_SAR) {
+        const char *sty = (strcmp(res_ty, "u64") == 0 || strcmp(res_ty, "i64") == 0 || strcmp(res_ty, "ptr") == 0) ? "i64" : "i32";
+        res = astr_fmt("%s(%s(%s) >> (%s))", res_ty, sty, e1, e2);
+    } else {
         res = astr_fmt("%s(%s %s %s)", res_ty, e1, os, e2);
+    }
     tcc_free(e1);
     tcc_free(e2);
     set_reg(r1, res, res_ty, has_call);
@@ -1061,7 +1125,7 @@ ST_FUNC void gfunc_prolog(Sym *func_sym)
     asb_reset(&func_body);
     tmp_seq = 0;
 
-    astir_py_ident(get_tok_str(func_sym->v, NULL), cur_func_name, sizeof(cur_func_name));
+    astir_sym_ident(func_sym, cur_func_name, sizeof(cur_func_name));
     snprintf(cur_func_ret_ty, sizeof(cur_func_ret_ty), "%s", astir_ty(&func_vt));
     cur_func_is_void = ((func_vt.t & VT_BTYPE) == VT_VOID);
     loc = 0;

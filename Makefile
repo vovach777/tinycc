@@ -70,6 +70,9 @@ test: pccir-tcc astir-tcc libpy_c.so libpy_c.a
 	$(PYTHON) tools/test_astir_logical_ops.py
 	$(PYTHON) tools/test_astir_printf_main.py
 	$(PYTHON) tools/test_tests2_astir.py
+	$(PYTHON) tools/test_static_local_collision.py
+	$(PYTHON) tools/align_matrix.py .
+	./tools/alu_matrix.sh .
 
 test-tests2: pccir-tcc
 	$(PYTHON) tools/test_tests2.py

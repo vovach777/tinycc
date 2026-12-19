@@ -1,3 +1,4 @@
+import math
 #!/usr/bin/env python3
 """Pure-Python ELF64 dynamic loader & runner backed by the single process-wide
 LibPy FlatMemory and crt0.py intrinsics, with dlopen/dlsym/dlclose."""
@@ -74,8 +75,10 @@ class ElfLoader:
             "i64": lambda v: _signed(v, 64),
             "u64": lambda v: int(v) & 0xFFFFFFFFFFFFFFFF,
             "ptr": lambda v: int(v) & 0xFFFFFFFFFFFFFFFF,
-            "f32": float,
+            "f32": (lambda v: math.copysign(math.inf, float(v)) if abs(float(v)) > 3.4028234663852886e+38 else struct.unpack("<f", struct.pack("<f", float(v)))[0]),
             "f64": float,
+            "_c_div": lambda a, b: (lambda q: -q if (a < 0) ^ (b < 0) else q)((-a if a < 0 else a) // (-b if b < 0 else b)),
+            "_c_mod": lambda a, b: (lambda r: -r if a < 0 else r)((-a if a < 0 else a) % (-b if b < 0 else b)),
             # Single process-wide LibPy FlatMemory & TLSFHeap via crt0
             "M": crt0.M,
             "_heap": crt0._heap,

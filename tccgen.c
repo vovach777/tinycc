@@ -567,6 +567,23 @@ ST_FUNC void put_extern_sym2(Sym *sym, int sh_num,
             name = buf1;
         }
 
+#if defined(TCC_TARGET_PCCIR) || defined(TCC_TARGET_ASTIR)
+        if (sym_bind == STB_LOCAL && !sym->asm_label) {
+            static unsigned int local_sym_seq = 0;
+            unsigned int tu_hash = 2166136261u;
+            const char *fn = (tcc_state && tcc_state->current_filename) ? tcc_state->current_filename
+                           : (file && file->filename[0] ? file->filename : "");
+            char buf2[256];
+            while (*fn) {
+                tu_hash ^= (unsigned char)*fn++;
+                tu_hash *= 16777619u;
+            }
+            snprintf(buf2, sizeof(buf2), "_L%08X_%u__%.200s", tu_hash, ++local_sym_seq, name);
+            pstrcpy(buf1, sizeof(buf1), buf2);
+            name = buf1;
+        }
+#endif
+
         info = ELFW(ST_INFO)(sym_bind, sym_type);
         sym->c = put_elf_sym(symtab_section, value, size, info, other, sh_num, name);
 
@@ -3707,6 +3724,21 @@ error:
         ss = btype_size(sbt_bt);
         if (ds == 0 || ss == 0)
             goto error;
+
+#if defined(TCC_TARGET_PCCIR) || defined(TCC_TARGET_ASTIR)
+        if (dbt_bt == VT_PTR || sbt_bt == VT_PTR) {
+            if (ds != ss)
+                tcc_warning("cast between pointer and integer of different size");
+        }
+        if ((dbt_bt == VT_PTR || sbt_bt == VT_PTR) && ds == ss)
+            goto done;
+        if (ds == ss && ((dbt ^ sbt) & VT_UNSIGNED) == 0 && sbt_bt != VT_PTR && dbt_bt != VT_PTR)
+            goto done;
+        gv(RC_INT);
+        if (dbt_bt != VT_PTR)
+            gen_cvt_csti(dbt);
+        goto done;
+#endif
 
         /* same size and no sign conversion needed */
         if (ds == ss && ds >= 4)

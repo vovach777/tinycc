@@ -37,6 +37,8 @@ def materialize_astir(text: str) -> ast.Module:
         "def u64(x): return int(x) & 0xffffffffffffffff\n"
         "def f32(x): return _struct.unpack('<f', _struct.pack('<f', float(x)))[0]\n"
         "def f64(x): return float(x)\n"
+        "def _c_div(a, b): q = (-a if a < 0 else a) // (-b if b < 0 else b); return -q if (a < 0) ^ (b < 0) else q\n"
+        "def _c_mod(a, b): r = (-a if a < 0 else a) % (-b if b < 0 else b); return -r if a < 0 else r\n"
     ).body
 
     def parse_cond(stop_tag: str) -> tuple[list[ast.stmt], ast.expr]:
