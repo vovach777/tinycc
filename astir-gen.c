@@ -160,6 +160,14 @@ static int astir_is_unaligned(const SValue *sv, const char *ty)
     return ((sv->r & VT_UNALIGNED) || VT_RALIGN_CODE(sv->type.t)) ? 1 : 0;
 }
 
+static int astir_ty_nat_align(const char *ty)
+{
+    if (strcmp(ty, "i16") == 0 || strcmp(ty, "u16") == 0) return 2;
+    if (strcmp(ty, "i32") == 0 || strcmp(ty, "u32") == 0 || strcmp(ty, "f32") == 0) return 4;
+    if (strcmp(ty, "i64") == 0 || strcmp(ty, "u64") == 0 || strcmp(ty, "f64") == 0 || strcmp(ty, "ptr") == 0) return 8;
+    return 1;
+}
+
 static int is_func_type(const CType *ct)
 {
     return ct && (ct->t & VT_BTYPE) == VT_FUNC;
@@ -178,6 +186,9 @@ typedef struct {
     char name[96];
     char ty[16];
     int is_param;
+    int size;
+    int align;
+    int is_agg;
 } LocalSlot;
 
 static LocalSlot cur_locals[512];
@@ -253,12 +264,19 @@ static const char *astir_sym_ident(Sym *sym, char *buf, int bufsz)
     return astir_py_ident(raw, buf, bufsz);
 }
 
-static const char *register_slot(long long off, const char *raw_name, const char *ty, int is_param)
+static const char *register_slot_ex(long long off, const char *raw_name, const char *ty,
+                                    int is_param, int size, int align, int is_agg)
 {
     int i, dup = 0;
     for (i = 0; i < nb_cur_locals; i++) {
-        if (cur_locals[i].off == off)
+        if (cur_locals[i].off == off) {
+            if (is_agg && !cur_locals[i].is_agg) {
+                cur_locals[i].is_agg = 1;
+                cur_locals[i].size = size;
+                cur_locals[i].align = align;
+            }
             return cur_locals[i].name;
+        }
         if (raw_name && strcmp(cur_locals[i].name, raw_name) == 0)
             dup++;
     }
@@ -267,6 +285,9 @@ static const char *register_slot(long long off, const char *raw_name, const char
     LocalSlot *ls = &cur_locals[nb_cur_locals++];
     ls->off = off;
     ls->is_param = is_param;
+    ls->size = size > 0 ? size : 8;
+    ls->align = align > 0 ? align : 1;
+    ls->is_agg = is_agg;
     snprintf(ls->ty, sizeof(ls->ty), "%s", ty);
     if (raw_name && raw_name[0] && !(raw_name[0] == 'L' && raw_name[1] == '.')) {
         char sbuf[80];
@@ -281,6 +302,25 @@ static const char *register_slot(long long off, const char *raw_name, const char
         snprintf(ls->name, sizeof(ls->name), "_tmp%lld", -off);
     }
     return ls->name;
+}
+
+static const char *register_slot(long long off, const char *raw_name, const char *ty, int is_param)
+{
+    return register_slot_ex(off, raw_name, ty, is_param, 8, 8, 0);
+}
+
+static LocalSlot *find_enclosing_agg(long long off, long long *delta_out)
+{
+    int i;
+    for (i = 0; i < nb_cur_locals; i++) {
+        LocalSlot *ls = &cur_locals[i];
+        if (ls->is_agg && off >= ls->off && off < ls->off + ls->size) {
+            if (delta_out)
+                *delta_out = off - ls->off;
+            return ls;
+        }
+    }
+    return NULL;
 }
 
 static const char *lookup_slot(long long off, const char *fallback_ty)
@@ -305,7 +345,19 @@ static const char *lookup_slot_ty(long long off, const char *fallback_ty)
 
 ST_FUNC void astir_record_local(long long off, const char *name, CType *type)
 {
-    register_slot(off, name, astir_ty(type), 0);
+    int al = 1;
+    int sz = type_size(type, &al);
+    int is_agg = ((type->t & VT_BTYPE) == VT_STRUCT || (type->t & VT_ARRAY));
+    if (al < 1) al = 1;
+    if (sz < 1) sz = 1;
+    register_slot_ex(off, name, astir_ty(type), 0, is_agg ? sz : 8, is_agg ? al : 8, is_agg);
+}
+
+ST_FUNC void astir_record_agg(long long off, int size, int align)
+{
+    if (align < 1) align = 1;
+    if (size < 1) size = 1;
+    register_slot_ex(off, NULL, "struct", 0, size, align, 1);
 }
 
 /* ---------- Abstract compile-time expression slots (NEVER emitted as regs) ---------- */
@@ -470,13 +522,41 @@ static char *sv_to_expr(SValue *sv, char *ty_out, int ty_sz)
             return astr_fmt("%lld", (long long)sv->c.i);
         }
     }
-    if (v == VT_LOCAL && (fr & VT_LVAL)) {
-        return astr_fmt("%s", lookup_slot(sv->c.i, ty));
+    if (v == VT_LOCAL) {
+        long long delta = 0;
+        LocalSlot *agg = find_enclosing_agg(sv->c.i, &delta);
+        if (agg) {
+            char *base = delta
+                ? astr_fmt("(addr(%s:agg%d_%d) + %lld)", agg->name, agg->size, agg->align, delta)
+                : astr_fmt("addr(%s:agg%d_%d)", agg->name, agg->size, agg->align);
+            if (!(fr & VT_LVAL) || strcmp(ty, "struct") == 0)
+                return base;
+            int nat = astir_ty_nat_align(ty);
+            int unal = astir_is_unaligned(sv, ty) || (nat > 1 && (agg->align < nat || (delta & (nat - 1)) != 0));
+            char *res;
+            if (is_fnptr_type(&sv->type) || is_func_type(&sv->type))
+                res = astr_fmt("_addr_to_fn(%s(%s))", unal ? "ldu_u64" : "ld_u64", base);
+            else
+                res = astr_fmt("%s_%s(%s)", unal ? "ldu" : "ld", ty, base);
+            tcc_free(base);
+            return res;
+        }
+        if (fr & VT_LVAL) {
+            return astr_fmt("%s", lookup_slot(sv->c.i, ty));
+        } else {
+            const char *sname = lookup_slot(sv->c.i, ty);
+            const char *sty = lookup_slot_ty(sv->c.i, ty);
+            return astr_fmt("addr(%s:%s)", sname, sty);
+        }
     }
-    if (v == VT_LOCAL && !(fr & VT_LVAL)) {
-        const char *sname = lookup_slot(sv->c.i, ty);
-        const char *sty = lookup_slot_ty(sv->c.i, ty);
-        return astr_fmt("addr(%s:%s)", sname, sty);
+    if (v == VT_LLOCAL) {
+        const char *sname = lookup_slot(sv->c.i, "ptr");
+        if (!(fr & VT_LVAL) || strcmp(ty, "struct") == 0)
+            return astr_fmt("%s", sname);
+        int unal = astir_is_unaligned(sv, ty);
+        if (is_fnptr_type(&sv->type) || is_func_type(&sv->type))
+            return astr_fmt("_addr_to_fn(%s(%s))", unal ? "ldu_u64" : "ld_u64", sname);
+        return astr_fmt("%s_%s(%s)", unal ? "ldu" : "ld", ty, sname);
     }
     if (v == VT_CONST && (fr & VT_LVAL) && (fr & VT_SYM)) {
         /* Check if this is an anonymous float/double literal in read-only .data.ro/.rodata! */
@@ -509,6 +589,8 @@ static char *sv_to_expr(SValue *sv, char *ty_out, int ty_sz)
                 return astr_fmt("%s", sname);
             char *addr = sv->c.i ? astr_fmt("(%s + %lld)", sname, (long long)sv->c.i)
                                  : astr_fmt("%s", sname);
+            if (strcmp(ty, "struct") == 0)
+                return addr;
             int unal = astir_is_unaligned(sv, ty);
             char *res;
             if (is_fnptr_type(&sv->type) || is_func_type(&sv->type))
@@ -522,6 +604,8 @@ static char *sv_to_expr(SValue *sv, char *ty_out, int ty_sz)
     if (v < VT_CONST && (fr & VT_LVAL)) {
         int unal = astir_is_unaligned(sv, ty);
         clear_reg_has_call(v);
+        if (strcmp(ty, "struct") == 0)
+            return astr_fmt("%s", get_reg_expr(v));
         if (is_fnptr_type(&sv->type) || is_func_type(&sv->type))
             return astr_fmt("_addr_to_fn(%s(%s))", unal ? "ldu_u64" : "ld_u64", get_reg_expr(v));
         return astr_fmt("%s_%s(%s)", unal ? "ldu" : "ld", ty, get_reg_expr(v));
@@ -1038,19 +1122,43 @@ ST_FUNC void store(int r, SValue *sv)
     flush_pending_calls_except(r);
 
     if (v == VT_LOCAL) {
-        const char *name = lookup_slot(sv->c.i, ty);
-        snapshot_dependent_regs(name, r);
-        if (strcmp(ty, "bool") == 0)
-            asb_printf(&func_body, "  SET %s:%s = (1 if ((%s) != 0) else 0)\n", name, ty, val);
-        else if (strcmp(ty, "i8") == 0 || strcmp(ty, "u8") == 0 ||
-                 strcmp(ty, "i16") == 0 || strcmp(ty, "u16") == 0 ||
-                 strcmp(ty, "i32") == 0 || strcmp(ty, "u32") == 0 ||
-                 strcmp(ty, "i64") == 0 || strcmp(ty, "u64") == 0 ||
-                 strcmp(ty, "f32") == 0 || strcmp(ty, "f64") == 0)
-            asb_printf(&func_body, "  SET %s:%s = %s(%s)\n", name, ty, ty, val);
+        long long delta = 0;
+        LocalSlot *agg = find_enclosing_agg(sv->c.i, &delta);
+        if (agg) {
+            int nat = astir_ty_nat_align(ty);
+            int unal = astir_is_unaligned(sv, ty) || (nat > 1 && (agg->align < nat || (delta & (nat - 1)) != 0));
+            const char *pfx = unal ? "u:" : "";
+            char *base = delta
+                ? astr_fmt("(addr(%s:agg%d_%d) + %lld)", agg->name, agg->size, agg->align, delta)
+                : astr_fmt("addr(%s:agg%d_%d)", agg->name, agg->size, agg->align);
+            if (is_fnptr_type(&sv->type))
+                asb_printf(&func_body, "  STORE %su64 [%s] = _fn_to_addr(%s)\n", pfx, base, val);
+            else
+                asb_printf(&func_body, "  STORE %s%s [%s] = %s\n", pfx, ty, base, val);
+            tcc_free(base);
+        } else {
+            const char *name = lookup_slot(sv->c.i, ty);
+            snapshot_dependent_regs(name, r);
+            if (strcmp(ty, "bool") == 0)
+                asb_printf(&func_body, "  SET %s:%s = (1 if ((%s) != 0) else 0)\n", name, ty, val);
+            else if (strcmp(ty, "i8") == 0 || strcmp(ty, "u8") == 0 ||
+                     strcmp(ty, "i16") == 0 || strcmp(ty, "u16") == 0 ||
+                     strcmp(ty, "i32") == 0 || strcmp(ty, "u32") == 0 ||
+                     strcmp(ty, "i64") == 0 || strcmp(ty, "u64") == 0 ||
+                     strcmp(ty, "f32") == 0 || strcmp(ty, "f64") == 0)
+                asb_printf(&func_body, "  SET %s:%s = %s(%s)\n", name, ty, ty, val);
+            else
+                asb_printf(&func_body, "  SET %s:%s = %s\n", name, ty, val);
+            set_reg(r, astr_fmt("%s", name), ty, 0);
+        }
+    } else if (v == VT_LLOCAL) {
+        int unal = astir_is_unaligned(sv, ty);
+        const char *pfx = unal ? "u:" : "";
+        const char *sname = lookup_slot(sv->c.i, "ptr");
+        if (is_fnptr_type(&sv->type))
+            asb_printf(&func_body, "  STORE %su64 [%s] = _fn_to_addr(%s)\n", pfx, sname, val);
         else
-            asb_printf(&func_body, "  SET %s:%s = %s\n", name, ty, val);
-        set_reg(r, astr_fmt("%s", name), ty, 0);
+            asb_printf(&func_body, "  STORE %s%s [%s] = %s\n", pfx, ty, sname, val);
     } else if (v == VT_CONST && (fr & VT_SYM)) {
         int unal = astir_is_unaligned(sv, ty);
         const char *pfx = unal ? "u:" : "";
@@ -1276,7 +1384,7 @@ ST_FUNC void gfunc_call(int nb_args)
     const char *ret_ty = astir_ty(&fn_sv->type.ref->type);
     if ((fn_sv->r & VT_SYM) && fn_sv->sym && !fn_sv->sym->c)
         put_extern_sym(fn_sv->sym, NULL, 0, 0);
-    int is_void = (strcmp(ret_ty, "void") == 0);
+    int is_void = (strcmp(ret_ty, "void") == 0 || strcmp(ret_ty, "struct") == 0);
     char fn_ty[16];
     int direct_fn = ((fn_sv->r & VT_VALMASK) == VT_CONST && (fn_sv->r & VT_SYM) &&
                      !(fn_sv->r & VT_LVAL) && is_func_type(&fn_sv->type));
@@ -1359,17 +1467,33 @@ ST_FUNC void gfunc_prolog(Sym *func_sym)
     int is_variadic = (sym && sym->f.func_type == FUNC_ELLIPSIS);
     asb_printf(&mod_out, "FUNC %s (", cur_func_name);
     int first = 1;
+    if ((func_vt.t & VT_BTYPE) == VT_STRUCT) {
+        const char *sret_name = register_slot_ex(off, "_sret", "ptr", 1, 8, 8, 0);
+        func_vc = off;
+        asb_printf(&mod_out, "%s:ptr", sret_name);
+        first = 0;
+        off += 8;
+        cur_func_is_void = 1;
+    }
     while ((sym = sym->next) != NULL) {
         CType *type = &sym->type;
         const char *ty = astir_ty(type);
         const char *raw = get_tok_str(sym->v & ~SYM_FIELD, NULL);
-        const char *pname = register_slot(off, raw, ty, 1);
+        int pal = 1;
+        int psz = type_size(type, &pal);
+        int pis_agg = ((type->t & VT_BTYPE) == VT_STRUCT);
+        if (pal < 1) pal = 1;
+        if (psz < 1) psz = 1;
+        const char *pname = register_slot_ex(off, raw, ty, 1,
+                                             pis_agg ? psz : 8,
+                                             pis_agg ? pal : 8,
+                                             pis_agg);
         sym_push(sym->v & ~SYM_FIELD, type, VT_LOCAL | VT_LVAL, off);
         if (!first)
             asb_append(&mod_out, ", ", 2);
         asb_printf(&mod_out, "%s:%s", pname, ty);
         first = 0;
-        off += 8;
+        off += pis_agg ? ((psz + 7) & ~7) : 8;
     }
     if (is_variadic) {
         if (!first)
@@ -2498,8 +2622,10 @@ static void py_indent(AStrBuf *out, int depth)
 
 typedef struct {
     char name[96];
-    char ty[16];
+    char ty[24];
     int off;
+    int size;
+    int align;
 } AddrVar;
 
 static int astir_is_scalar_ty(const char *ty)
@@ -2529,16 +2655,34 @@ static int find_addr_var(const AddrVar *av, int nav, const char *name, int nlen)
     return -1;
 }
 
+static void parse_agg_ty(const char *tb, int *sz_out, int *al_out)
+{
+    int sz = 8, al = 8;
+    if (memcmp(tb, "agg", 3) == 0) {
+        int psz = 0, pal = 0;
+        if (sscanf(tb + 3, "%d_%d", &psz, &pal) >= 1) {
+            sz = psz > 0 ? psz : 1;
+            al = pal > 0 ? pal : 1;
+        }
+    }
+    *sz_out = sz;
+    *al_out = al;
+}
+
 static void add_addr_var(AddrVar *av, int *nav, int max_av, const char *name, int nlen, const char *ty, int tlen)
 {
     int idx = find_addr_var(av, *nav, name, nlen);
     if (idx >= 0) {
-        if (tlen > 0 && tlen < 15) {
-            char tb[16];
+        if (tlen > 0 && tlen < 23) {
+            char tb[24];
             memcpy(tb, ty, tlen);
             tb[tlen] = 0;
-            if (astir_is_scalar_ty(tb) && !astir_is_scalar_ty(av[idx].ty))
+            if (memcmp(tb, "agg", 3) == 0 && memcmp(av[idx].ty, "agg", 3) != 0) {
                 snprintf(av[idx].ty, sizeof(av[idx].ty), "%s", tb);
+                parse_agg_ty(tb, &av[idx].size, &av[idx].align);
+            } else if (astir_is_scalar_ty(tb) && !astir_is_scalar_ty(av[idx].ty) && memcmp(av[idx].ty, "agg", 3) != 0) {
+                snprintf(av[idx].ty, sizeof(av[idx].ty), "%s", tb);
+            }
         }
         return;
     }
@@ -2547,12 +2691,13 @@ static void add_addr_var(AddrVar *av, int *nav, int max_av, const char *name, in
     idx = (*nav)++;
     memcpy(av[idx].name, name, nlen);
     av[idx].name[nlen] = 0;
-    if (tlen > 0 && tlen < 15) {
+    if (tlen > 0 && tlen < 23) {
         memcpy(av[idx].ty, ty, tlen);
         av[idx].ty[tlen] = 0;
     } else {
         snprintf(av[idx].ty, sizeof(av[idx].ty), "i64");
     }
+    parse_agg_ty(av[idx].ty, &av[idx].size, &av[idx].align);
     av[idx].off = idx * 8;
 }
 
@@ -2793,7 +2938,7 @@ static void astir_materialize_to_pycode(TCCState *s1)
         int in_for_step = 0;
         int in_func = 0;
         int func_has_stmt = 0;
-        AddrVar func_av[64];
+        AddrVar func_av[256];
         int func_nav = 0;
 
         if (memcmp(air_sec->data + pos, "AIR\x01", 4) != 0)
@@ -2822,7 +2967,7 @@ static void astir_materialize_to_pycode(TCCState *s1)
             p += slen;
         }
         for (i = 1; i <= scount; i++) {
-            if (memcmp(strtab[i], "_G_", 3) == 0)
+            if (strncmp(strtab[i], "_G_", 3) == 0)
                 asb_printf(&py, "class %s(BaseException): pass\n", strtab[i]);
         }
 
@@ -2862,20 +3007,20 @@ static void astir_materialize_to_pycode(TCCState *s1)
                             if (mid == 0) (void)air_rd_uleb(air_sec->data, &sp_scan, end);
                         } else if (stag == AIR_COND || stag == AIR_CALL || stag == AIR_RETURN || stag == AIR_PY_STMT) {
                             int eidx = (int)air_rd_uleb(air_sec->data, &sp_scan, end);
-                            if (eidx) scan_expr_for_addr(strtab[eidx], func_av, &func_nav, 64);
+                            if (eidx) scan_expr_for_addr(strtab[eidx], func_av, &func_nav, 256);
                         } else if (stag == AIR_SET) {
                             int sn = (int)air_rd_uleb(air_sec->data, &sp_scan, end);
                             int st = (int)air_rd_uleb(air_sec->data, &sp_scan, end);
                             int se = (int)air_rd_uleb(air_sec->data, &sp_scan, end);
                             (void)sn; (void)st;
-                            if (se) scan_expr_for_addr(strtab[se], func_av, &func_nav, 64);
+                            if (se) scan_expr_for_addr(strtab[se], func_av, &func_nav, 256);
                         } else if (stag == AIR_STORE) {
                             int st = (int)air_rd_uleb(air_sec->data, &sp_scan, end);
                             int sa = (int)air_rd_uleb(air_sec->data, &sp_scan, end);
                             int sv = (int)air_rd_uleb(air_sec->data, &sp_scan, end);
                             (void)st;
-                            if (sa) scan_expr_for_addr(strtab[sa], func_av, &func_nav, 64);
-                            if (sv) scan_expr_for_addr(strtab[sv], func_av, &func_nav, 64);
+                            if (sa) scan_expr_for_addr(strtab[sa], func_av, &func_nav, 256);
+                            if (sv) scan_expr_for_addr(strtab[sv], func_av, &func_nav, 256);
                         } else if (stag == AIR_EXCEPT || stag == AIR_RAISE || stag == AIR_PY_TOP) {
                             (void)air_rd_uleb(air_sec->data, &sp_scan, end);
                         } else if (stag == AIR_LINE) {
@@ -2887,7 +3032,17 @@ static void astir_materialize_to_pycode(TCCState *s1)
                 cur_av = func_av;
                 cur_nav = func_nav;
                 if (func_nav > 0) {
-                    int fsz = func_nav * 8;
+                    int fsz = 0;
+                    for (i = 0; i < func_nav; i++) {
+                        int al = func_av[i].align > 0 ? func_av[i].align : 8;
+                        int sz = func_av[i].size > 0 ? func_av[i].size : 8;
+                        if (al < 1) al = 1;
+                        fsz = (fsz + al - 1) & ~(al - 1);
+                        func_av[i].off = fsz;
+                        fsz += sz;
+                    }
+                    fsz = (fsz + 7) & ~7;
+                    if (fsz < 8) fsz = 8;
                     py_indent(&py, 1); asb_printf(&py, "global SP\n");
                     py_indent(&py, 1); asb_printf(&py, "_sp0 = SP\n");
                     py_indent(&py, 1); asb_printf(&py, "_spn = _sp0 + %d\n", fsz);
@@ -2902,6 +3057,16 @@ static void astir_materialize_to_pycode(TCCState *s1)
                     py_indent(&py, 1); asb_printf(&py, "try:\n");
                     depth = 2;
                     func_has_stmt = 0;
+                    for (i = 0; i < np_rec; i++) {
+                        int ai = find_addr_var(func_av, func_nav, strtab[p_names[i]], (int)strlen(strtab[p_names[i]]));
+                        if (ai >= 0 && memcmp(func_av[ai].ty, "agg", 3) == 0) {
+                            py_indent(&py, 2);
+                            asb_printf(&py, "builtin_mem[_af + %d : _af + %d + %d] = builtin_mem[%s : %s + %d]\n",
+                                       func_av[ai].off, func_av[ai].off, func_av[ai].size,
+                                       strtab[p_names[i]], strtab[p_names[i]], func_av[ai].size);
+                            func_has_stmt = 1;
+                        }
+                    }
                     if (!cur_mirror) {
                         for (i = 0; i < np_rec; i++) {
                             int ai = find_addr_var(func_av, func_nav, strtab[p_names[i]], (int)strlen(strtab[p_names[i]]));

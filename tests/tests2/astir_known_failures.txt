@@ -4,20 +4,4 @@
 # Any new failure not listed here fails the gate; any listed test that starts passing
 # fails the gate as a signal to remove it from this file.
 
-28_strings.c | расходится, причина: нет обёртки strncpy в libpy_c
-29_array_address.c | расходится, причина: локальный массив char[] и взятие его адреса в ASTIR
-36_array_initialisers.c | расходится, причина: инициализатор локального массива в ASTIR заполняет не все элементы
-39_typedef.c | расходится, причина: инициализация локальных struct/массивов через typedef в ASTIR
-87_dead_code.c | ошибка компиляции ASTIR: переходы/метки внутри statement-expression в мёртвой ветке
-92_enum_bitfield.c | расходится, причина: switch/case не материализуется в ASTIR (break вне цикла)
-93_integer_promotion.c | расходится, причина: локальная структура с битовыми полями (UnboundLocalError 's')
-95_bitfields.c | расходится, причина: битовые поля в ASTIR (ValueError при записи в memoryview format 'h')
-95_bitfields_ms.c | расходится, причина: MS-битовые поля в ASTIR дают неверный вывод
-109_float_struct_calling.c | расходится, причина: передача struct по значению в ASTIR (параметр p20 не определён)
-110_average.c | расходится, причина: локальная структура s с &s (поля s.average/s.count не синхронизированы с фреймом _af)
-121_struct_return.c | расходится, причина: возврат struct по значению в ASTIR (NameError 'data')
-130_large_argument.c | расходится, причина: передача большой struct по значению в ASTIR (нет ld_struct)
-131_return_struct_in_reg.c | расходится, причина: возврат struct (несоответствие числа аргументов из-за скрытого sret)
-152_designator_chain.c | расходится, причина: локальный designated-инициализатор в ASTIR (NameError '_tmp196')
-153_large_struct_args.c | расходится, причина: передача больших struct по значению в ASTIR (NameError 's')
-162_vt_unaligned.c | расходится, причина: локальные unaligned-структуры и &s в ASTIR
+87_dead_code.c | ошибка компиляции ASTIR: межблочные goto внутрь if (0) { yeah: } и while { enterloop: } (граница parse_simple/parse_ident_fast)

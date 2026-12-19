@@ -6966,6 +6966,9 @@ special_math_val:
                         size = (size | (size - 1)) + 1;
 #endif
                     loc = (loc - size) & -align;
+#ifdef TCC_TARGET_ASTIR
+                    if (size > 0) astir_record_agg(loc, size, align);
+#endif
                     ret.type = s->type;
                     ret.r = VT_LOCAL | VT_LVAL;
                     /* pass it as 'int' to avoid structure arg passing
@@ -7071,6 +7074,9 @@ special_math_val:
                     if (ret_align > align)
                         align = ret_align;
                     loc = (loc - size) & -align;
+#ifdef TCC_TARGET_ASTIR
+                    if (size > 0) astir_record_agg(loc, size, align);
+#endif
                     addr = loc;
                     offset = 0;
                     for (;;) {
@@ -7658,6 +7664,9 @@ static void gfunc_return(CType *func_type)
 		if (ret_align > align)
 		    align = ret_align;
                 loc = (loc - size) & -align;
+#ifdef TCC_TARGET_ASTIR
+                if (size > 0) astir_record_agg(loc, size, align);
+#endif
                 addr = loc;
                 type = *func_type;
                 vset(&type, VT_LOCAL | VT_LVAL, addr);
@@ -7795,6 +7804,10 @@ static void save_lvalues(void)
         if (sv->sym && (sv->r & VT_LVAL)) {
             int align, size = type_size(&sv->type, &align);
             int r2, l = get_temp_local_var(size, align, &r2);
+#ifdef TCC_TARGET_ASTIR
+            if (size > 0 && ((sv->type.t & VT_BTYPE) == VT_STRUCT || (sv->type.t & VT_ARRAY)))
+                astir_record_agg(l, size, align);
+#endif
             vset(&sv->type, VT_LOCAL | VT_LVAL, l), vtop->r2 = r2;
             vpushv(sv), *sv = vtop[-1], vstore(), --vtop;
         }

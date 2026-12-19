@@ -475,42 +475,42 @@ def ld_f64(a: int) -> float:
 
 @intrinsic("st.i8", mode="inline")
 def st_i8(a: int, v: int) -> None:
-    M.i8[a] = v
+    M.i8[a] = ((v + 0x80) & 0xFF) - 0x80
 
 
 @intrinsic("st.u8", mode="inline")
 def st_u8(a: int, v: int) -> None:
-    M.buf[a] = v
+    M.buf[a] = v & 0xFF
 
 
 @intrinsic("st.i16", mode="inline")
 def st_i16(a: int, v: int) -> None:
-    M.i16[a >> 1] = v
+    M.i16[a >> 1] = ((v + 0x8000) & 0xFFFF) - 0x8000
 
 
 @intrinsic("st.u16", mode="inline")
 def st_u16(a: int, v: int) -> None:
-    M.u16[a >> 1] = v
+    M.u16[a >> 1] = v & 0xFFFF
 
 
 @intrinsic("st.i32", mode="inline")
 def st_i32(a: int, v: int) -> None:
-    M.i32[a >> 2] = v
+    M.i32[a >> 2] = ((v + 0x80000000) & 0xFFFFFFFF) - 0x80000000
 
 
 @intrinsic("st.u32", mode="inline")
 def st_u32(a: int, v: int) -> None:
-    M.u32[a >> 2] = v
+    M.u32[a >> 2] = v & 0xFFFFFFFF
 
 
 @intrinsic("st.i64", mode="inline")
 def st_i64(a: int, v: int) -> None:
-    M.i64[a >> 3] = v
+    M.i64[a >> 3] = ((v + 0x8000000000000000) & 0xFFFFFFFFFFFFFFFF) - 0x8000000000000000
 
 
 @intrinsic("st.u64", mode="inline")
 def st_u64(a: int, v: int) -> None:
-    M.u64[a >> 3] = v
+    M.u64[a >> 3] = v & 0xFFFFFFFFFFFFFFFF
 
 
 @intrinsic("st.f32", mode="inline")
@@ -588,42 +588,42 @@ def ldu_f64(a: int) -> float:
 
 @intrinsic("stu.i8", mode="inline")
 def stu_i8(a: int, v: int) -> None:
-    M.wr_u_i8(a, v)
+    M.wr_u_i8(a, ((v + 0x80) & 0xFF) - 0x80)
 
 
 @intrinsic("stu.u8", mode="inline")
 def stu_u8(a: int, v: int) -> None:
-    M.wr_u_u8(a, v)
+    M.wr_u_u8(a, v & 0xFF)
 
 
 @intrinsic("stu.i16", mode="inline")
 def stu_i16(a: int, v: int) -> None:
-    M.wr_u_i16(a, v)
+    M.wr_u_i16(a, ((v + 0x8000) & 0xFFFF) - 0x8000)
 
 
 @intrinsic("stu.u16", mode="inline")
 def stu_u16(a: int, v: int) -> None:
-    M.wr_u_u16(a, v)
+    M.wr_u_u16(a, v & 0xFFFF)
 
 
 @intrinsic("stu.i32", mode="inline")
 def stu_i32(a: int, v: int) -> None:
-    M.wr_u_i32(a, v)
+    M.wr_u_i32(a, ((v + 0x80000000) & 0xFFFFFFFF) - 0x80000000)
 
 
 @intrinsic("stu.u32", mode="inline")
 def stu_u32(a: int, v: int) -> None:
-    M.wr_u_u32(a, v)
+    M.wr_u_u32(a, v & 0xFFFFFFFF)
 
 
 @intrinsic("stu.i64", mode="inline")
 def stu_i64(a: int, v: int) -> None:
-    M.wr_u_i64(a, v)
+    M.wr_u_i64(a, ((v + 0x8000000000000000) & 0xFFFFFFFFFFFFFFFF) - 0x8000000000000000)
 
 
 @intrinsic("stu.u64", mode="inline")
 def stu_u64(a: int, v: int) -> None:
-    M.wr_u_u64(a, v)
+    M.wr_u_u64(a, v & 0xFFFFFFFFFFFFFFFF)
 
 
 @intrinsic("stu.f32", mode="inline")

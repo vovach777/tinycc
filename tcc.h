@@ -1784,6 +1784,7 @@ ST_FUNC void astir_on_cast(const CType *src, const CType *dst);
 ST_FUNC void astir_emit_goto(const char *name);
 ST_FUNC void astir_emit_label(const char *name);
 ST_FUNC void astir_record_local(long long off, const char *name, CType *type);
+ST_FUNC void astir_record_agg(long long off, int size, int align);
 ST_FUNC void astir_emit_const_cond(int val);
 ST_FUNC int  astir_landor_begin(int is_and);
 ST_FUNC void astir_landor_step(int lid, int is_and);
