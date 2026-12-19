@@ -347,7 +347,7 @@ static int tcc_relocate_ex(TCCState *s1, void *ptr, unsigned ptr_diff)
 
     offset = copy = 0;
     mem = (addr_t)ptr;
-redo:
+  for (;;) { /* passes: copy = 0 (layout), 1, 2 (protect), 3 (done); 'continue' = was: goto redo */
     if (s1->verbose == 2 && copy)
         printf(&"-----------------------------------------------------\n"[PTR_SIZE*2 - 8]);
     if (s1->nb_errors)
@@ -439,7 +439,7 @@ redo:
         return PAGEALIGN(offset);
 
     if (++copy == 2) {
-        goto redo;
+        continue;
     }
     if (copy == 3) {
 #ifdef _WIN64
@@ -448,13 +448,13 @@ redo:
         /* remove local symbols and free sections except symtab */
         cleanup_symbols(s1);
         cleanup_sections(s1);
-        goto redo;
+        continue;
     }
 
     /* relocate symbols */
     relocate_syms(s1, s1->symtab, 1);
     if (s1->nb_errors)
-        goto redo;
+        continue;
     /* relocate sections */
 #ifdef TCC_TARGET_PE
     s1->pe_imagebase = mem;
@@ -462,7 +462,7 @@ redo:
     relocate_plt(s1);
 #endif
     relocate_sections(s1);
-    goto redo;
+  }
 }
 
 /* ------------------------------------------------------------- */
@@ -700,12 +700,13 @@ typedef struct bt_info
 
 /* print the position in the source file of PC value 'pc' by reading
    the stabs debug information */
+#define TAIL_reset_func do { func_name[0] = '\0'; func_addr = 0; last_pc = (addr_t)-1; } while (0)
 static addr_t rt_printline (rt_context *rc, addr_t wanted_pc, bt_info *bi)
 {
     char func_name[128];
     addr_t func_addr, last_pc, pc;
     const char *incl_files[INCLUDE_STACK_SIZE];
-    int incl_index, last_incl_index, len, last_line_num, i;
+    int incl_index, last_incl_index, len, last_line_num, i, found = 0, pcmode;
     const char *str, *p;
     Stab_Sym *sym;
 
@@ -720,35 +721,42 @@ static addr_t rt_printline (rt_context *rc, addr_t wanted_pc, bt_info *bi)
         str = rc->stab_str + sym->n_strx;
         pc = sym->n_value;
 
+        /* decide how pc is relocated: 0 = not a pc entry, 1 = absolute, 2 = relative */
+        pcmode = 0;
         switch(sym->n_type) {
         case N_SLINE:
-            if (func_addr)
-                goto rel_pc;
+            pcmode = func_addr ? 2 : 1;
+            break;
         case N_SO:
         case N_SOL:
-            goto abs_pc;
-        case N_FUN:
-            if (sym->n_strx == 0) /* end of function */
-                goto rel_pc;
-        abs_pc:
-#if PTR_SIZE == 8
-            /* Stab_Sym.n_value is only 32bits */
-            pc += rc->prog_base;
-#endif
-            goto check_pc;
-        rel_pc:
-            pc += func_addr;
-        check_pc:
-            if (pc >= wanted_pc && wanted_pc >= last_pc)
-                goto found;
+            pcmode = 1;
             break;
+        case N_FUN:
+            pcmode = sym->n_strx == 0 ? 2 : 1; /* end of function: relative */
+            break;
+        }
+        if (pcmode) {
+            if (pcmode == 1) {
+#if PTR_SIZE == 8
+                /* Stab_Sym.n_value is only 32bits */
+                pc += rc->prog_base;
+#endif
+            } else {
+                pc += func_addr;
+            }
+            if (pc >= wanted_pc && wanted_pc >= last_pc) {
+                found = 1;
+                break;
+            }
         }
 
         switch(sym->n_type) {
             /* function start or end */
         case N_FUN:
-            if (sym->n_strx == 0)
-                goto reset_func;
+            if (sym->n_strx == 0) {
+                TAIL_reset_func;
+                break;
+            }
             p = strchr(str, ':');
             if (0 == p || (len = p - str + 1, len > sizeof func_name))
                 len = sizeof func_name;
@@ -779,10 +787,7 @@ static addr_t rt_printline (rt_context *rc, addr_t wanted_pc, bt_info *bi)
                 if (len > 0 && str[len - 1] != '/')
                     incl_files[incl_index++] = str;
             }
-        reset_func:
-            func_name[0] = '\0';
-            func_addr = 0;
-            last_pc = (addr_t)-1;
+            TAIL_reset_func;
             break;
             /* alternative file name (from #line or #include directives) */
         case N_SOL:
@@ -791,8 +796,8 @@ static addr_t rt_printline (rt_context *rc, addr_t wanted_pc, bt_info *bi)
             break;
         }
     }
-    last_incl_index = 0, func_name[0] = 0, func_addr = 0;
-found:
+    if (!found)
+        last_incl_index = 0, func_name[0] = 0, func_addr = 0;
     i = last_incl_index;
     if (i > 0) {
         pstrcpy(bi->file, sizeof bi->file, incl_files[--i]);
@@ -817,15 +822,23 @@ found:
 	case DW_FORM_data8: (ln) += 8; break; \
 	case DW_FORM_data16: (ln) += 16; break; \
 	case DW_FORM_udata: dwarf_read_uleb128(&(ln), (end)); break; \
-	default: goto next_line; \
+	default: skip_unit = 1; break; /* was: goto next_line */ \
 	}
 
 static addr_t rt_printline_dwarf (rt_context *rc, addr_t wanted_pc, bt_info *bi)
 {
 /* was: label 'check_pc' inside the special-opcode branch */
+/* was: label 'found' (epilogue) */
+#define TAIL_found do { \
+    if (filename) \
+        pstrcpy(bi->file, sizeof bi->file, filename), bi->line = line; \
+    if (function) \
+        pstrcpy(bi->func, sizeof bi->func, function); \
+    bi->func_pc = func_addr; \
+    return (addr_t)func_addr; } while (0)
 #define TAIL_check_pc do { \
 		if (pc >= wanted_pc && wanted_pc >= last_pc) \
-		    goto found; \
+		    TAIL_found; \
 		line += i; \
 	    } while (0)
     unsigned char *ln;
@@ -865,6 +878,7 @@ static addr_t rt_printline_dwarf (rt_context *rc, addr_t wanted_pc, bt_info *bi)
     int line;
     char *filename;
     char *function;
+    int skip_unit; /* 1: abandon this line-number unit (was: goto next_line) */
 
     filename = NULL;
     function = NULL;
@@ -875,6 +889,7 @@ static addr_t rt_printline_dwarf (rt_context *rc, addr_t wanted_pc, bt_info *bi)
     while (ln < rc->dwarf_line_end) {
 	dir_size = 0;
 	filename_size = 0;
+	skip_unit = 0;
         last_pc = 0;
         pc = 0;
         func_addr = 0;
@@ -913,11 +928,13 @@ static addr_t rt_printline_dwarf (rt_context *rc, addr_t wanted_pc, bt_info *bi)
 	        entry_format[i].form = dwarf_read_uleb128(&ln, end);
 	    }
 	    dir_size = dwarf_read_uleb128(&ln, end);
-	    for (i = 0; i < dir_size; i++) {
-		for (j = 0; j < col; j++) {
+	    for (i = 0; !skip_unit && i < dir_size; i++) {
+		for (j = 0; !skip_unit && j < col; j++) {
 		    if (entry_format[j].type == DW_LNCT_path) {
-		        if (entry_format[j].form != DW_FORM_line_strp)
-			    goto next_line;
+		        if (entry_format[j].form != DW_FORM_line_strp) {
+			    skip_unit = 1;
+			    break;
+			}
 #if 0
 		        value = length == 4 ? dwarf_read_4(ln, end)
 					    : dwarf_read_8(ln, end);
@@ -932,17 +949,20 @@ static addr_t rt_printline_dwarf (rt_context *rc, addr_t wanted_pc, bt_info *bi)
 			dwarf_ignore_type(ln, end);
 		}
 	    }
+	  if (!skip_unit) {
 	    col = dwarf_read_1(ln, end);
 	    for (i = 0; i < col; i++) {
 	        entry_format[i].type = dwarf_read_uleb128(&ln, end);
 	        entry_format[i].form = dwarf_read_uleb128(&ln, end);
 	    }
 	    filename_size = dwarf_read_uleb128(&ln, end);
-	    for (i = 0; i < filename_size; i++)
-		for (j = 0; j < col; j++) {
+	    for (i = 0; !skip_unit && i < filename_size; i++)
+		for (j = 0; !skip_unit && j < col; j++) {
 		    if (entry_format[j].type == DW_LNCT_path) {
-			if (entry_format[j].form != DW_FORM_line_strp)
-			    goto next_line;
+			if (entry_format[j].form != DW_FORM_line_strp) {
+			    skip_unit = 1;
+			    break;
+			}
 			value = length == 4 ? dwarf_read_4(ln, end)
 					    : dwarf_read_8(ln, end);
 		        if (i < FILE_TABLE_SIZE)
@@ -955,14 +975,15 @@ static addr_t rt_printline_dwarf (rt_context *rc, addr_t wanted_pc, bt_info *bi)
 			case DW_FORM_data2: value = dwarf_read_2(ln, end); break;
 			case DW_FORM_data4: value = dwarf_read_4(ln, end); break;
 			case DW_FORM_udata: value = dwarf_read_uleb128(&ln, end); break;
-			default: goto next_line;
+			default: skip_unit = 1; break; /* was: goto next_line */
 			}
-		        if (i < FILE_TABLE_SIZE)
+		        if (!skip_unit && i < FILE_TABLE_SIZE)
 		            filename_table[i].dir_entry = value;
 		    }
 		    else 
 			dwarf_ignore_type(ln, end);
 	    }
+	  }
 	}
 	else {
 	    while ((dwarf_read_1(ln, end))) {
@@ -987,6 +1008,10 @@ static addr_t rt_printline_dwarf (rt_context *rc, addr_t wanted_pc, bt_info *bi)
 		dwarf_read_uleb128(&ln, end); // size
 	    }
 	}
+	if (skip_unit) {
+	    ln = end;
+	    continue;
+	}
 	if (filename_size >= 1)
 	    filename = filename_table[0].name;
 	while (ln < end) {
@@ -1010,8 +1035,10 @@ static addr_t rt_printline_dwarf (rt_context *rc, addr_t wanted_pc, bt_info *bi)
 		    len = dwarf_read_uleb128(&ln, end);
 		    cp = ln;
 		    ln += len;
-		    if (len == 0)
-		        goto next_line;
+		    if (len == 0) {
+		        ln = end; /* was: goto next_line */
+		        break;
+		    }
 		    switch (dwarf_read_1(cp, end)) {
 		    case DW_LNE_end_sequence:
 		        break;
@@ -1097,19 +1124,21 @@ static addr_t rt_printline_dwarf (rt_context *rc, addr_t wanted_pc, bt_info *bi)
 		}
 	    }
 	}
-next_line:
 	ln = end;
     }
     filename = function = NULL, func_addr = 0;
-found:
-    if (filename)
-        pstrcpy(bi->file, sizeof bi->file, filename), bi->line = line;
-    if (function)
-        pstrcpy(bi->func, sizeof bi->func, function);
-    bi->func_pc = func_addr;
-    return (addr_t)func_addr;
+    TAIL_found;
 #undef TAIL_check_pc
+#undef TAIL_found
 }
+/* end of one backtrace level: 'break' leaves the frame loop, 'continue' goes to the next */
+#define TAIL_check_break { \
+        if (rc2 \
+            && bi.func_pc \
+            && bi.func_pc == (addr_t)rc2->top_func) \
+            break; \
+        ++level; \
+        continue; }
 /* ------------------------------------------------------------- */
 #ifndef CONFIG_TCC_BACKTRACE_ONLY
 static
@@ -1177,7 +1206,7 @@ int _tcc_backtrace(rt_frame *f, const char *fmt, va_list ap)
                     );
                 if (ret == 0)
                     break;
-                goto check_break;
+                TAIL_check_break /* was: goto check_break */
             }
         }
 #endif
@@ -1194,14 +1223,7 @@ int _tcc_backtrace(rt_frame *f, const char *fmt, va_list ap)
         }
         rt_printf("\n");
 
-#ifndef CONFIG_TCC_BACKTRACE_ONLY
-    check_break:
-#endif
-        if (rc2
-            && bi.func_pc
-            && bi.func_pc == (addr_t)rc2->top_func)
-            break;
-        ++level;
+        TAIL_check_break
     }
     rt_post_sem();
     return 0;
