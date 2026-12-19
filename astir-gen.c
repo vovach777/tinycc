@@ -1076,6 +1076,7 @@ ST_FUNC void gfunc_prolog(Sym *func_sym)
         astir_last_dbg_line = file->line_num;
     }
 
+    int is_variadic = (sym && sym->f.func_type == FUNC_ELLIPSIS);
     asb_printf(&mod_out, "FUNC %s (", cur_func_name);
     int first = 1;
     while ((sym = sym->next) != NULL) {
@@ -1089,6 +1090,11 @@ ST_FUNC void gfunc_prolog(Sym *func_sym)
         asb_printf(&mod_out, "%s:%s", pname, ty);
         first = 0;
         off += 8;
+    }
+    if (is_variadic) {
+        if (!first)
+            asb_append(&mod_out, ", ", 2);
+        asb_printf(&mod_out, "*_va:va");
     }
     asb_printf(&mod_out, ") -> %s {\n", cur_func_ret_ty);
 }

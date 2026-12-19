@@ -2,6 +2,7 @@
 """Pure-Python ELF64 dynamic loader & runner backed by the single process-wide
 LibPy FlatMemory and crt0.py intrinsics, with dlopen/dlsym/dlclose."""
 
+import inspect
 import os
 import struct
 import sys
@@ -302,7 +303,17 @@ def main() -> None:
         sys.stderr.write(f"No main() symbol found in {exe_path}\n")
         sys.exit(1)
     try:
-        rc = entry()
+        sig = inspect.signature(entry)
+        nparams = sum(
+            1 for p in sig.parameters.values()
+            if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        )
+        if nparams <= 0:
+            rc = entry()
+        else:
+            argc, argvp = crt0.mem_mkargv(sys.argv[1:])
+            call_args = [argc if i == 0 else (argvp if i == 1 else 0) for i in range(nparams)]
+            rc = entry(*call_args)
     finally:
         loader.finalize_all()
     sys.exit((rc or 0) & 0xFF)

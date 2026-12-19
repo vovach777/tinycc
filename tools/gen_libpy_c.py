@@ -65,6 +65,46 @@ long realloc(long p, long n) {
 }
 
 /* --- Stdio --- */
+int printf(long fmt, ...) {
+    int r;
+    __asm__("%0 = _libpy_rt.stdio.printf(%1, *_va)" : "=r"(r) : "r"(fmt));
+    return r;
+}
+int fprintf(long stream, long fmt, ...) {
+    int r;
+    __asm__("%0 = _libpy_rt.stdio.fprintf(%1, %2, *_va)" : "=r"(r) : "r"(stream), "r"(fmt));
+    return r;
+}
+int sprintf(long dst, long fmt, ...) {
+    int r;
+    __asm__("%0 = _libpy_rt.stdio.sprintf(%1, %2, *_va)" : "=r"(r) : "r"(dst), "r"(fmt));
+    return r;
+}
+int snprintf(long dst, long n, long fmt, ...) {
+    int r;
+    __asm__("%0 = _libpy_rt.stdio.snprintf(%1, %2, %3, *_va)" : "=r"(r) : "r"(dst), "r"(n), "r"(fmt));
+    return r;
+}
+int vprintf(long fmt, long ap) {
+    int r;
+    __asm__("%0 = _libpy_rt.stdio.vprintf(%1, %2)" : "=r"(r) : "r"(fmt), "r"(ap));
+    return r;
+}
+int vfprintf(long stream, long fmt, long ap) {
+    int r;
+    __asm__("%0 = _libpy_rt.stdio.vfprintf(%1, %2, %3)" : "=r"(r) : "r"(stream), "r"(fmt), "r"(ap));
+    return r;
+}
+int vsprintf(long dst, long fmt, long ap) {
+    int r;
+    __asm__("%0 = _libpy_rt.stdio.vsprintf(%1, %2, %3)" : "=r"(r) : "r"(dst), "r"(fmt), "r"(ap));
+    return r;
+}
+int vsnprintf(long dst, long n, long fmt, long ap) {
+    int r;
+    __asm__("%0 = _libpy_rt.stdio.vsnprintf(%1, %2, %3, %4)" : "=r"(r) : "r"(dst), "r"(n), "r"(fmt), "r"(ap));
+    return r;
+}
 int putchar(int c) {
     int r;
     __asm__("%0 = _libpy_rt.stdio.putchar(%1)" : "=r"(r) : "r"(c));
