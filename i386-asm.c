@@ -363,6 +363,7 @@ static void parse_operand(TCCState *s1, Operand *op)
     }
 
     if (tok == '%') {
+        int no_next = 0; /* %st(N) already consumed its tokens (was: goto no_skip) */
         next();
         if (tok >= TOK_ASM_al && tok <= TOK_ASM_db7) {
             reg = tok - TOK_ASM_al;
@@ -398,7 +399,7 @@ static void parse_operand(TCCState *s1, Operand *op)
             }
             if (op->reg == 0)
                 op->type |= OP_ST0;
-            goto no_skip;
+            no_next = 1;
 #ifdef TCC_TARGET_X86_64
 	} else if (tok >= TOK_ASM_spl && tok <= TOK_ASM_dil) {
 	    op->type = OP_REG8 | OP_REG8_LOW;
@@ -409,8 +410,8 @@ static void parse_operand(TCCState *s1, Operand *op)
         } else {
             tcc_error("unknown register %%%s", get_tok_str(tok, &tokc));
         }
-        next();
-    no_skip: ;
+        if (!no_next)
+            next();
     } else if (tok == '$') {
         /* constant value */
         next();
@@ -661,11 +662,11 @@ static void maybe_print_stats (void)
                 for(j=0;j<nb_op_vals;j++) {
                     //if (pa->op_type[i] == op_vals[j])
                     if (pa->instr_type == op_vals[j])
-                        goto found;
+                        break; /* was: goto found */
                 }
                 //op_vals[nb_op_vals++] = pa->op_type[i];
-                op_vals[nb_op_vals++] = pa->instr_type;
-            found: ;
+                if (j == nb_op_vals)
+                    op_vals[nb_op_vals++] = pa->instr_type;
             //}
         }
         for(i=0;i<nb_op_vals;i++) {
@@ -731,7 +732,7 @@ ST_FUNC void asm_opcode(TCCState *s1, int opcode)
 
     s = 0; /* avoid warning */
 
-again:
+  for (;;) { /* 'continue' = retry with suffix-stripped cmov opcode (was: goto again) */
     /* optimize matching by using a lookup table (no hashing is needed
        !) */
     for(pa = asm_instrs; pa->sym != 0; pa++) {
@@ -831,13 +832,14 @@ again:
                 v |= OP_EA;
 	    op_type[i] = v;
             if ((ops[i].type & v) == 0)
-                goto next;
+                break; /* operand mismatch (was: goto next) */
 	    alltypes |= ops[i].type;
         }
+        if (i < nb_ops)
+            continue;
         (void)alltypes; /* maybe unused */
         /* all is matching ! */
         break;
-    next: ;
     }
     if (pa->sym == 0) {
         if (opcode >= TOK_ASM_first && opcode <= TOK_ASM_last) {
@@ -858,11 +860,13 @@ again:
 		&& strchr("wlq", ts->str[ts->len-1])
 		&& !memcmp(ts->str, "cmov", 4)) {
 		opcode = tok_alloc(ts->str, ts->len-1)->tok;
-		goto again;
+		continue;
 	    }
             tcc_error("unknown opcode '%s'", ts->str);
         }
     }
+    break;
+  }
     /* if the size is unknown, then evaluate it (OPC_B or OPC_WL case) */
     autosize = NBWLX-1;
 #ifdef TCC_TARGET_X86_64
@@ -1009,22 +1013,24 @@ again:
 #endif
 	    else
 	      tcc_error("bad MODR/M opcode without operands");
-	    goto modrm_found;
-	}
+	} else {
         /* first look for an ea operand */
         for(i = 0;i < nb_ops; i++) {
             if (op_type[i] & OP_EA)
-                goto modrm_found;
+                break; /* was: goto modrm_found */
         }
+        if (i == nb_ops) {
         /* then if not found, a register or indirection (shift instructions) */
         for(i = 0;i < nb_ops; i++) {
             if (op_type[i] & (OP_REG | OP_MMX | OP_SSE | OP_INDIR))
-                goto modrm_found;
+                break; /* was: goto modrm_found */
         }
 #ifdef ASM_DEBUG
-        tcc_error("bad op table");
+        if (i == nb_ops)
+            tcc_error("bad op table");
 #endif
-    modrm_found:
+        }
+	}
         modrm_index = i;
         /* if a register is used in another operand then it is
            used instead of group */
@@ -1258,6 +1264,12 @@ ST_FUNC int asm_parse_regvar (int t)
 
 #define is_reg_allocated(reg) (regs_allocated[reg] & reg_mask)
 
+/* was: label reg_found in asm_compute_constraints() */
+#define TAIL_reg_found do { \
+            /* now we can reload in the register */ \
+            op->is_llong = 0; \
+            op->reg = reg; \
+            regs_allocated[reg] |= reg_mask; } while (0)
 ST_FUNC void asm_compute_constraints(ASMOperand *operands,
                                     int nb_operands, int nb_outputs,
                                     const uint8_t *clobber_regs,
@@ -1352,11 +1364,11 @@ ST_FUNC void asm_compute_constraints(ASMOperand *operands,
 	        tcc_error("asm regvar requests register that's taken already");
 	    reg = op->reg;
 	}
-    try_next:
+      for (;;) { /* 'continue' = try next constraint letter (was: goto try_next) */
         c = *str++;
         switch(c) {
         case '=':
-            goto try_next;
+            continue;
         case '+':
             op->is_rw = 1;
             /* FALL THRU */
@@ -1364,77 +1376,81 @@ ST_FUNC void asm_compute_constraints(ASMOperand *operands,
             if (j >= nb_outputs)
                 tcc_error("'%c' modifier can only be applied to outputs", c);
             reg_mask = REG_IN_MASK | REG_OUT_MASK;
-            goto try_next;
+            continue;
         case 'A':
             /* allocate both eax and edx */
             if (is_reg_allocated(TREG_XAX) ||
                 is_reg_allocated(TREG_XDX))
-                goto try_next;
+                continue;
             op->is_llong = 1;
             op->reg = TREG_XAX;
             regs_allocated[TREG_XAX] |= reg_mask;
             regs_allocated[TREG_XDX] |= reg_mask;
             break;
         case 'a':
-            reg = TREG_XAX;
-            goto alloc_reg;
         case 'b':
-            reg = 3;
-            goto alloc_reg;
         case 'c':
-            reg = TREG_XCX;
-            goto alloc_reg;
         case 'd':
-            reg = TREG_XDX;
-            goto alloc_reg;
         case 'S':
-            reg = 6;
-            goto alloc_reg;
         case 'D':
-            reg = 7;
-        alloc_reg:
+            reg = c == 'a' ? TREG_XAX
+                : c == 'b' ? 3
+                : c == 'c' ? TREG_XCX
+                : c == 'd' ? TREG_XDX
+                : c == 'S' ? 6
+                : 7;
+            /* was: label alloc_reg */
             if (op->reg >= 0 && reg != op->reg)
-                goto try_next;
+                continue;
             if (is_reg_allocated(reg))
-                goto try_next;
-            goto reg_found;
+                continue;
+            TAIL_reg_found;
+            break;
         case 'q':
             /* eax, ebx, ecx or edx */
             if (op->reg >= 0) {
-                if ((reg = op->reg) < 4)
-                    goto reg_found;
-            } else for(reg = 0; reg < 4; reg++) {
-                if (!is_reg_allocated(reg))
-                    goto reg_found;
+                if ((reg = op->reg) < 4) {
+                    TAIL_reg_found;
+                    break;
+                }
+            } else {
+                for(reg = 0; reg < 4; reg++) {
+                    if (!is_reg_allocated(reg))
+                        break;
+                }
+                if (reg < 4) {
+                    TAIL_reg_found;
+                    break;
+                }
             }
-            goto try_next;
+            continue;
         case 'r':
 	case 'R':
 	case 'p': /* A general address, for x86(64) any register is acceptable*/
             /* any general register */
-            if ((reg = op->reg) >= 0)
-                goto reg_found;
-            else for(reg = 0; reg < NB_ASM_REGS; reg++) {
-                if (!is_reg_allocated(reg))
-                    goto reg_found;
+            if ((reg = op->reg) >= 0) {
+                TAIL_reg_found;
+                break;
             }
-            goto try_next;
-        reg_found:
-            /* now we can reload in the register */
-            op->is_llong = 0;
-            op->reg = reg;
-            regs_allocated[reg] |= reg_mask;
-            break;
+            for(reg = 0; reg < NB_ASM_REGS; reg++) {
+                if (!is_reg_allocated(reg))
+                    break;
+            }
+            if (reg < NB_ASM_REGS) {
+                TAIL_reg_found;
+                break;
+            }
+            continue;
 	case 'e':
         case 'i':
             if (!((op->vt->r & (VT_VALMASK | VT_LVAL)) == VT_CONST))
-                goto try_next;
+                continue;
             break;
         case 'I':
         case 'N':
         case 'M':
             if (!((op->vt->r & (VT_VALMASK | VT_LVAL | VT_SYM)) == VT_CONST))
-                goto try_next;
+                continue;
             break;
         case 'm':
         case 'g':
@@ -1451,10 +1467,10 @@ ST_FUNC void asm_compute_constraints(ASMOperand *operands,
                     /* any general register */
                     for(reg = 0; reg < NB_ASM_REGS; reg++) {
                         if (!(regs_allocated[reg] & REG_IN_MASK))
-                            goto reg_found1;
+                            break; /* was: goto reg_found1 */
                     }
-                    goto try_next;
-                reg_found1:
+                    if (reg == NB_ASM_REGS)
+                        continue;
                     /* now we can reload in the register */
                     regs_allocated[reg] |= REG_IN_MASK;
                     op->reg = reg;
@@ -1467,6 +1483,8 @@ ST_FUNC void asm_compute_constraints(ASMOperand *operands,
                   j, op->constraint);
             break;
         }
+        break;
+      }
         /* if a reference is present for that operand, we assign it too */
         if (op->input_index >= 0) {
             operands[op->input_index].reg = op->reg;
@@ -1484,10 +1502,10 @@ ST_FUNC void asm_compute_constraints(ASMOperand *operands,
             !op->is_memory) {
             for(reg = 0; reg < NB_ASM_REGS; reg++) {
                 if (!(regs_allocated[reg] & REG_OUT_MASK))
-                    goto reg_found2;
+                    break; /* was: goto reg_found2 */
             }
-            tcc_error("could not find free output register for reloading");
-        reg_found2:
+            if (reg == NB_ASM_REGS)
+                tcc_error("could not find free output register for reloading");
             *pout_reg = reg;
             break;
         }
@@ -1533,15 +1551,15 @@ ST_FUNC void subst_asm_operand(CString *add_str,
             if (tcc_state->leading_underscore)
               cstr_ccat(add_str, '_');
             cstr_cat(add_str, name, -1);
-            if ((uint32_t)sv->c.i == 0)
-                goto no_offset;
-	    cstr_ccat(add_str, '+');
+            if ((uint32_t)sv->c.i != 0)
+	        cstr_ccat(add_str, '+');
         }
+        if (!(r & VT_SYM) || (uint32_t)sv->c.i != 0) { /* was: goto no_offset */
         val = sv->c.i;
         if (modifier == 'n')
             val = -val;
         cstr_printf(add_str, "%d", val);
-    no_offset:;
+        }
 #ifdef TCC_TARGET_X86_64
         if (r & VT_LVAL)
             cstr_cat(add_str, "(%rip)", -1);
