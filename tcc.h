@@ -1780,6 +1780,16 @@ ST_FUNC void astir_on_cast(const CType *src, const CType *dst);
 ST_FUNC void astir_emit_goto(const char *name);
 ST_FUNC void astir_emit_label(const char *name);
 ST_FUNC void astir_record_local(long long off, const char *name, CType *type);
+ST_FUNC void astir_emit_const_cond(int val);
+ST_FUNC int  astir_landor_begin(int is_and);
+ST_FUNC void astir_landor_step(int lid, int is_and);
+ST_FUNC void astir_landor_finish_op(int lid);
+ST_FUNC void astir_landor_set_const(int lid, int val);
+ST_FUNC void astir_landor_end(int lid, int nest);
+ST_FUNC int  astir_cond_begin(int gnu_omitted, SValue *out_sv);
+ST_FUNC void astir_cond_then_done(int qid, SValue *out_sv);
+ST_FUNC void astir_cond_else_done(int qid, CType *type, int islv);
+ST_FUNC void astir_cond_end(int qid, CType *type, int islv);
 #endif
 
 /* ------------ c67-gen.c ------------ */

@@ -1089,8 +1089,14 @@ static int gvtst(int inv, int t)
     /* jump to the wanted target */
     if (op > 1)
         t = gjmp_cond(op ^ inv, t);
-    else if (op != inv)
-        t = gjmp(t);
+    else {
+#ifdef TCC_TARGET_ASTIR
+        if (!nocode_wanted)
+            astir_emit_const_cond(op);
+#endif
+        if (op != inv)
+            t = gjmp(t);
+    }
     /* resolve complementary jumps to here */
     gsym(u);
 
@@ -7252,6 +7258,70 @@ static int condition_3way(void)
 
 static void expr_landor(int op)
 {
+#ifdef TCC_TARGET_ASTIR
+    if (!nocode_wanted && tok == op) {
+        int is_and = (op == TOK_LAND);
+        int nest = 0, lid = -1;
+        int const_done = 0, const_val = 0;
+        for (;;) {
+            if (const_done) {
+                vpop();
+                if (tok != op)
+                    break;
+                next();
+                expr_landor_next(op);
+                continue;
+            }
+            {
+                int c = condition_3way();
+                if (c >= 0) {
+                    if (c != is_and) {
+                        vpop();
+                        if (lid < 0)
+                            const_val = c;
+                        nocode_wanted++;
+                        const_done = 1;
+                    } else {
+                        if (tok != op) {
+                            vpop();
+                            if (lid >= 0) {
+                                astir_landor_set_const(lid, c);
+                                break;
+                            }
+                            vpushi(c);
+                            return;
+                        }
+                        vpop();
+                        next();
+                        expr_landor_next(op);
+                        continue;
+                    }
+                } else {
+                    save_regs(1);
+                    if (lid < 0)
+                        lid = astir_landor_begin(is_and);
+                    if (tok != op) {
+                        astir_landor_finish_op(lid);
+                        break;
+                    }
+                    astir_landor_step(lid, is_and);
+                    nest++;
+                }
+            }
+            if (tok != op)
+                break;
+            next();
+            expr_landor_next(op);
+        }
+        if (const_done)
+            nocode_wanted--;
+        if (lid >= 0)
+            astir_landor_end(lid, nest);
+        else
+            vpushi(const_val);
+        return;
+    }
+#endif
     int t = 0, cc = 1, f = 0, i = op == TOK_LAND, c;
     for(;;) {
         c = f ? i : condition_3way();
@@ -7299,6 +7369,30 @@ static void expr_cond(void)
         next();
 	c = condition_3way();
         g = (tok == ':' && gnu_ext);
+#ifdef TCC_TARGET_ASTIR
+        if (c < 0 && !nocode_wanted) {
+            int qid;
+            save_regs(1);
+            qid = astir_cond_begin(g, &sv);
+            if (!g) {
+                gexpr();
+                if ((vtop->type.t & VT_BTYPE) == VT_FUNC)
+                    mk_pointer(&vtop->type);
+                astir_cond_then_done(qid, &sv);
+            }
+            skip(':');
+            expr_cond();
+            if ((vtop->type.t & VT_BTYPE) == VT_FUNC)
+                mk_pointer(&vtop->type);
+            if (!combine_types(&type, &sv, vtop, '?'))
+                type_incompatibility_error(&sv.type, &vtop->type,
+                    "type mismatch in conditional expression (have '%s' and '%s')");
+            islv = VT_STRUCT == (type.t & VT_BTYPE);
+            astir_cond_else_done(qid, &type, islv);
+            astir_cond_end(qid, &type, islv);
+            return;
+        }
+#endif
         tt = 0;
         if (!g) {
             if (c < 0) {

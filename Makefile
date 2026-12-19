@@ -67,6 +67,7 @@ test: pccir-tcc astir-tcc libpy_c.so libpy_c.a
 	$(PYTHON) tools/test_astir_nested_goto.py
 	$(PYTHON) tools/test_align_poison_residue.py
 	$(PYTHON) tools/test_local_addr_stack_frame.py
+	$(PYTHON) tools/test_astir_logical_ops.py
 
 test-tests2: pccir-tcc
 	$(PYTHON) tools/test_tests2.py
