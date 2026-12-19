@@ -505,6 +505,20 @@ static void pop_section(TCCState *s1)
     use_section1(s1, prev);
 }
 
+#define TAIL_zero_pad do { \
+	if ((uint64_t)ind + size >= 1<<30) \
+	    tcc_error("too much data"); \
+        if (sec->sh_type != SHT_NOBITS && c) { \
+            gen_fill_nops(size); \
+        } else { \
+            if (sec->sh_type != SHT_NOBITS) { \
+                sec->data_offset = ind; \
+                ptr = section_ptr_add(sec, size); \
+                memset(ptr, v, size); \
+            } \
+            ind += size; \
+        } \
+    } while (0)
 static void asm_parse_directive(TCCState *s1, int global)
 {
 /* was: label 'set_st_type' inside the STT_FUNC branch of .type */
@@ -555,38 +569,21 @@ static void asm_parse_directive(TCCState *s1, int global)
             next();
             v = asm_int_expr(s1), c = 0;
         }
-    zero_pad:
-	if ((uint64_t)ind + size >= 1<<30)
-	    tcc_error("too much data");
-        if (sec->sh_type != SHT_NOBITS) {
-            if (c) {
-                gen_fill_nops(size);
-                break;
-            }
-            sec->data_offset = ind;
-            ptr = section_ptr_add(sec, size);
-            memset(ptr, v, size);
-        }
-        ind += size;
+        TAIL_zero_pad;
         break;
+#if PTR_SIZE != 8
     case TOK_ASMDIR_quad:
-#if PTR_SIZE == 8
-	size = 8;
-	goto asm_data;
-#else
         next();
         for(;;) {
             uint64_t vl;
             const char *p;
 
             p = tokc.str.data;
-            if (tok != TOK_PPNUM) {
-            error_constant:
+            if (tok != TOK_PPNUM)
                 tcc_error("64 bit constant");
-            }
             vl = strtoll(p, (char **)&p, 0);
             if (*p != '\0')
-                goto error_constant;
+                tcc_error("64 bit constant");
             next();
             if (sec->sh_type != SHT_NOBITS) {
                 /* XXX: endianness */
@@ -601,17 +598,17 @@ static void asm_parse_directive(TCCState *s1, int global)
         }
         break;
 #endif
+#if PTR_SIZE == 8
+    case TOK_ASMDIR_quad:
+#endif
     case TOK_ASMDIR_byte:
-        size = 1;
-        goto asm_data;
     case TOK_ASMDIR_word:
     case TOK_ASMDIR_short:
-        size = 2;
-        goto asm_data;
     case TOK_ASMDIR_long:
     case TOK_ASMDIR_int:
-        size = 4;
-    asm_data:
+        size = tok == TOK_ASMDIR_byte ? 1
+             : (tok == TOK_ASMDIR_word || tok == TOK_ASMDIR_short) ? 2
+             : tok == TOK_ASMDIR_quad ? 8 : 4;
         next();
         for(;;) {
             ExprValue e;
@@ -721,7 +718,7 @@ static void asm_parse_directive(TCCState *s1, int global)
                 tcc_error("attempt to .org backwards");
             v = c = 0;
             size = n - ind;
-            goto zero_pad;
+            TAIL_zero_pad;
         }
         break;
     case TOK_ASMDIR_set:
@@ -1083,7 +1080,7 @@ static int tcc_assemble_internal(TCCState *s1, int do_preprocess, int global)
             break;
         tcc_debug_line(s1);
         parse_flags |= PARSE_FLAG_LINEFEED; /* XXX: suppress that hack */
-    redo:
+      for (;;) { /* 'continue' = was: goto redo (after a label) */
 #if !defined(TCC_TARGET_ARM64)
         if (tok == '#') {
             /* horrible gas comment */
@@ -1104,7 +1101,7 @@ static int tcc_assemble_internal(TCCState *s1, int do_preprocess, int global)
             asm_new_label(s1, asm_get_local_label_name(s1, n), 1);
             next();
             skip(':');
-            goto redo;
+            continue;
         } else if (tok >= TOK_IDENT) {
             /* instruction or label */
             opcode = tok;
@@ -1113,14 +1110,16 @@ static int tcc_assemble_internal(TCCState *s1, int do_preprocess, int global)
                 /* new label */
                 asm_new_label(s1, opcode, 0);
                 next();
-                goto redo;
+                continue;
             } else if (tok == '=') {
 		set_symbol(s1, opcode);
-                goto redo;
+                continue;
             } else {
                 asm_opcode(s1, opcode);
             }
         }
+        break;
+      }
         /* end of line */
         if (tok != ';' && tok != TOK_LINEFEED)
             expect("end of line");
@@ -1197,10 +1196,10 @@ ST_FUNC int find_constraint(ASMOperand *operands, int nb_operands,
             ts = tok_alloc(name, p - name);
             for(index = 0; index < nb_operands; index++) {
                 if (operands[index].id == ts->tok)
-                    goto found;
+                    break; /* was: goto found */
             }
-            index = -1;
-        found:
+            if (index == nb_operands)
+                index = -1;
             name = p + 1;
         } else {
             index = -1;
