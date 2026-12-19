@@ -214,10 +214,10 @@ int main(void) {
 }
 """
     rc, pycode = compile_and_run_all(src, "cross_inner_loop")
-    assert "try:" in pycode and "except _G_out:" in pycode and "except _G_restart:" in pycode, (
-        f"expected try/except for loop-crossing gotos:\n{pycode}"
+    assert "raise _G_" not in pycode and "except _G_" not in pycode, (
+        f"unexpected _G_ exception for loop-crossing gotos:\n{pycode}"
     )
-    print(f"  PASS cross_inner_loop (rc={rc}, try/except used for loop-crossing)")
+    print(f"  PASS cross_inner_loop (rc={rc}, flag-based loop-crossing, no try/except)")
 
 
 def test_switch_style_dispatch():

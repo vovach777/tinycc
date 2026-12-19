@@ -625,12 +625,34 @@ static char *sv_to_expr(SValue *sv, char *ty_out, int ty_sz)
 static int dead_block_depth = 0;
 
 typedef struct {
+    uint64_t v1;
+    uint64_t v2;
+    int is_unsigned;
+    int idx;
+} AstirSwCase;
+
+typedef struct {
     int id;
     int body_open;
     int has_default;
     int dead;
     int nest;
-    int def_patch_pos;
+    int has_cont;
+    int has_label;
+    int has_range;
+    int use_linear;
+    int next_idx;
+    int def_idx;
+    int dispatch_pos;
+    int last_was_case_pos;
+    char *expr_str;
+    char expr_ty[16];
+    AstirSwCase *cases;
+    int ncases;
+    int cases_cap;
+    int *case_entry_pos;
+    int n_entries;
+    int entries_cap;
     AStrBuf all_cases;
 } AstirSwCtx;
 
@@ -639,6 +661,18 @@ static int sw_sp = 0;
 static int sw_seq = 0;
 static int brk_stk[64];
 static int brk_sp = 0;
+static AStrBuf sw_pytop_out;
+
+static unsigned int astir_tu_hash(void)
+{
+    const char *fn = (tcc_state && tcc_state->current_filename) ? tcc_state->current_filename : "";
+    unsigned int h = 2166136261u;
+    while (*fn) {
+        h ^= (unsigned char)*fn++;
+        h *= 16777619u;
+    }
+    return h;
+}
 
 static void asb_insert(AStrBuf *sb, int pos, const char *s, int n)
 {
@@ -669,21 +703,29 @@ ST_FUNC void astir_switch_begin(SValue *sv)
         dead_block_depth++;
         return;
     }
-    flush_pending_calls_except(-1);
     ctx->id = ++sw_seq;
+    ctx->def_idx = -1;
+    ctx->last_was_case_pos = -1;
+    ctx->use_linear = 0;
     if (brk_sp < 64)
         brk_stk[brk_sp++] = ctx->id;
-    char ty[16];
-    char *e = sv_to_expr(sv, ty, sizeof(ty));
-    asb_printf(&func_body, "  SET _sw_%d:%s = %s\n", ctx->id, ty, e);
-    tcc_free(e);
-    asb_printf(&func_body, "  SET _sw_%d_m:i32 = 0\n", ctx->id);
-    ctx->def_patch_pos = func_body.len;
-    asb_printf(&func_body, "  @TRY_BEGIN\n");
-    asb_printf(&func_body, "  @IF_BEGIN\n");
-    asb_printf(&func_body, "  COND (_sw_%d_m != 0)\n", ctx->id);
-    asb_printf(&func_body, "  @IF_THEN\n");
-    ctx->body_open = 1;
+    ctx->expr_str = sv_to_expr(sv, ctx->expr_ty, sizeof(ctx->expr_ty));
+    flush_pending_calls_except(-1);
+    ctx->dispatch_pos = func_body.len;
+    asb_printf(&func_body, "  @WHILE_COND\n");
+    asb_printf(&func_body, "  COND True\n");
+    asb_printf(&func_body, "  @WHILE_BODY\n");
+    ctx->all_cases.len = func_body.len; /* reuse to remember pre-case body start */
+    ctx->body_open = 0;
+}
+
+static void astir_sw_record_entry(AstirSwCtx *ctx, int pos)
+{
+    if (ctx->n_entries >= ctx->entries_cap) {
+        ctx->entries_cap = ctx->entries_cap ? ctx->entries_cap * 2 : 16;
+        ctx->case_entry_pos = tcc_realloc(ctx->case_entry_pos, ctx->entries_cap * sizeof(int));
+    }
+    ctx->case_entry_pos[ctx->n_entries++] = pos;
 }
 
 ST_FUNC void astir_switch_case(uint64_t v1, uint64_t v2, int is_unsigned)
@@ -694,36 +736,73 @@ ST_FUNC void astir_switch_case(uint64_t v1, uint64_t v2, int is_unsigned)
     if (ctx->dead || dead_block_depth > 0)
         return;
     flush_pending_calls_except(-1);
-    if (ctx->body_open) {
+    if (ctx->use_linear) {
+        if (ctx->body_open) {
+            asb_printf(&func_body, "  @IF_END\n");
+            ctx->body_open = 0;
+        }
+        char mc[160];
+        if (v1 == v2) {
+            if (is_unsigned)
+                snprintf(mc, sizeof(mc), "(_sw_%d == %llu)", ctx->id, (unsigned long long)v1);
+            else
+                snprintf(mc, sizeof(mc), "(_sw_%d == %lld)", ctx->id, (long long)v1);
+        } else {
+            if (is_unsigned)
+                snprintf(mc, sizeof(mc), "((_sw_%d >= %llu) and (_sw_%d <= %llu))",
+                         ctx->id, (unsigned long long)v1, ctx->id, (unsigned long long)v2);
+            else
+                snprintf(mc, sizeof(mc), "((_sw_%d >= %lld) and (_sw_%d <= %lld))",
+                         ctx->id, (long long)v1, ctx->id, (long long)v2);
+        }
+        if (ctx->all_cases.len > 0)
+            asb_append(&ctx->all_cases, " or ", 4);
+        asb_append(&ctx->all_cases, mc, (int)strlen(mc));
+        asb_printf(&func_body, "  @IF_BEGIN\n");
+        asb_printf(&func_body, "  COND ((_sw_%d_m == 0) and %s)\n", ctx->id, mc);
+        asb_printf(&func_body, "  @IF_THEN\n");
+        asb_printf(&func_body, "  SET _sw_%d_m:i32 = 1\n", ctx->id);
         asb_printf(&func_body, "  @IF_END\n");
-        ctx->body_open = 0;
+        asb_printf(&func_body, "  @IF_BEGIN\n");
+        asb_printf(&func_body, "  COND (_sw_%d_m != 0)\n", ctx->id);
+        asb_printf(&func_body, "  @IF_THEN\n");
+        ctx->body_open = 1;
+        return;
     }
-    char mc[160];
-    if (v1 == v2) {
-        if (is_unsigned)
-            snprintf(mc, sizeof(mc), "(_sw_%d == %llu)", ctx->id, (unsigned long long)v1);
-        else
-            snprintf(mc, sizeof(mc), "(_sw_%d == %lld)", ctx->id, (long long)v1);
+
+    if (!ctx->body_open && ctx->next_idx == 0 && func_body.len > ctx->all_cases.len) {
+        char pre[96];
+        int plen = snprintf(pre, sizeof(pre), "  @IF_BEGIN\n  COND (_sw_%d_i < 0)\n  @IF_THEN\n", ctx->id);
+        asb_insert(&func_body, ctx->all_cases.len, pre, plen);
+        asb_printf(&func_body, "  @IF_END\n");
+    }
+    int idx;
+    if (ctx->last_was_case_pos == func_body.len && ctx->next_idx > 0) {
+        idx = ctx->next_idx - 1;
     } else {
-        if (is_unsigned)
-            snprintf(mc, sizeof(mc), "((_sw_%d >= %llu) and (_sw_%d <= %llu))",
-                     ctx->id, (unsigned long long)v1, ctx->id, (unsigned long long)v2);
-        else
-            snprintf(mc, sizeof(mc), "((_sw_%d >= %lld) and (_sw_%d <= %lld))",
-                     ctx->id, (long long)v1, ctx->id, (long long)v2);
+        if (ctx->body_open) {
+            asb_printf(&func_body, "  @IF_END\n");
+            ctx->body_open = 0;
+        }
+        idx = ctx->next_idx++;
+        asb_printf(&func_body, "  @IF_BEGIN\n");
+        asb_printf(&func_body, "  COND (_sw_%d_i <= %d)\n", ctx->id, idx);
+        asb_printf(&func_body, "  @IF_THEN\n");
+        astir_sw_record_entry(ctx, func_body.len);
+        ctx->body_open = 1;
+        ctx->last_was_case_pos = func_body.len;
     }
-    if (ctx->all_cases.len > 0)
-        asb_append(&ctx->all_cases, " or ", 4);
-    asb_append(&ctx->all_cases, mc, (int)strlen(mc));
-    asb_printf(&func_body, "  @IF_BEGIN\n");
-    asb_printf(&func_body, "  COND ((_sw_%d_m == 0) and %s)\n", ctx->id, mc);
-    asb_printf(&func_body, "  @IF_THEN\n");
-    asb_printf(&func_body, "  SET _sw_%d_m:i32 = 1\n", ctx->id);
-    asb_printf(&func_body, "  @IF_END\n");
-    asb_printf(&func_body, "  @IF_BEGIN\n");
-    asb_printf(&func_body, "  COND (_sw_%d_m != 0)\n", ctx->id);
-    asb_printf(&func_body, "  @IF_THEN\n");
-    ctx->body_open = 1;
+    if (ctx->ncases >= ctx->cases_cap) {
+        ctx->cases_cap = ctx->cases_cap ? ctx->cases_cap * 2 : 16;
+        ctx->cases = tcc_realloc(ctx->cases, ctx->cases_cap * sizeof(AstirSwCase));
+    }
+    ctx->cases[ctx->ncases].v1 = v1;
+    ctx->cases[ctx->ncases].v2 = v2;
+    ctx->cases[ctx->ncases].is_unsigned = is_unsigned;
+    ctx->cases[ctx->ncases].idx = idx;
+    ctx->ncases++;
+    if (v1 != v2)
+        ctx->has_range = 1;
 }
 
 ST_FUNC void astir_switch_default(void)
@@ -734,20 +813,46 @@ ST_FUNC void astir_switch_default(void)
     if (ctx->dead || dead_block_depth > 0)
         return;
     flush_pending_calls_except(-1);
-    if (ctx->body_open) {
-        asb_printf(&func_body, "  @IF_END\n");
-        ctx->body_open = 0;
-    }
     ctx->has_default = 1;
-    asb_printf(&func_body, "  @IF_BEGIN\n");
-    asb_printf(&func_body, "  COND ((_sw_%d_m == 0) and (_sw_%d_def != 0))\n", ctx->id, ctx->id);
-    asb_printf(&func_body, "  @IF_THEN\n");
-    asb_printf(&func_body, "  SET _sw_%d_m:i32 = 1\n", ctx->id);
-    asb_printf(&func_body, "  @IF_END\n");
-    asb_printf(&func_body, "  @IF_BEGIN\n");
-    asb_printf(&func_body, "  COND (_sw_%d_m != 0)\n", ctx->id);
-    asb_printf(&func_body, "  @IF_THEN\n");
-    ctx->body_open = 1;
+    if (ctx->use_linear) {
+        if (ctx->body_open) {
+            asb_printf(&func_body, "  @IF_END\n");
+            ctx->body_open = 0;
+        }
+        asb_printf(&func_body, "  @IF_BEGIN\n");
+        asb_printf(&func_body, "  COND ((_sw_%d_m == 0) and (_sw_%d_def != 0))\n", ctx->id, ctx->id);
+        asb_printf(&func_body, "  @IF_THEN\n");
+        asb_printf(&func_body, "  SET _sw_%d_m:i32 = 1\n", ctx->id);
+        asb_printf(&func_body, "  @IF_END\n");
+        asb_printf(&func_body, "  @IF_BEGIN\n");
+        asb_printf(&func_body, "  COND (_sw_%d_m != 0)\n", ctx->id);
+        asb_printf(&func_body, "  @IF_THEN\n");
+        ctx->body_open = 1;
+        return;
+    }
+
+    if (!ctx->body_open && ctx->next_idx == 0 && func_body.len > ctx->all_cases.len) {
+        char pre[96];
+        int plen = snprintf(pre, sizeof(pre), "  @IF_BEGIN\n  COND (_sw_%d_i < 0)\n  @IF_THEN\n", ctx->id);
+        asb_insert(&func_body, ctx->all_cases.len, pre, plen);
+        asb_printf(&func_body, "  @IF_END\n");
+    }
+    if (ctx->last_was_case_pos == func_body.len && ctx->next_idx > 0) {
+        ctx->def_idx = ctx->next_idx - 1;
+    } else {
+        if (ctx->body_open) {
+            asb_printf(&func_body, "  @IF_END\n");
+            ctx->body_open = 0;
+        }
+        int idx = ctx->next_idx++;
+        ctx->def_idx = idx;
+        asb_printf(&func_body, "  @IF_BEGIN\n");
+        asb_printf(&func_body, "  COND (_sw_%d_i <= %d)\n", ctx->id, idx);
+        asb_printf(&func_body, "  @IF_THEN\n");
+        astir_sw_record_entry(ctx, func_body.len);
+        ctx->body_open = 1;
+        ctx->last_was_case_pos = func_body.len;
+    }
 }
 
 ST_FUNC void astir_switch_end(void)
@@ -763,19 +868,113 @@ ST_FUNC void astir_switch_end(void)
     if (brk_sp > 0)
         brk_sp--;
     flush_pending_calls_except(-1);
+    if (!ctx.body_open && ctx.next_idx == 0 && func_body.len > ctx.all_cases.len) {
+        char pre[96];
+        int plen = snprintf(pre, sizeof(pre), "  @IF_BEGIN\n  COND (_sw_%d_i < 0)\n  @IF_THEN\n", ctx.id);
+        asb_insert(&func_body, ctx.all_cases.len, pre, plen);
+        asb_printf(&func_body, "  @IF_END\n");
+    }
     if (ctx.body_open)
         asb_printf(&func_body, "  @IF_END\n");
-    asb_printf(&func_body, "  EXCEPT _G_SW_%d\n", ctx.id);
-    asb_printf(&func_body, "  @TRY_END\n");
-    if (ctx.has_default) {
-        AStrBuf def_line = {0};
-        if (ctx.all_cases.len > 0)
-            asb_printf(&def_line, "  SET _sw_%d_def:i32 = (0 if (%s) else 1)\n", ctx.id, ctx.all_cases.data);
-        else
-            asb_printf(&def_line, "  SET _sw_%d_def:i32 = 1\n", ctx.id);
-        asb_insert(&func_body, ctx.def_patch_pos, def_line.data, def_line.len);
-        tcc_free(def_line.data);
+    asb_printf(&func_body, "  @BREAK\n");
+    asb_printf(&func_body, "  @WHILE_END\n");
+
+    if (ctx.has_cont) {
+        if (brk_sp > 0 && brk_stk[brk_sp - 1] > 0) {
+            asb_printf(&func_body, "  @IF_BEGIN\n");
+            asb_printf(&func_body, "  COND (_sw_%d_c != 0)\n", ctx.id);
+            asb_printf(&func_body, "  @IF_THEN\n");
+            asb_printf(&func_body, "  SET _sw_%d_c:i32 = 1\n", brk_stk[brk_sp - 1]);
+            asb_printf(&func_body, "  @BREAK\n");
+            asb_printf(&func_body, "  @IF_END\n");
+        } else {
+            asb_printf(&func_body, "  @IF_BEGIN\n");
+            asb_printf(&func_body, "  COND (_sw_%d_c != 0)\n", ctx.id);
+            asb_printf(&func_body, "  @IF_THEN\n");
+            asb_printf(&func_body, "  @CONTINUE\n");
+            asb_printf(&func_body, "  @IF_END\n");
+        }
     }
+
+    if (!ctx.use_linear && ctx.has_label) {
+        char set0[64];
+        int nlen = snprintf(set0, sizeof(set0), "  SET _sw_%d_i:i32 = 0\n", ctx.id);
+        int k;
+        for (k = ctx.n_entries - 1; k >= 0; k--)
+            asb_insert(&func_body, ctx.case_entry_pos[k], set0, nlen);
+    }
+
+    AStrBuf hdr = {0};
+    if (ctx.use_linear) {
+        asb_printf(&hdr, "  SET _sw_%d:%s = %s\n", ctx.id, ctx.expr_ty, ctx.expr_str);
+        asb_printf(&hdr, "  SET _sw_%d_m:i32 = 0\n", ctx.id);
+        if (ctx.has_default) {
+            if (ctx.all_cases.len > 0)
+                asb_printf(&hdr, "  SET _sw_%d_def:i32 = (0 if (%s) else 1)\n", ctx.id, ctx.all_cases.data);
+            else
+                asb_printf(&hdr, "  SET _sw_%d_def:i32 = 1\n", ctx.id);
+        }
+    } else {
+        int def_idx = (ctx.def_idx >= 0) ? ctx.def_idx : ctx.next_idx;
+        int n_single = 0, k;
+        unsigned int h = astir_tu_hash();
+        for (k = 0; k < ctx.ncases; k++)
+            if (ctx.cases[k].v1 == ctx.cases[k].v2)
+                n_single++;
+        if (n_single > 0) {
+            int first = 1;
+            asb_printf(&sw_pytop_out, "PYTOP _SWT_%08X_%d = {", h, ctx.id);
+            for (k = 0; k < ctx.ncases; k++) {
+                if (ctx.cases[k].v1 != ctx.cases[k].v2)
+                    continue;
+                if (!first)
+                    asb_append(&sw_pytop_out, ", ", 2);
+                if (ctx.cases[k].is_unsigned)
+                    asb_printf(&sw_pytop_out, "%llu: %d", (unsigned long long)ctx.cases[k].v1, ctx.cases[k].idx);
+                else
+                    asb_printf(&sw_pytop_out, "%lld: %d", (long long)ctx.cases[k].v1, ctx.cases[k].idx);
+                first = 0;
+            }
+            asb_append(&sw_pytop_out, "}\n", 2);
+        }
+        if (!ctx.has_range && n_single > 0) {
+            asb_printf(&hdr, "  SET _sw_%d_i:i32 = _SWT_%08X_%d.get(%s, %d)\n",
+                       ctx.id, h, ctx.id, ctx.expr_str, def_idx);
+        } else if (!ctx.has_range) {
+            asb_printf(&hdr, "  SET _sw_%d:%s = %s\n", ctx.id, ctx.expr_ty, ctx.expr_str);
+            asb_printf(&hdr, "  SET _sw_%d_i:i32 = %d\n", ctx.id, def_idx);
+        } else {
+            asb_printf(&hdr, "  SET _sw_%d:%s = %s\n", ctx.id, ctx.expr_ty, ctx.expr_str);
+            if (n_single > 0)
+                asb_printf(&hdr, "  SET _sw_%d_i:i32 = _SWT_%08X_%d.get(_sw_%d, %d)\n",
+                           ctx.id, h, ctx.id, ctx.id, def_idx);
+            else
+                asb_printf(&hdr, "  SET _sw_%d_i:i32 = %d\n", ctx.id, def_idx);
+            for (k = 0; k < ctx.ncases; k++) {
+                if (ctx.cases[k].v1 == ctx.cases[k].v2)
+                    continue;
+                asb_printf(&hdr, "  @IF_BEGIN\n");
+                if (ctx.cases[k].is_unsigned)
+                    asb_printf(&hdr, "  COND ((_sw_%d >= %llu) and (_sw_%d <= %llu))\n",
+                               ctx.id, (unsigned long long)ctx.cases[k].v1,
+                               ctx.id, (unsigned long long)ctx.cases[k].v2);
+                else
+                    asb_printf(&hdr, "  COND ((_sw_%d >= %lld) and (_sw_%d <= %lld))\n",
+                               ctx.id, (long long)ctx.cases[k].v1,
+                               ctx.id, (long long)ctx.cases[k].v2);
+                asb_printf(&hdr, "  @IF_THEN\n");
+                asb_printf(&hdr, "  SET _sw_%d_i:i32 = %d\n", ctx.id, ctx.cases[k].idx);
+                asb_printf(&hdr, "  @IF_END\n");
+            }
+        }
+    }
+    if (ctx.has_cont)
+        asb_printf(&hdr, "  SET _sw_%d_c:i32 = 0\n", ctx.id);
+    asb_insert(&func_body, ctx.dispatch_pos, hdr.data, hdr.len);
+    tcc_free(hdr.data);
+    tcc_free(ctx.expr_str);
+    tcc_free(ctx.cases);
+    tcc_free(ctx.case_entry_pos);
     tcc_free(ctx.all_cases.data);
 }
 
@@ -813,9 +1012,22 @@ ST_FUNC void astir_mark(const char *tag)
         brk_stk[brk_sp++] = 0;
     else if (is_loop_end && brk_sp > 0)
         brk_sp--;
-    if (strcmp(tag, "BREAK") == 0 && brk_sp > 0 && brk_stk[brk_sp - 1] > 0) {
+    if (strcmp(tag, "CONTINUE") == 0 && brk_sp > 0 && brk_stk[brk_sp - 1] > 0) {
+        int bi = brk_sp - 1;
+        while (bi >= 0 && brk_stk[bi] > 0) {
+            int sid = brk_stk[bi];
+            int si;
+            for (si = sw_sp - 1; si >= 0; si--) {
+                if (sw_stk[si].id == sid) {
+                    sw_stk[si].has_cont = 1;
+                    break;
+                }
+            }
+            bi--;
+        }
         flush_pending_calls_except(-1);
-        asb_printf(&func_body, "  RAISE _G_SW_%d\n", brk_stk[brk_sp - 1]);
+        asb_printf(&func_body, "  SET _sw_%d_c:i32 = 1\n", brk_stk[brk_sp - 1]);
+        asb_printf(&func_body, "  @BREAK\n");
         return;
     }
     if (strcmp(tag, "RETURN_VAL") == 0) {
@@ -848,11 +1060,16 @@ ST_FUNC void astir_emit_label(const char *name)
         return;
     flush_pending_calls_except(-1);
     if (sw_sp > 0 && !sw_stk[sw_sp - 1].dead && sw_stk[sw_sp - 1].nest == 0 && sw_stk[sw_sp - 1].body_open) {
-        int id = sw_stk[sw_sp - 1].id;
+        AstirSwCtx *ctx = &sw_stk[sw_sp - 1];
+        ctx->has_label = 1;
+        ctx->last_was_case_pos = -1;
         asb_printf(&func_body, "  @IF_END\n");
         asb_printf(&func_body, "  @LABEL %s\n", name);
         asb_printf(&func_body, "  @IF_BEGIN\n");
-        asb_printf(&func_body, "  COND (_sw_%d_m != 0)\n", id);
+        if (ctx->use_linear)
+            asb_printf(&func_body, "  COND (_sw_%d_m != 0)\n", ctx->id);
+        else
+            asb_printf(&func_body, "  COND (_sw_%d_i <= %d)\n", ctx->id, ctx->next_idx > 0 ? ctx->next_idx - 1 : -1);
         asb_printf(&func_body, "  @IF_THEN\n");
         return;
     }
@@ -1509,6 +1726,7 @@ typedef struct {
     int hdr_line;
     int stmt_end;
     int paired_then;
+    int crossed_by_gf;
 } GotoBlock;
 
 typedef struct {
@@ -1542,9 +1760,86 @@ typedef struct {
     int p; /* 2 * start_line */
     int q; /* is_fwd ? 2 * end_line : 2 * end_line + 1 */
     int use_try;
+    int use_gf;
+    int crossed_by_gf;
     int has_outer_bc;
     int eb_id;
 } GotoSpan;
+
+static void astir_emit_gf_check(AStrBuf *out, const GotoBlock *blocks, const GotoSpan *spans,
+                                const int *open_spans, int osp, int cur_blk)
+{
+    int top_si = -1;
+    if (osp > 0) {
+        int cand = open_spans[osp - 1];
+        int tb = cur_blk, hit_loop = 0;
+        while (tb >= 0 && tb != spans[cand].blk_id) {
+            if (blocks[tb].is_loop) {
+                hit_loop = 1;
+                break;
+            }
+            tb = blocks[tb].parent;
+        }
+        if (!hit_loop && tb == spans[cand].blk_id)
+            top_si = cand;
+    }
+    if (top_si >= 0) {
+        if (spans[top_si].use_gf) {
+            asb_printf(out, "  @IF_COND\n");
+            asb_printf(out, "  COND (_gf == %d)\n", top_si + 1);
+            asb_printf(out, "  @IF_THEN\n");
+            asb_printf(out, "  SET _gf:i32 = 0\n");
+            asb_printf(out, "  %s\n", spans[top_si].is_fwd ? "@BREAK" : "@CONTINUE");
+            asb_printf(out, "  @IF_END\n");
+        }
+        if (spans[top_si].crossed_by_gf) {
+            asb_printf(out, "  @IF_COND\n");
+            asb_printf(out, "  COND (_gf != 0)\n");
+            asb_printf(out, "  @IF_THEN\n");
+            asb_printf(out, "  @BREAK\n");
+            asb_printf(out, "  @IF_END\n");
+        }
+    } else {
+        asb_printf(out, "  @IF_COND\n");
+        asb_printf(out, "  COND (_gf != 0)\n");
+        asb_printf(out, "  @IF_THEN\n");
+        asb_printf(out, "  @BREAK\n");
+        asb_printf(out, "  @IF_END\n");
+    }
+}
+
+static void astir_emit_eb_check(AStrBuf *out, const GotoSpan *spans, const int *open_spans, int osp, int si)
+{
+    int parent_eb = -1, j;
+    if (spans[si].eb_id < 0)
+        return;
+    for (j = osp - 1; j >= 0; j--) {
+        int psi = open_spans[j];
+        if (spans[psi].blk_id == spans[si].blk_id && spans[psi].eb_id >= 0) {
+            parent_eb = spans[psi].eb_id;
+            break;
+        }
+    }
+    if (parent_eb >= 0) {
+        asb_printf(out, "  @IF_COND\n");
+        asb_printf(out, "  COND i32(_eb_%d != 0)\n", spans[si].eb_id);
+        asb_printf(out, "  @IF_THEN\n");
+        asb_printf(out, "  SET _eb_%d:i32 = _eb_%d\n", parent_eb, spans[si].eb_id);
+        asb_printf(out, "  @BREAK\n");
+        asb_printf(out, "  @IF_END\n");
+    } else {
+        asb_printf(out, "  @IF_COND\n");
+        asb_printf(out, "  COND i32(_eb_%d == 1)\n", spans[si].eb_id);
+        asb_printf(out, "  @IF_THEN\n");
+        asb_printf(out, "  @BREAK\n");
+        asb_printf(out, "  @IF_END\n");
+        asb_printf(out, "  @IF_COND\n");
+        asb_printf(out, "  COND i32(_eb_%d == 2)\n", spans[si].eb_id);
+        asb_printf(out, "  @IF_THEN\n");
+        asb_printf(out, "  @CONTINUE\n");
+        asb_printf(out, "  @IF_END\n");
+    }
+}
 
 static int astir_blk_is_ancestor(const GotoBlock *blocks, int anc, int desc)
 {
@@ -1653,6 +1948,7 @@ static void astir_lower_gotos(const char *body, int body_len, AStrBuf *out)
     blocks[0].hdr_line = 0;
     blocks[0].stmt_end = nlines - 1;
     blocks[0].paired_then = -1;
+    blocks[0].crossed_by_gf = 0;
     nblocks = 1;
 
     bstack_cap = 32;
@@ -1691,6 +1987,7 @@ static void astir_lower_gotos(const char *body, int body_len, AStrBuf *out)
             blocks[nblocks].hdr_line = hdr;
             blocks[nblocks].stmt_end = i;
             blocks[nblocks].paired_then = -1;
+            blocks[nblocks].crossed_by_gf = 0;
             if (bsp >= bstack_cap) {
                 bstack_cap *= 2;
                 bstack = tcc_realloc(bstack, bstack_cap * sizeof(int));
@@ -1711,6 +2008,7 @@ static void astir_lower_gotos(const char *body, int body_len, AStrBuf *out)
                 blocks[nblocks].hdr_line = blocks[then_blk].hdr_line;
                 blocks[nblocks].stmt_end = i;
                 blocks[nblocks].paired_then = then_blk;
+                blocks[nblocks].crossed_by_gf = 0;
                 bstack[bsp++] = nblocks;
                 nblocks++;
             }
@@ -1733,6 +2031,7 @@ static void astir_lower_gotos(const char *body, int body_len, AStrBuf *out)
             blocks[nblocks].hdr_line = hdr;
             blocks[nblocks].stmt_end = i;
             blocks[nblocks].paired_then = -1;
+            blocks[nblocks].crossed_by_gf = 0;
             if (bsp >= bstack_cap) {
                 bstack_cap *= 2;
                 bstack = tcc_realloc(bstack, bstack_cap * sizeof(int));
@@ -1755,6 +2054,7 @@ static void astir_lower_gotos(const char *body, int body_len, AStrBuf *out)
             blocks[nblocks].hdr_line = i;
             blocks[nblocks].stmt_end = i;
             blocks[nblocks].paired_then = -1;
+            blocks[nblocks].crossed_by_gf = 0;
             if (bsp >= bstack_cap) {
                 bstack_cap *= 2;
                 bstack = tcc_realloc(bstack, bstack_cap * sizeof(int));
@@ -1859,7 +2159,9 @@ static void astir_lower_gotos(const char *body, int body_len, AStrBuf *out)
             spans[nspans].end_line = lbls[j].line_idx;
             spans[nspans].p = 2 * lbls[j].fwd_start;
             spans[nspans].q = 2 * lbls[j].line_idx;
-            spans[nspans].use_try = lbls[j].fwd_crosses_loop;
+            spans[nspans].use_try = 0;
+            spans[nspans].use_gf = 0;
+            spans[nspans].crossed_by_gf = 0;
             spans[nspans].has_outer_bc = 0;
             spans[nspans].eb_id = -1;
             lbls[j].fwd_span_idx = nspans;
@@ -1877,7 +2179,9 @@ static void astir_lower_gotos(const char *body, int body_len, AStrBuf *out)
             spans[nspans].end_line = lbls[j].bwd_end;
             spans[nspans].p = 2 * lbls[j].line_idx;
             spans[nspans].q = 2 * lbls[j].bwd_end + 1;
-            spans[nspans].use_try = lbls[j].bwd_crosses_loop;
+            spans[nspans].use_try = 0;
+            spans[nspans].use_gf = 0;
+            spans[nspans].crossed_by_gf = 0;
             spans[nspans].has_outer_bc = 0;
             spans[nspans].eb_id = -1;
             lbls[j].bwd_span_idx = nspans;
@@ -1898,7 +2202,6 @@ static void astir_lower_gotos(const char *body, int body_len, AStrBuf *out)
                         if (spans[j].is_fwd) {
                             spans[j].p = spans[i].p;
                             spans[j].start_line = spans[i].start_line;
-                            spans[j].use_try = 1;
                             changed = 1;
                         } else if (!spans[i].is_fwd) {
                             spans[i].q = spans[j].q;
@@ -1938,57 +2241,42 @@ static void astir_lower_gotos(const char *body, int body_len, AStrBuf *out)
         }
     }
 
-    /* Pass 6: decide use_try bottom-up (smallest spans first) */
-    if (nspans > 0) {
-        order = tcc_malloc(nspans * sizeof(int));
-        for (i = 0; i < nspans; i++)
-            order[i] = i;
-        for (i = 0; i < nspans; i++) {
-            for (j = i + 1; j < nspans; j++) {
-                int len_i = spans[order[i]].q - spans[order[i]].p;
-                int len_j = spans[order[j]].q - spans[order[j]].p;
-                if (len_j < len_i) {
-                    int tmp = order[i];
-                    order[i] = order[j];
-                    order[j] = tmp;
-                }
+    /* Pass 6: mark flag-based loop-crossing gotos (_gf) and outer break/continue (_eb), zero try/except */
+    int any_gf = 0;
+    for (i = 0; i < ngotos; i++) {
+        int li = gotos[i].lbl_idx;
+        int si = gotos[i].is_fwd ? lbls[li].fwd_span_idx : lbls[li].bwd_span_idx;
+        int gpos = 2 * gotos[i].line_idx;
+        int needs_gf = gotos[i].crosses_loop;
+        for (j = 0; j < nspans; j++) {
+            if (j == si)
+                continue;
+            if (spans[j].p >= spans[si].p && spans[j].q <= spans[si].q &&
+                astir_blk_is_ancestor(blocks, spans[si].blk_id, spans[j].blk_id) &&
+                gpos >= spans[j].p && gpos < spans[j].q) {
+                needs_gf = 1;
+                spans[j].crossed_by_gf = 1;
             }
         }
-        for (k = 0; k < nspans; k++) {
-            int si = order[k];
-            int crosses_synth = 0;
-            for (i = 0; i < ngotos; i++) {
-                int gpos;
-                if (gotos[i].lbl_idx != spans[si].lbl_idx || gotos[i].is_fwd != spans[si].is_fwd)
-                    continue;
-                gpos = 2 * gotos[i].line_idx;
-                for (j = 0; j < nspans; j++) {
-                    if (j == si || spans[j].blk_id != spans[si].blk_id)
-                        continue;
-                    if (spans[j].p >= spans[si].p && spans[j].q <= spans[si].q) {
-                        if ((!spans[j].is_fwd || !spans[j].use_try) &&
-                            gpos >= spans[j].p && gpos < spans[j].q) {
-                            crosses_synth = 1;
-                            break;
-                        }
-                    }
-                }
-                if (crosses_synth)
-                    break;
-            }
-            if (spans[si].is_fwd) {
-                if (spans[si].has_outer_bc || crosses_synth)
-                    spans[si].use_try = 1;
-            } else {
-                if (crosses_synth)
-                    spans[si].use_try = 1;
-                if (spans[si].has_outer_bc)
-                    spans[si].eb_id = next_eb_id++;
+        if (needs_gf) {
+            int b = gotos[i].blk_id;
+            spans[si].use_gf = 1;
+            any_gf = 1;
+            while (b >= 0 && b != spans[si].blk_id) {
+                if (blocks[b].is_loop)
+                    blocks[b].crossed_by_gf = 1;
+                b = blocks[b].parent;
             }
         }
     }
+    for (i = 0; i < nspans; i++) {
+        if (spans[i].has_outer_bc)
+            spans[i].eb_id = next_eb_id++;
+    }
 
     /* Pass 7: emit lowered body */
+    if (any_gf)
+        asb_printf(out, "  SET _gf:i32 = 0\n");
     for (i = 0; i < nlines; i++) {
         const char *ls;
         int l = astir_line_trim(lines[i], lens[i], &ls);
@@ -1996,13 +2284,11 @@ static void astir_lower_gotos(const char *body, int body_len, AStrBuf *out)
         /* Step A: close forward spans ending before line i (q == 2 * i) */
         while (osp > 0 && spans[open_spans[osp - 1]].q == 2 * i) {
             int si = open_spans[--osp];
-            if (spans[si].use_try) {
-                asb_printf(out, "  EXCEPT _G_%s\n", lbls[spans[si].lbl_idx].name);
-                asb_printf(out, "  @TRY_END\n");
-            } else {
-                asb_printf(out, "  @BREAK\n");
-                asb_printf(out, "  @WHILE_END\n");
-            }
+            asb_printf(out, "  @BREAK\n");
+            asb_printf(out, "  @WHILE_END\n");
+            if (spans[si].crossed_by_gf)
+                astir_emit_gf_check(out, blocks, spans, open_spans, osp, spans[si].blk_id);
+            astir_emit_eb_check(out, spans, open_spans, osp, si);
         }
 
         /* Step B: open spans starting before line i (p == 2 * i), widest (largest q) first */
@@ -2032,23 +2318,11 @@ static void astir_lower_gotos(const char *body, int body_len, AStrBuf *out)
                 open_spans = tcc_realloc(open_spans, open_cap * sizeof(int));
             }
             open_spans[osp++] = si;
-            if (spans[si].is_fwd) {
-                if (spans[si].use_try) {
-                    asb_printf(out, "  @TRY_BEGIN\n");
-                } else {
-                    asb_printf(out, "  @WHILE_COND\n");
-                    asb_printf(out, "  COND True\n");
-                    asb_printf(out, "  @WHILE_BODY\n");
-                }
-            } else {
-                if (spans[si].eb_id >= 0)
-                    asb_printf(out, "  SET _eb_%d:i32 = 0\n", spans[si].eb_id);
-                asb_printf(out, "  @WHILE_COND\n");
-                asb_printf(out, "  COND True\n");
-                asb_printf(out, "  @WHILE_BODY\n");
-                if (spans[si].use_try)
-                    asb_printf(out, "  @TRY_BEGIN\n");
-            }
+            if (spans[si].eb_id >= 0)
+                asb_printf(out, "  SET _eb_%d:i32 = 0\n", spans[si].eb_id);
+            asb_printf(out, "  @WHILE_COND\n");
+            asb_printf(out, "  COND True\n");
+            asb_printf(out, "  @WHILE_BODY\n");
         }
 
         /* Step C: emit line i */
@@ -2058,12 +2332,11 @@ static void astir_lower_gotos(const char *body, int body_len, AStrBuf *out)
             int gi = goto_at_line[i];
             int li = gotos[gi].lbl_idx;
             int si = gotos[gi].is_fwd ? lbls[li].fwd_span_idx : lbls[li].bwd_span_idx;
-            if (spans[si].use_try) {
-                asb_printf(out, "  RAISE _G_%s\n", lbls[li].name);
-            } else if (gotos[gi].is_fwd) {
-                asb_printf(out, "  @BREAK\n");
+            if (!gotos[gi].crosses_loop && osp > 0 && open_spans[osp - 1] == si) {
+                asb_printf(out, "  %s\n", gotos[gi].is_fwd ? "@BREAK" : "@CONTINUE");
             } else {
-                asb_printf(out, "  @CONTINUE\n");
+                asb_printf(out, "  SET _gf:i32 = %d\n", si + 1);
+                asb_printf(out, "  @BREAK\n");
             }
         } else if ((l == 6 && memcmp(ls, "@BREAK", 6) == 0) ||
                    (l == 9 && memcmp(ls, "@CONTINUE", 9) == 0)) {
@@ -2071,7 +2344,7 @@ static void astir_lower_gotos(const char *body, int body_len, AStrBuf *out)
             int target_eb = -1;
             for (j = osp - 1; j >= 0; j--) {
                 int si = open_spans[j];
-                if (!spans[si].is_fwd && spans[si].eb_id >= 0) {
+                if (spans[si].eb_id >= 0) {
                     int b = line_blk[i], inner_loop = 0;
                     while (b >= 0 && b != spans[si].blk_id) {
                         if (blocks[b].is_loop) {
@@ -2096,50 +2369,23 @@ static void astir_lower_gotos(const char *body, int body_len, AStrBuf *out)
         } else {
             asb_append(out, lines[i], lens[i]);
             asb_append(out, "\n", 1);
+            if ((l == 10 && memcmp(ls, "@WHILE_END", 10) == 0) ||
+                (l == 8 && memcmp(ls, "@FOR_END", 8) == 0) ||
+                (l == 7 && memcmp(ls, "@DO_END", 7) == 0)) {
+                int b = line_blk[i];
+                if (b > 0 && blocks[b].is_loop && blocks[b].crossed_by_gf)
+                    astir_emit_gf_check(out, blocks, spans, open_spans, osp, blocks[b].parent);
+            }
         }
 
         /* Step D: close backward spans ending after line i (q == 2 * i + 1) */
         while (osp > 0 && spans[open_spans[osp - 1]].q == 2 * i + 1) {
             int si = open_spans[--osp];
-            if (spans[si].use_try) {
-                asb_printf(out, "  @BREAK\n");
-                asb_printf(out, "  EXCEPT _G_%s\n", lbls[spans[si].lbl_idx].name);
-                asb_printf(out, "  @CONTINUE\n");
-                asb_printf(out, "  @TRY_END\n");
-                asb_printf(out, "  @WHILE_END\n");
-            } else {
-                asb_printf(out, "  @BREAK\n");
-                asb_printf(out, "  @WHILE_END\n");
-            }
-            if (spans[si].eb_id >= 0) {
-                int parent_eb = -1;
-                for (j = osp - 1; j >= 0; j--) {
-                    int psi = open_spans[j];
-                    if (spans[psi].blk_id == spans[si].blk_id && !spans[psi].is_fwd && spans[psi].eb_id >= 0) {
-                        parent_eb = spans[psi].eb_id;
-                        break;
-                    }
-                }
-                if (parent_eb >= 0) {
-                    asb_printf(out, "  @IF_COND\n");
-                    asb_printf(out, "  COND i32(_eb_%d != 0)\n", spans[si].eb_id);
-                    asb_printf(out, "  @IF_THEN\n");
-                    asb_printf(out, "  SET _eb_%d:i32 = _eb_%d\n", parent_eb, spans[si].eb_id);
-                    asb_printf(out, "  @BREAK\n");
-                    asb_printf(out, "  @IF_END\n");
-                } else {
-                    asb_printf(out, "  @IF_COND\n");
-                    asb_printf(out, "  COND i32(_eb_%d == 1)\n", spans[si].eb_id);
-                    asb_printf(out, "  @IF_THEN\n");
-                    asb_printf(out, "  @BREAK\n");
-                    asb_printf(out, "  @IF_END\n");
-                    asb_printf(out, "  @IF_COND\n");
-                    asb_printf(out, "  COND i32(_eb_%d == 2)\n", spans[si].eb_id);
-                    asb_printf(out, "  @IF_THEN\n");
-                    asb_printf(out, "  @CONTINUE\n");
-                    asb_printf(out, "  @IF_END\n");
-                }
-            }
+            asb_printf(out, "  @BREAK\n");
+            asb_printf(out, "  @WHILE_END\n");
+            if (spans[si].crossed_by_gf)
+                astir_emit_gf_check(out, blocks, spans, open_spans, osp, spans[si].blk_id);
+            astir_emit_eb_check(out, spans, open_spans, osp, si);
         }
     }
 
@@ -2178,6 +2424,10 @@ ST_FUNC void gfunc_epilog(void)
     if (func_body.data && func_body.len > 0)
         astir_lower_gotos(func_body.data, func_body.len, &mod_out);
     asb_printf(&mod_out, "}\n\n");
+    if (sw_pytop_out.len > 0) {
+        asb_append(&mod_out, sw_pytop_out.data, sw_pytop_out.len);
+        asb_reset(&sw_pytop_out);
+    }
     cur_func_name[0] = '\0';
     astir_last_dbg_file[0] = '\0';
     astir_last_dbg_line = -1;
@@ -3334,7 +3584,7 @@ static void astir_materialize_to_pycode(TCCState *s1)
                     /* If inside a FOR loop, emit step before continue */
                     int fi;
                     for (fi = sp - 1; fi >= 0; fi--) {
-                        if (stk[fi].kind == 2 || stk[fi].kind == 3) {
+                        if (stk[fi].kind == 2 || stk[fi].kind == 3 || stk[fi].kind == 4) {
                             if (stk[fi].kind == 3 && stk[fi].step.data && stk[fi].step.len > 0) {
                                 const char *sp_p = stk[fi].step.data;
                                 while (*sp_p) {
