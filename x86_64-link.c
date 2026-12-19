@@ -246,12 +246,10 @@ ST_FUNC void relocate(TCCState *s1, ElfW_Rel *rel, int type, unsigned char *ptr,
                     break;
                 }
             }
-            goto plt32pc32;
+            /* fallthrough (was: goto plt32pc32) */
 
         case R_X86_64_PLT32:
-            /* fallthrough: val already holds the PLT slot address */
-
-        plt32pc32:
+            /* val already holds the PLT slot address */
         {
             long long diff;
             diff = (long long)val - addr;
