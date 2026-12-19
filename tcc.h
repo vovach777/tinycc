@@ -462,7 +462,7 @@ typedef int nwchar_t;
 typedef struct CString {
     int size; /* size in bytes */
     int size_allocated;
-    char *data; /* nwchar_t* in cases */
+    union { char *data; nwchar_t *wdata; }; /* wdata: wide string view */
 } CString;
 
 /* type definition */
@@ -570,10 +570,26 @@ typedef struct Sym {
     };
 } Sym;
 
+/* .gnu.version_r: Verneed and Vernaux records are both 16 bytes */
+union vn_rec { ElfW(Verneed) vn; ElfW(Vernaux) vna; };
+struct Stab_Sym;
+struct tcc_a8;
+
 /* section definition */
 typedef struct Section {
     unsigned long data_offset; /* current data offset */
-    unsigned char *data;       /* section data */
+    union { /* one buffer, typed views: each view's alignment is part of its type */
+        unsigned char *data;       /* section data */
+        struct tcc_a8 *data_a8;    /* buffer base: from tcc_realloc, max-aligned */
+        ElfW(Sym) *data_sym;       /* .symtab, .dynsym */
+        ElfW_Rel *data_rel;        /* .rel(a).* */
+        Elf32_Word *data_w32;      /* .hash, .gnu.hash words */
+        ElfW(Half) *data_half;     /* .gnu.version */
+        ElfW(Dyn) *data_dyn;       /* .dynamic */
+        addr_t *data_addr;         /* bounds, got */
+        union vn_rec *data_vn;     /* .gnu.version_r */
+        struct Stab_Sym *data_stab;/* .stab */
+    };
     unsigned long data_allocated; /* used for realloc() handling */
     TCCState *s1;
     int sh_name;             /* elf section name (only used during output) */
@@ -1247,11 +1263,36 @@ ST_FUNC char *pstrncpy(char *out, size_t buf_size, const char *s, size_t num);
 PUB_FUNC char *tcc_basename(const char *name);
 PUB_FUNC char *tcc_fileextension (const char *name);
 
+/* typed record views on section data: index arithmetic carries alignment */
+#define sec_nrec(sec, T) ((sec)->data_offset / sizeof(T))
+#define sec_add_recs(sec, view, n) \
+    (section_ptr_add(sec, (n) * sizeof *(sec)->view), (sec)->view + (sec)->data_offset / sizeof *(sec)->view - (n))
+#define sec_add_rec(sec, view) \
+    (section_ptr_add(sec, sizeof *(sec)->view), (sec)->view + (sec)->data_offset / sizeof *(sec)->view - 1)
 /* all allocations - even MEM_DEBUG - use these */
 PUB_FUNC void tcc_free(void *ptr);
-PUB_FUNC void *tcc_malloc(unsigned long size);
-PUB_FUNC void *tcc_mallocz(unsigned long size);
-PUB_FUNC void *tcc_realloc(void *ptr, unsigned long size);
+/* alignment hint where it follows from program logic the compiler cannot infer
+   (no run-time check); only astir/pccir-tcc track pointer alignment */
+#if defined(__ASTIR__) || defined(__PCCIR__)
+# define TCC_HINT_ALIGNED(p, n) __builtin_assume_aligned(p, n)
+#else
+# define TCC_HINT_ALIGNED(p, n) (p)
+#endif
+/* alignment of data from outside (file contents): checked at run time by astir/pccir-tcc */
+#if defined(__ASTIR__) || defined(__PCCIR__)
+# define TCC_CHECK_ALIGNED(p, n) __builtin_require_aligned(p, n)
+#else
+# define TCC_CHECK_ALIGNED(p, n) (p)
+#endif
+typedef struct tcc_a8 { long long _a8; } tcc_a8; /* carrier: pointer with A=8 */
+PUB_FUNC tcc_a8 *tcc_malloc(unsigned long size);
+PUB_FUNC tcc_a8 *tcc_mallocz(unsigned long size);
+PUB_FUNC tcc_a8 *tcc_realloc(void *ptr, unsigned long size);
+#ifndef MEM_DEBUG
+#define tcc_malloc(s) ((void *)tcc_malloc(s))
+#define tcc_mallocz(s) ((void *)tcc_mallocz(s))
+#define tcc_realloc(p,s) ((void *)tcc_realloc(p,s))
+#endif
 PUB_FUNC char *tcc_strdup(const char *str);
 
 #ifdef MEM_DEBUG
@@ -1564,13 +1605,14 @@ ST_FUNC Sym *gfunc_set_param(Sym *s, int c, int byref);
 
 #define ARMAG  "!<arch>\n"    /* For COFF and a.out archives */
 
-typedef struct {
+typedef struct Stab_Sym {
     unsigned int n_strx;         /* index into string table of name */
     unsigned char n_type;         /* type of symbol */
     unsigned char n_other;        /* misc info (usually empty) */
     unsigned short n_desc;        /* description field */
     unsigned int n_value;        /* value of symbol */
 } Stab_Sym;
+#define STAB_SYM_DEFINED
 
 ST_FUNC void tccelf_new(TCCState *s);
 ST_FUNC void tccelf_delete(TCCState *s);
@@ -1597,7 +1639,8 @@ ST_FUNC void relocate_syms(TCCState *s1, Section *symtab, int do_resolve);
 ST_FUNC void relocate_sections(TCCState *s1);
 
 ST_FUNC ssize_t full_read(int fd, void *buf, size_t count);
-ST_FUNC void *load_data(int fd, unsigned long file_offset, unsigned long size);
+ST_FUNC tcc_a8 *load_data(int fd, unsigned long file_offset, unsigned long size);
+#define load_data(fd, ofs, size) ((void *)load_data(fd, ofs, size))
 ST_FUNC int tcc_object_type(int fd, ElfW(Ehdr) *h);
 ST_FUNC int tcc_load_object_file(TCCState *s1, int fd, unsigned long file_offset);
 ST_FUNC int tcc_load_archive(TCCState *s1, int fd, int alacarte);
@@ -1612,8 +1655,8 @@ ST_FUNC int set_global_sym(TCCState *s1, const char *name, Section *sec, addr_t 
 /* Browse each elem of type <type> in section <sec> starting at elem <startoff>
    using variable <elem> */
 #define for_each_elem(sec, startoff, elem, type) \
-    for (elem = (type *) sec->data + startoff; \
-         elem < (type *) (sec->data + sec->data_offset); elem++)
+    for (elem = (type *) sec->data_a8 + startoff; \
+         elem < (type *) sec->data_a8 + sec_nrec(sec, type); elem++)
 
 #ifndef ELF_OBJ_ONLY
 ST_FUNC int tcc_load_dll(TCCState *s1, int fd, const char *filename, int level);

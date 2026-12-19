@@ -462,7 +462,7 @@ ST_FUNC ElfSym *elfsym(Sym *s)
 {
   if (!s || !s->c)
     return NULL;
-  return &((ElfSym *)symtab_section->data)[s->c];
+  return &(symtab_section->data_sym)[s->c];
 }
 
 /* apply storage attributes to Elf symbol */
@@ -1633,7 +1633,7 @@ static void gen_bounded_ptr_add(void)
     if (nocode_wanted)
         return;
     /* relocation offset of the bounding function call point */
-    vtop->c.i = (cur_text_section->reloc->data_offset - sizeof(ElfW_Rel));
+    vtop->c.i = sec_nrec(cur_text_section->reloc, ElfW_Rel) - 1; /* record index */
 }
 
 /* patch pointer addition in vtop so that pointer dereferencing is
@@ -1665,7 +1665,7 @@ static void gen_bounded_ptr_deref(void)
         put_extern_sym(sym, NULL, 0, 0);
     /* patch relocation */
     /* XXX: find a better solution ? */
-    rel = (ElfW_Rel *)(cur_text_section->reloc->data + vtop->c.i);
+    rel = cur_text_section->reloc->data_rel + vtop->c.i;
     rel->r_info = ELFW(R_INFO)(sym->c, ELFW(R_TYPE)(rel->r_info));
 }
 
@@ -1743,8 +1743,7 @@ static void add_local_bounds(Sym *s, Sym *e)
             || s->a.addrtaken) {
             /* add local bound info */
             int align, size = type_size(&s->type, &align);
-            addr_t *bounds_ptr = section_ptr_add(lbounds_section,
-                                                 2 * sizeof(addr_t));
+            addr_t *bounds_ptr = sec_add_recs(lbounds_section, data_addr, 2);
             bounds_ptr[0] = s->c;
             bounds_ptr[1] = size;
         }
@@ -2395,6 +2394,19 @@ static void gen_opic(int op)
     uint64_t l2 = c2 ? value64(v2->c.i, v2->type.t) : 0;
     int shm = (t1 == VT_LLONG) ? 63 : 31;
     int r;
+/* was: label 'general_case' inside the last else-branch */
+#define TAIL_general_case do { \
+                /* call low level op generator */ \
+                if (t1 == VT_LLONG || t2 == VT_LLONG || \
+                    (PTR_SIZE == 8 && (t1 == VT_PTR || t2 == VT_PTR))) \
+                    gen_opl(op); \
+                else \
+                    gen_opi(op); \
+            } while (0)
+#define TAIL_nonconst do { \
+            if (vtop->r == VT_CONST) \
+                vtop->r |= VT_NONCONST; /* is const, but only by optimization */ \
+        } while (0)
 
     if (c1 && c2) {
         switch(op) {
@@ -2414,7 +2426,9 @@ static void gen_opic(int op)
             if (l2 == 0) {
                 if (CONST_WANTED && !NOEVAL_WANTED)
                     tcc_error("division by zero in constant");
-                goto general_case;
+                TAIL_general_case;
+                TAIL_nonconst;
+                return;
             }
             switch(op) {
             default: l1 = gen_opic_sdiv(l1, l2); break;
@@ -2443,7 +2457,9 @@ static void gen_opic(int op)
         case TOK_LAND: l1 = l1 && l2; break;
         case TOK_LOR: l1 = l1 || l2; break;
         default:
-            goto general_case;
+            TAIL_general_case;
+            TAIL_nonconst;
+            return;
         }
         v1->c.i = value64(l1, v1->type.t);
         v1->r |= v2->r & VT_NONCONST;
@@ -2487,21 +2503,22 @@ static void gen_opic(int op)
                 if (op == TOK_UMOD) {
                     vtop->c.i = l2 - 1;
                     op = '&';
-                    goto general_case;
+                    /* was: goto general_case */
+                } else {
+                    while (l2) {
+                        l2 >>= 1;
+                        n++;
+                    }
+                    vtop->c.i = n;
+                    if (op == '*')
+                        op = TOK_SHL;
+                    else if (op == TOK_PDIV)
+                        op = TOK_SAR;
+                    else
+                        op = TOK_SHR;
                 }
-                while (l2) {
-                    l2 >>= 1;
-                    n++;
-                }
-                vtop->c.i = n;
-                if (op == '*')
-                    op = TOK_SHL;
-                else if (op == TOK_PDIV)
-                    op = TOK_SAR;
-                else
-                    op = TOK_SHR;
             }
-            goto general_case;
+            TAIL_general_case;
         } else if (c2 && (op == '+' || op == '-') &&
                    (r = vtop[-1].r & (VT_VALMASK | VT_LVAL | VT_SYM),
                     r == (VT_CONST | VT_SYM) || r == VT_LOCAL)) {
@@ -2511,22 +2528,19 @@ static void gen_opic(int op)
 	    l2 += vtop[-1].c.i;
 	    /* The backends can't always deal with addends to symbols
 	       larger than +-1<<31.  Don't construct such.  */
-	    if ((int)l2 != l2)
-	        goto general_case;
-            vtop--;
-            vtop->c.i = l2;
+	    if ((int)l2 != l2) {
+	        TAIL_general_case;
+	    } else {
+                vtop--;
+                vtop->c.i = l2;
+            }
         } else {
-        general_case:
-                /* call low level op generator */
-                if (t1 == VT_LLONG || t2 == VT_LLONG ||
-                    (PTR_SIZE == 8 && (t1 == VT_PTR || t2 == VT_PTR)))
-                    gen_opl(op);
-                else
-                    gen_opi(op);
+            TAIL_general_case;
         }
-        if (vtop->r == VT_CONST)
-            vtop->r |= VT_NONCONST; /* is const, but only by optimization */
+        TAIL_nonconst;
     }
+#undef TAIL_general_case
+#undef TAIL_nonconst
 }
 
 #if defined TCC_TARGET_X86_64 || defined TCC_TARGET_I386 || defined TCC_TARGET_ARM64
@@ -2581,6 +2595,14 @@ static void gen_opif(int op)
 #endif
     long double f1, f2;
 
+/* was: label 'general_case' inside the else-branch */
+#define TAIL_general_case do { \
+        if (op == TOK_NEG) { \
+            gen_negf(op); \
+        } else { \
+            gen_opf(op); \
+        } \
+    } while (0)
     v1 = vtop - 1;
     v2 = vtop;
     if (op == TOK_NEG)
@@ -2604,7 +2626,7 @@ static void gen_opif(int op)
         /* NOTE: we only do constant propagation if finite number (not
            NaN or infinity) (ANSI spec) */
         if (!(ieee_finite(f1) || !ieee_finite(f2)) && !CONST_WANTED)
-            goto general_case;
+            { TAIL_general_case; return; }
         switch(op) {
         case '+': f1 += f2; break;
         case '-': f1 -= f2; break;
@@ -2615,7 +2637,7 @@ static void gen_opif(int op)
 		/* If not in initializer we need to potentially generate
 		   FP exceptions at runtime, otherwise we want to fold.  */
                 if (!CONST_WANTED)
-                    goto general_case;
+                    { TAIL_general_case; return; }
                 /* the run-time result of 0.0/0.0 on x87, also of other compilers
                    when used to compile the f1 /= f2 below, would be -nan */
                 x1.f = f1, x2.f = f2;
@@ -2654,7 +2676,7 @@ static void gen_opif(int op)
             i = f1 > f2;
 	    goto make_int;
         default:
-            goto general_case;
+            { TAIL_general_case; return; }
         }
         vtop--;
     unary_result:
@@ -2667,13 +2689,9 @@ static void gen_opif(int op)
             v1->c.ld = f1;
         }
     } else {
-    general_case:
-        if (op == TOK_NEG) {
-            gen_negf(op);
-        } else {
-            gen_opf(op);
-        }
+        TAIL_general_case;
     }
+#undef TAIL_general_case
 }
 
 /* print a type. If 'varstr' is not NULL, then the variable is also
@@ -3328,6 +3346,7 @@ ST_FUNC void gen_op(int op)
     int t1, t2, bt1, bt2, t;
     CType type1, combtype;
     int op_class = op;
+#define TAIL_op_err tcc_error("invalid operand types for binary operation")
 
     if (op == TOK_SHR || op == TOK_SAR || op == TOK_SHL)
         op_class = SHIFT_OP;
@@ -3353,18 +3372,17 @@ redo:
 	}
 	goto redo;
     } else if (!combine_types(&combtype, vtop - 1, vtop, op_class)) {
-op_err:
-        tcc_error("invalid operand types for binary operation");
-    } else if (bt1 == VT_PTR || bt2 == VT_PTR) {
+        TAIL_op_err;
+    } else if ((bt1 == VT_PTR || bt2 == VT_PTR)
+               /* relational op on pointers: handled as std_op below
+                  (was: goto std_op into the else-branch) */
+               && op_class != CMP_OP) {
         /* at least one operand is a pointer */
-        /* relational op: must be both pointers */
         int align;
-        if (op_class == CMP_OP)
-            goto std_op;
         /* if both pointers, then it must be the '-' op */
         if (bt1 == VT_PTR && bt2 == VT_PTR) {
             if (op != '-')
-                goto op_err;
+                TAIL_op_err;
             vpush_type_size(pointed_type(&vtop[-1].type), &align);
             vtop->type.t &= ~VT_UNSIGNED;
             vrott(3);
@@ -3376,7 +3394,7 @@ op_err:
             int ptr_unal;
             /* exactly one pointer : must be '+' or '-'. */
             if (op != '-' && op != '+')
-                goto op_err;
+                TAIL_op_err;
             /* Put pointer as first operand */
             if (bt2 == VT_PTR) {
                 vswap();
@@ -3444,9 +3462,8 @@ op_err:
         if (is_float(combtype.t)
             && op != '+' && op != '-' && op != '*' && op != '/'
             && op_class != CMP_OP) {
-            goto op_err;
+            TAIL_op_err;
         }
-    std_op:
         t = t2 = combtype.t;
         /* special case for shifts and long long: we keep the shift as
            an integer */
@@ -3601,12 +3618,11 @@ again:
             goto done;
         }
         if (sbt_bt == VT_VOID) {
-error:
             cast_error(&vtop->type, type);
         }
 
         if (df && !sf && !is_integer_btype(sbt_bt))
-            goto error;
+            cast_error(&vtop->type, type); /* was: goto error (noreturn tail) */
         c = (vtop->r & (VT_VALMASK | VT_LVAL | VT_SYM)) == VT_CONST;
         if (c) {
             /* constant case: we can do it now */
@@ -3707,7 +3723,7 @@ error:
         ds = btype_size(dbt_bt);
         ss = btype_size(sbt_bt);
         if (ds == 0 || ss == 0)
-            goto error;
+            cast_error(&vtop->type, type); /* was: goto error (noreturn tail) */
 
 #if defined(TCC_TARGET_PCCIR) || defined(TCC_TARGET_ASTIR)
         if (dbt_bt == VT_PTR || sbt_bt == VT_PTR) {
@@ -4031,7 +4047,7 @@ static void verify_assign_cast(CType *dt)
         else if (sbt == VT_FUNC)
             type2 = st; /* a function is implicitly a function pointer */
         else
-            goto error;
+            cast_error(st, dt); /* was: goto error (noreturn tail) */
         if (sbt == VT_PTR && (type1->t & VT_BTYPE) != VT_FUNC) {
             int da = ptr_provenance_align(dt);
             int sa = ptr_provenance_align(st);
@@ -4090,13 +4106,12 @@ static void verify_assign_cast(CType *dt)
     case VT_DOUBLE:
     case VT_LDOUBLE:
         if (sbt == VT_PTR || sbt == VT_FUNC)
-            goto error;
+            cast_error(st, dt); /* was: goto error (noreturn tail) */
         /* XXX: more tests */
         break;
     case VT_STRUCT:
     case_VT_STRUCT:
         if (!is_compatible_unqualified_types(dt, st)) {
-    error:
             cast_error(st, dt);
         }
         break;
@@ -4690,18 +4705,22 @@ static void struct_layout(CType *type, AttributeDef *ad)
                    - an individual alignment was given
                    - it would overflow its base type container and
                      there is no packing */
+                /* was: label 'new_field' inside the first branch */
+#define TAIL_new_field do { \
+		    c = (c + ((bit_pos + 7) >> 3) + align - 1) & -align; \
+		    bit_pos = 0; \
+                } while (0)
                 if (bit_size == 0) {
-            new_field:
-		    c = (c + ((bit_pos + 7) >> 3) + align - 1) & -align;
-		    bit_pos = 0;
+                    TAIL_new_field;
                 } else if (f->a.aligned) {
-                    goto new_field;
+                    TAIL_new_field;
                 } else if (!packed) {
                     int a8 = align * 8;
 	            int ofs = ((c * 8 + bit_pos) % a8 + bit_size + a8 - 1) / a8;
                     if (ofs > size / align)
-                        goto new_field;
+                        TAIL_new_field;
                 }
+#undef TAIL_new_field
 
                 /* in pcc mode, long long bitfields have type int if they fit */
                 if (size == 8 && bit_size <= 32)
@@ -5205,13 +5224,13 @@ static int parse_btype(CType *type, AttributeDef *ad, int ignore_label)
         basic_type1:
             if (u == VT_SHORT || u == VT_LONG) {
                 if (st != -1 || (bt != -1 && bt != VT_INT))
-                    tmbt: tcc_error("too many basic types");
+                    tcc_error("too many basic types");
                 st = u;
             } else {
                 if (bt != -1 || (st != -1 && u != VT_INT))
-                    goto tmbt;
+                    tcc_error("too many basic types"); /* was: goto tmbt */
                 if ((t & VT_DEFSIGN) && (u == VT_VOID || u > VT_LLONG))
-                    goto tmbt;
+                    tcc_error("too many basic types"); /* was: goto tmbt */
                 bt = u;
             }
             if (u != VT_INT) {
@@ -5613,6 +5632,20 @@ static int post_type(CType *type, AttributeDef *ad, int storage, int td)
     } else if (tok == '[') {
 	int saved_nocode_wanted = nocode_wanted;
         int array_qualifiers = 0;
+/* was: label 'check' inside the else-branch, entered from the while loop
+   (followed there by 'break', which reaches the same skip(']')) */
+#define TAIL_check do { \
+            if ((vtop->r & (VT_VALMASK | VT_LVAL | VT_SYM)) == VT_CONST) { \
+                n = vtop->c.i; \
+                if (n < 0) \
+                    tcc_error("invalid array size"); \
+            } else { \
+                if (!is_integer_btype(vtop->type.t & VT_BTYPE)) \
+                    tcc_error("size of variable length array should be an integer"); \
+                n = 0; \
+                t1 = VT_VLA; \
+            } \
+        } while (0)
         /* array definition */
         next();
         n = -1;
@@ -5654,7 +5687,7 @@ static int post_type(CType *type, AttributeDef *ad, int storage, int td)
 	        gexpr();
 		end_macro();
 		next();
-		goto check;
+		TAIL_check;
             }
             break;
 
@@ -5669,17 +5702,7 @@ static int post_type(CType *type, AttributeDef *ad, int storage, int td)
 		nocode_wanted = 0;
 		gexpr();
 	    }
-check:
-            if ((vtop->r & (VT_VALMASK | VT_LVAL | VT_SYM)) == VT_CONST) {
-                n = vtop->c.i;
-                if (n < 0)
-                    tcc_error("invalid array size");
-            } else {
-                if (!is_integer_btype(vtop->type.t & VT_BTYPE))
-                    tcc_error("size of variable length array should be an integer");
-                n = 0;
-                t1 = VT_VLA;
-            }
+            TAIL_check;
         }
         skip(']');
         /* parse next post type */
@@ -5739,6 +5762,11 @@ check:
     return 1;
 }
 
+#define TAIL_abstract do { \
+	if (!(td & TYPE_ABSTRACT)) \
+	  expect("identifier"); \
+	*v = 0; \
+    } while (0)
 /* Parse a type declarator (except basic type), and return the type
    in 'type'. 'td' is a bitmask indicating which kind of type decl is
    expected. 'type' should contain the basic type. 'ad' is the
@@ -5805,18 +5833,17 @@ static CType *type_decl(CType *type, AttributeDef *ad, int *v, int td)
 	    parse_attribute(ad);
 	    post = type_decl(type, ad, v, td);
 	    skip(')');
-	} else
-	  goto abstract;
+	} else {
+	  TAIL_abstract; /* was: goto abstract */
+	}
     } else if (tok >= TOK_IDENT && (td & TYPE_DIRECT)) {
 	/* type identifier */
 	*v = tok;
 	next();
     } else {
-  abstract:
-	if (!(td & TYPE_ABSTRACT))
-	  expect("identifier");
-	*v = 0;
+	TAIL_abstract;
     }
+#undef TAIL_abstract
     post_type(post, ad, post != ret ? 0 : storage,
               td & ~(TYPE_DIRECT|TYPE_ABSTRACT));
     parse_attribute(ad);
@@ -6911,9 +6938,8 @@ special_math_val:
                 if ((vtop->type.t & (VT_BTYPE | VT_ARRAY)) == VT_PTR) {
                     vtop->type = *pointed_type(&vtop->type);
                     if ((vtop->type.t & VT_BTYPE) != VT_FUNC)
-                        goto error_func;
+                        expect("function pointer"); /* was: goto error_func */
                 } else {
-                error_func:
                     expect("function pointer");
                 }
             } else {
@@ -7991,13 +8017,49 @@ static void block(int flags)
     int a, b, c, d, e, t;
     struct scope o;
     Sym *s;
+/* was: label 'expr' inside the last else-branch */
+#define TAIL_expr do { \
+                if (flags & STMT_EXPR) { \
+                    vpop(); \
+                    gexpr(); \
+                } else { \
+                    gexpr(); \
+                    vpop(); \
+                } \
+                skip(';'); \
+            } while (0)
+#define TAIL_block_end do { \
+    if (debug_modes) \
+        tcc_tcov_check_line (tcc_state, 0), tcc_tcov_block_end (tcc_state, 0); \
+    } while (0)
+/* was: label 'block_after_label' inside the label-statement branch */
+#define TAIL_block_after_label do { \
+            /* Accept attributes after labels (e.g. 'unused') */ \
+            parse_attribute(NULL); \
+ \
+            if (debug_modes) \
+                tcc_tcov_reset_ind(tcc_state); \
+            vla_restore(cur_scope->vla.loc); \
+ \
+            if (tok != '}') { \
+                if (0 == (flags & STMT_COMPOUND)) \
+                    goto again; \
+                /* C23: insert implicit null-statement whithin compound statement */ \
+            } else { \
+                /* we accept this, but it is a mistake */ \
+                tcc_warning_c(warn_all)("deprecated use of label at end of compound statement"); \
+            } \
+        } while (0)
 
 again:
     t = tok;
     /* If the token carries a value, next() might destroy it. Only with
        invalid code such as f(){"123"4;} */
-    if (TOK_HAS_VALUE(t))
-        goto expr;
+    if (TOK_HAS_VALUE(t)) {
+        TAIL_expr; /* was: goto expr */
+        TAIL_block_end;
+        return;
+    }
     next();
 
     if (debug_modes)
@@ -8253,7 +8315,7 @@ again:
 #endif
         cr->line = file->line_num;
         skip(':');
-        goto block_after_label;
+        TAIL_block_after_label;
 
     } else if (t == TOK_DEFAULT) {
         if (!cur_switch)
@@ -8265,7 +8327,7 @@ again:
         astir_switch_default();
 #endif
         skip(':');
-        goto block_after_label;
+        TAIL_block_after_label;
 
     } else if (t == TOK_GOTO) {
         vla_restore(cur_scope->vla.locorig);
@@ -8336,41 +8398,20 @@ again:
             s->jind = gind();
             s->cleanupstate = cur_scope->cl.s;
 
-    block_after_label:
-            /* Accept attributes after labels (e.g. 'unused') */
-            parse_attribute(NULL);
-
-            if (debug_modes)
-                tcc_tcov_reset_ind(tcc_state);
-            vla_restore(cur_scope->vla.loc);
-
-            if (tok != '}') {
-                if (0 == (flags & STMT_COMPOUND))
-                    goto again;
-                /* C23: insert implicit null-statement whithin compound statement */
-            } else {
-                /* we accept this, but it is a mistake */
-                tcc_warning_c(warn_all)("deprecated use of label at end of compound statement");
-            }
+            TAIL_block_after_label;
         } else {
             /* expression case */
             if (t != ';') {
                 unget_tok(t);
-    expr:
-                if (flags & STMT_EXPR) {
-                    vpop();
-                    gexpr();
-                } else {
-                    gexpr();
-                    vpop();
-                }
-                skip(';');
+                TAIL_expr;
             }
         }
     }
 
-    if (debug_modes)
-        tcc_tcov_check_line (tcc_state, 0), tcc_tcov_block_end (tcc_state, 0);
+    TAIL_block_end;
+#undef TAIL_expr
+#undef TAIL_block_end
+#undef TAIL_block_after_label
 }
 
 /* This skips over a stream of tokens containing balanced {} and ()
@@ -8487,8 +8528,8 @@ static void decl_design_delrels(Section *sec, int c, int size)
     ElfW_Rel *rel, *rel2, *rel_end;
     if (!sec || !sec->reloc)
         return;
-    rel = rel2 = (ElfW_Rel*)sec->reloc->data;
-    rel_end = (ElfW_Rel*)(sec->reloc->data + sec->reloc->data_offset);
+    rel = rel2 = sec->reloc->data_rel;
+    rel_end = sec->reloc->data_rel + sec_nrec(sec->reloc, ElfW_Rel);
     while (rel < rel_end) {
         if (rel->r_offset >= c && rel->r_offset < c + size) {
             sec->reloc->data_offset -= sizeof *rel;
@@ -8522,23 +8563,49 @@ static int decl_designator(init_params *p, CType *type, unsigned long c,
     Sym *s, *f;
     int index, index_last, align, l, nb_elems, elem_size, chain = 0;
     unsigned long corig = c;
+    int gnu_field = 0; /* was: goto struct_field into the loop body */
+/* was: label 'no_designator' inside the else-branch below */
+#define TAIL_no_designator do { \
+        if (type->t & VT_ARRAY) { \
+	    index = (*cur_field)->c; \
+            s = type->ref; \
+            decl_design_flex(p, s, index); \
+            if (index >= s->c) \
+                tcc_error("too many initializers"); \
+            type = pointed_type(type); \
+            elem_size = type_size(type, &align); \
+            c += index * elem_size; \
+        } else { \
+            f = *cur_field; \
+	    /* Skip bitfield padding. Also with size 32 and 64. */ \
+	    while (f && (f->v & SYM_FIRST_ANOM) && \
+		   is_integer_btype(f->type.t & VT_BTYPE)) \
+	        *cur_field = f = f->next; \
+            if (!f) \
+                tcc_error("too many initializers"); \
+	    type = &f->type; \
+            c += f->c; \
+        } \
+    } while (0)
 
     elem_size = 0;
     nb_elems = 1;
 
-    if (flags & DIF_HAVE_ELEM)
-        goto no_designator;
+    if (flags & DIF_HAVE_ELEM) {
+        TAIL_no_designator; /* was: goto no_designator */
+    } else {
 
     if (gnu_ext && tok >= TOK_UIDENT) {
         l = tok, next();
         if (tok == ':')
-            goto struct_field;
-        unget_tok(l);
+            gnu_field = 1;
+        else
+            unget_tok(l);
     }
 
     /* NOTE: we only support ranges for last designator */
-    while (nb_elems == 1 && (tok == '[' || tok == '.')) {
-        if (tok == '[') {
+    while (gnu_field || (nb_elems == 1 && (tok == '[' || tok == '.'))) {
+        if (!gnu_field && tok == '[') {
             if (!(type->t & VT_ARRAY))
                 expect("array type");
             next();
@@ -8560,9 +8627,11 @@ static int decl_designator(init_params *p, CType *type, unsigned long c,
             nb_elems = index_last - index + 1;
         } else {
             int cumofs;
-            next();
-            l = tok;
-        struct_field:
+            if (!gnu_field) {
+                next();
+                l = tok;
+            }
+            gnu_field = 0;
             next();
 	    f = find_field(type, l, &cumofs);
             if (cur_field)
@@ -8594,28 +8663,10 @@ static int decl_designator(init_params *p, CType *type, unsigned long c,
 	    expect("=");
         }
     } else {
-    no_designator:
-        if (type->t & VT_ARRAY) {
-	    index = (*cur_field)->c;
-            s = type->ref;
-            decl_design_flex(p, s, index);
-            if (index >= s->c)
-                tcc_error("too many initializers");
-            type = pointed_type(type);
-            elem_size = type_size(type, &align);
-            c += index * elem_size;
-        } else {
-            f = *cur_field;
-	    /* Skip bitfield padding. Also with size 32 and 64. */
-	    while (f && (f->v & SYM_FIRST_ANOM) &&
-		   is_integer_btype(f->type.t & VT_BTYPE))
-	        *cur_field = f = f->next;
-            if (!f)
-                tcc_error("too many initializers");
-	    type = &f->type;
-            c += f->c;
-        }
+        TAIL_no_designator;
     }
+    } /* end of !DIF_HAVE_ELEM */
+#undef TAIL_no_designator
 
     if (!elem_size) /* for structs */
         elem_size = type_size(type, &align);
@@ -8779,10 +8830,10 @@ static void init_putv(init_params *p, CType *type, unsigned long c)
 		   includes relocations.  Use the fact that relocs are
 		   created it order, so look from the end of relocs
 		   until we hit one before the copied region.  */
-                unsigned long relofs = ssec->reloc->data_offset;
-		while (relofs >= sizeof(*rel)) {
-                    relofs -= sizeof(*rel);
-                    rel = (ElfW_Rel*)(ssec->reloc->data + relofs);
+                unsigned long ri = sec_nrec(ssec->reloc, ElfW_Rel);
+		while (ri > 0) {
+                    ri--;
+                    rel = ssec->reloc->data_rel + ri;
 		    if (rel->r_offset >= esym->st_value + size)
 		      continue;
 		    if (rel->r_offset < esym->st_value)
@@ -8881,6 +8932,84 @@ static void init_putv(init_params *p, CType *type, unsigned long c)
    size only evaluation is wanted (only for arrays). */
 static void decl_initializer(init_params *p, CType *type, unsigned long c, int flags)
 {
+/* was: labels 'do_init_array'/'do_init_list' inside the array else-branch */
+#define TAIL_init_list do { \
+            /* zero memory once in advance */ \
+            if (!(flags & (DIF_CLEAR | DIF_SIZE_ONLY | DIF_DIRTY))) { \
+                init_putz(p, c, n*size1); \
+                flags |= DIF_CLEAR; \
+            } \
+ \
+	    len = 0; \
+            /* GNU extension: if the initializer is empty for a flex array, \
+               it's size is zero.  We won't enter the loop, so set the size \
+               now.  */ \
+            decl_design_flex(p, s, len - 1); \
+	    while (tok != '}' || (flags & DIF_HAVE_ELEM)) { \
+		len = decl_designator(p, type, c, &f, flags, len); \
+		flags &= ~DIF_HAVE_ELEM; \
+		if (type->t & VT_ARRAY) { \
+		    ++indexsym.c; \
+		    /* special test for multi dimensional arrays (may not \
+		       be strictly correct if designators are used at the \
+		       same time) */ \
+		    if (no_oblock && len >= n*size1) \
+		        break; \
+		} else { \
+		    if (s->type.t == VT_UNION) \
+		        f = NULL; \
+		    else \
+		        f = f->next; \
+		    if (no_oblock && f == NULL) \
+		        break; \
+		} \
+ \
+		if (tok == '}') \
+		    break; \
+		skip(','); \
+		if (no_oblock && (tok == '[' || tok == '.')) { \
+		    /* designator for an enclosing container */ \
+		    unget_tok(','); \
+		    break; \
+		} \
+	    } \
+ \
+    } while (0)
+/* was: label 'one_elem' on the last if/else of the chain */
+#define TAIL_one_elem do { \
+if ((flags & DIF_SIZE_ONLY)) { \
+	/* If we supported only ISO C we wouldn't have to accept calling \
+	   this on anything than an array if DIF_SIZE_ONLY (and even then \
+	   only on the outermost level, so no recursion would be needed), \
+	   because initializing a flex array member isn't supported. \
+	   But GNU C supports it, so we need to recurse even into \
+	   subfields of structs and arrays when DIF_SIZE_ONLY is set.  */ \
+        /* just skip expression */ \
+        if (flags & DIF_HAVE_ELEM) \
+            vpop(); \
+        else \
+            skip_or_save_block(NULL); \
+ \
+    } else { \
+	if (!(flags & DIF_HAVE_ELEM)) { \
+	    /* This should happen only when we haven't parsed \
+	       the init element above for fear of committing a \
+	       string constant to memory too early.  */ \
+	    if (tok != TOK_STR && tok != TOK_LSTR) \
+	      expect("string constant"); \
+	    parse_init_elem(!p->sec ? EXPR_ANY : EXPR_CONST); \
+	} \
+        if (!p->sec && (flags & DIF_CLEAR) /* container was already zero'd */ \
+            && (vtop->r & (VT_VALMASK | VT_LVAL | VT_SYM)) == VT_CONST \
+            && vtop->c.i == 0 \
+            && btype_size(type->t & VT_BTYPE) /* not for fp constants */ \
+            ) \
+            vpop(); \
+        else \
+            init_putv(p, type, c); \
+    } \
+    } while (0)
+    int do_list = 1;
     int len, n, no_oblock, i;
     int size1, align1;
     Sym *s, *f;
@@ -8954,9 +9083,9 @@ static void decl_initializer(init_params *p, CType *type, unsigned long c, int f
                 unget_tok(size1 == 1 ? TOK_STR : TOK_LSTR);
                 tokc.str.size = initstr.size;
                 tokc.str.data = initstr.data;
-                goto do_init_array;
-            }
-
+                /* was: goto do_init_array (do_list stays 1) */
+            } else {
+            do_list = 0;
             decl_design_flex(p, s, len);
             if (!(flags & DIF_SIZE_ONLY)) {
                 int nb = n, ch;
@@ -8994,52 +9123,12 @@ static void decl_initializer(init_params *p, CType *type, unsigned long c, int f
             }
             if (tok == ',' && !no_oblock) /* static const char s[] = { "123", }; */
                 next();
-        } else {
-
-          do_init_array:
+            } /* end of lone string literal */
+        }
+        if (do_list) {
 	    indexsym.c = 0;
 	    f = &indexsym;
-
-          do_init_list:
-            /* zero memory once in advance */
-            if (!(flags & (DIF_CLEAR | DIF_SIZE_ONLY | DIF_DIRTY))) {
-                init_putz(p, c, n*size1);
-                flags |= DIF_CLEAR;
-            }
-
-	    len = 0;
-            /* GNU extension: if the initializer is empty for a flex array,
-               it's size is zero.  We won't enter the loop, so set the size
-               now.  */
-            decl_design_flex(p, s, len - 1);
-	    while (tok != '}' || (flags & DIF_HAVE_ELEM)) {
-		len = decl_designator(p, type, c, &f, flags, len);
-		flags &= ~DIF_HAVE_ELEM;
-		if (type->t & VT_ARRAY) {
-		    ++indexsym.c;
-		    /* special test for multi dimensional arrays (may not
-		       be strictly correct if designators are used at the
-		       same time) */
-		    if (no_oblock && len >= n*size1)
-		        break;
-		} else {
-		    if (s->type.t == VT_UNION)
-		        f = NULL;
-		    else
-		        f = f->next;
-		    if (no_oblock && f == NULL)
-		        break;
-		}
-
-		if (tok == '}')
-		    break;
-		skip(',');
-		if (no_oblock && (tok == '[' || tok == '.')) {
-		    /* designator for an enclosing container */
-		    unget_tok(',');
-		    break;
-		}
-	    }
+            TAIL_init_list;
         }
         if (!no_oblock)
             skip('}');
@@ -9049,7 +9138,7 @@ static void decl_initializer(init_params *p, CType *type, unsigned long c, int f
            The source type might have VT_CONSTANT set, which is
            of course assignable to non-const elements.  */
             && is_compatible_unqualified_types(type, &vtop->type)) {
-        goto one_elem;
+        TAIL_one_elem; /* was: goto one_elem */
 
     } else if ((type->t & VT_BTYPE) == VT_STRUCT) {
         no_oblock = 1;
@@ -9061,7 +9150,9 @@ static void decl_initializer(init_params *p, CType *type, unsigned long c, int f
         f = s->next;
         n = s->c;
         size1 = 1;
-	goto do_init_list;
+        TAIL_init_list; /* was: goto do_init_list */
+        if (!no_oblock)
+            skip('}');
 
     } else if (tok == '{') {
         if (flags & DIF_HAVE_ELEM)
@@ -9070,37 +9161,11 @@ static void decl_initializer(init_params *p, CType *type, unsigned long c, int f
         decl_initializer(p, type, c, flags & ~DIF_HAVE_ELEM);
         skip('}');
 
-    } else one_elem: if ((flags & DIF_SIZE_ONLY)) {
-	/* If we supported only ISO C we wouldn't have to accept calling
-	   this on anything than an array if DIF_SIZE_ONLY (and even then
-	   only on the outermost level, so no recursion would be needed),
-	   because initializing a flex array member isn't supported.
-	   But GNU C supports it, so we need to recurse even into
-	   subfields of structs and arrays when DIF_SIZE_ONLY is set.  */
-        /* just skip expression */
-        if (flags & DIF_HAVE_ELEM)
-            vpop();
-        else
-            skip_or_save_block(NULL);
-
     } else {
-	if (!(flags & DIF_HAVE_ELEM)) {
-	    /* This should happen only when we haven't parsed
-	       the init element above for fear of committing a
-	       string constant to memory too early.  */
-	    if (tok != TOK_STR && tok != TOK_LSTR)
-	      expect("string constant");
-	    parse_init_elem(!p->sec ? EXPR_ANY : EXPR_CONST);
-	}
-        if (!p->sec && (flags & DIF_CLEAR) /* container was already zero'd */
-            && (vtop->r & (VT_VALMASK | VT_LVAL | VT_SYM)) == VT_CONST
-            && vtop->c.i == 0
-            && btype_size(type->t & VT_BTYPE) /* not for fp constants */
-            )
-            vpop();
-        else
-            init_putv(p, type, c);
+        TAIL_one_elem;
     }
+#undef TAIL_one_elem
+#undef TAIL_init_list
 }
 
 /* parse an initializer for type 't' if 'has_init' is non zero, and
@@ -9124,6 +9189,15 @@ static void decl_initializer_alloc(CType *type, AttributeDef *ad, int r,
     int bcheck = tcc_state->do_bounds_check && !NODATA_WANTED;
 #endif
     init_params p = {0};
+/* was: label 'do_init' inside the last else-if branch */
+#define TAIL_do_init do { \
+        p.sec = sec; \
+        decl_initializer(&p, type, addr, DIF_FIRST); \
+        /* patch flexible array member size back to -1, */ \
+        /* for possible subsequent similar declarations */ \
+        if (flexible_array) \
+            flexible_array->type.ref->c = -1; \
+    } while (0)
 
     if (scope == VT_CONST) {
         /* see if a global symbol was already defined */
@@ -9177,7 +9251,7 @@ static void decl_initializer_alloc(CType *type, AttributeDef *ad, int r,
     if (size < 0) {
         /* If unknown size, do a dry-run 1st pass */
         if (!has_init)
-            goto err_size;
+            tcc_error("unknown type size"); /* was: goto err_size */
         if (has_init == 2) {
             /* only get strings */
             init_str = tok_str_alloc();
@@ -9201,7 +9275,6 @@ static void decl_initializer_alloc(CType *type, AttributeDef *ad, int r,
         /* if still unknown size, error */
         size = type_size(type, &align);
         if (size < 0)
-    err_size:
             tcc_error("unknown type size");
 
         /* If there's a flex member and it was used in the initializer
@@ -9310,7 +9383,8 @@ static void decl_initializer_alloc(CType *type, AttributeDef *ad, int r,
                 /* a hack for linux kernels: symbol was already declared
                    previously without 'has_init' on a new section */
                 addr = elfsym(sym)->st_value;
-                goto do_init;
+                TAIL_do_init; /* was: goto do_init */
+                goto no_alloc;
             }
         }
 
@@ -9347,7 +9421,7 @@ static void decl_initializer_alloc(CType *type, AttributeDef *ad, int r,
 
             greloca(bounds_section, sym, bounds_section->data_offset, R_DATA_PTR, 0);
             /* then add global bound info */
-            bounds_ptr = section_ptr_add(bounds_section, 2 * sizeof(addr_t));
+            bounds_ptr = sec_add_recs(bounds_section, data_addr, 2);
             bounds_ptr[0] = 0; /* relocated */
             bounds_ptr[1] = size - 1;
         }
@@ -9384,14 +9458,9 @@ static void decl_initializer_alloc(CType *type, AttributeDef *ad, int r,
         cur_scope->vla.loc = addr;
         cur_scope->vla.num++;
     } else if (has_init) {
- do_init:
-        p.sec = sec;
-        decl_initializer(&p, type, addr, DIF_FIRST);
-        /* patch flexible array member size back to -1, */
-        /* for possible subsequent similar declarations */
-        if (flexible_array)
-            flexible_array->type.ref->c = -1;
+        TAIL_do_init;
     }
+#undef TAIL_do_init
 
  no_alloc:
     /* restore parse state if needed */

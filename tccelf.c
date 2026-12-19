@@ -205,7 +205,7 @@ ST_FUNC void tccelf_end_file(TCCState *s1)
     tr = tcc_mallocz(nb_syms * sizeof *tr);
 
     for (i = 0; i < nb_syms; ++i) {
-        ElfSym *sym = (ElfSym*)s->data + first_sym + i;
+        ElfSym *sym = s->data_sym + first_sym + i;
         if (sym->st_shndx == SHN_UNDEF) {
             int sym_bind = ELFW(ST_BIND)(sym->st_info);
             int sym_type = ELFW(ST_TYPE)(sym->st_info);
@@ -282,7 +282,7 @@ ST_FUNC void init_symtab(Section *s)
     int *ptr, nb_buckets = 1;
     put_elf_str(s->link, "");
     section_ptr_add(s, sizeof (ElfW(Sym)));
-    ptr = section_ptr_add(s->hash, (2 + nb_buckets + 1) * sizeof(int));
+    ptr = (int *)sec_add_recs(s->hash, data_w32, 2 + nb_buckets + 1);
     ptr[0] = nb_buckets;
     ptr[1] = 1;
     memset(ptr + 2, 0, (nb_buckets + 1) * sizeof(int));
@@ -422,10 +422,10 @@ static void rebuild_hash(Section *s, unsigned int nb_buckets)
     nb_syms = s->data_offset / sizeof(ElfW(Sym));
 
     if (!nb_buckets)
-        nb_buckets = ((int*)s->hash->data)[0];
+        nb_buckets = ((int *)s->hash->data_w32)[0];
 
     s->hash->data_offset = 0;
-    ptr = section_ptr_add(s->hash, (2 + nb_buckets + nb_syms) * sizeof(int));
+    ptr = (int *)sec_add_recs(s->hash, data_w32, 2 + nb_buckets + nb_syms);
     ptr[0] = nb_buckets;
     ptr[1] = nb_syms;
     ptr += 2;
@@ -433,7 +433,7 @@ static void rebuild_hash(Section *s, unsigned int nb_buckets)
     memset(hash, 0, (nb_buckets + 1) * sizeof(int));
     ptr += nb_buckets + 1;
 
-    sym = (ElfW(Sym) *)s->data + 1;
+    sym = s->data_sym + 1;
     for(sym_index = 1; sym_index < nb_syms; sym_index++) {
         if (ELFW(ST_BIND)(sym->st_info) != STB_LOCAL) {
             h = elf_hash(strtab + sym->st_name) % nb_buckets;
@@ -456,7 +456,7 @@ ST_FUNC int put_elf_sym(Section *s, addr_t value, unsigned long size,
     ElfW(Sym) *sym;
     Section *hs;
 
-    sym = section_ptr_add(s, sizeof(ElfW(Sym)));
+    sym = sec_add_rec(s, data_sym);
     if (name && name[0])
         name_offset = put_elf_str(s->link, name);
     else
@@ -468,12 +468,12 @@ ST_FUNC int put_elf_sym(Section *s, addr_t value, unsigned long size,
     sym->st_info = info;
     sym->st_other = other;
     sym->st_shndx = shndx;
-    sym_index = sym - (ElfW(Sym) *)s->data;
+    sym_index = sym - s->data_sym;
     hs = s->hash;
     if (hs) {
         int *ptr, *base;
-        ptr = section_ptr_add(hs, sizeof(int));
-        base = (int *)hs->data;
+        ptr = (int *)sec_add_rec(hs, data_w32);
+        base = (int *)hs->data_w32;
         /* only add global or weak symbols. */
         if (ELFW(ST_BIND)(info) != STB_LOCAL) {
             /* add another hashing entry */
@@ -505,15 +505,15 @@ ST_FUNC int find_elf_sym(Section *s, const char *name)
     hs = s->hash;
     if (!hs)
         return 0;
-    nbuckets = ((int *)hs->data)[0];
+    nbuckets = ((int *)hs->data_w32)[0];
     h = elf_hash((unsigned char *) name) % nbuckets;
-    sym_index = ((int *)hs->data)[2 + h];
+    sym_index = ((int *)hs->data_w32)[2 + h];
     while (sym_index != 0) {
-        sym = &((ElfW(Sym) *)s->data)[sym_index];
+        sym = &(s->data_sym)[sym_index];
         name1 = (char *) s->link->data + sym->st_name;
         if (!strcmp(name, name1))
             return sym_index;
-        sym_index = ((int *)hs->data)[2 + nbuckets + sym_index];
+        sym_index = ((int *)hs->data_w32)[2 + nbuckets + sym_index];
     }
     return 0;
 }
@@ -536,7 +536,7 @@ ST_FUNC addr_t get_sym_addr(TCCState *s1, const char *name, int err, int forc)
         name = buf;
     }
     sym_index = find_elf_sym(s1->symtab, name);
-    sym = &((ElfW(Sym) *)s1->symtab->data)[sym_index];
+    sym = &(s1->symtab->data_sym)[sym_index];
     if (!sym_index || sym->st_shndx == SHN_UNDEF) {
         if (err)
             tcc_error_noabort("%s not defined", name);
@@ -583,7 +583,7 @@ ST_FUNC void list_elf_symbols(TCCState *s, void *ctx,
     symtab = s->symtab;
     end_sym = symtab->data_offset / sizeof (ElfSym);
     for (sym_index = 0; sym_index < end_sym; ++sym_index) {
-        sym = &((ElfW(Sym) *)symtab->data)[sym_index];
+        sym = &(symtab->data_sym)[sym_index];
         if (sym->st_value) {
             name = (char *) symtab->link->data + sym->st_name;
             sym_bind = ELFW(ST_BIND)(sym->st_info);
@@ -622,10 +622,10 @@ version_add (TCCState *s1)
     /* add needed symbols */
     symtab = s1->dynsym;
     end_sym = symtab->data_offset / sizeof (ElfSym);
-    versym = section_ptr_add(versym_section, end_sym * sizeof(ElfW(Half)));
+    versym = sec_add_recs(versym_section, data_half, end_sym);
     for (sym_index = 1; sym_index < end_sym; ++sym_index) {
         int dllindex, verndx;
-        sym = &((ElfW(Sym) *)symtab->data)[sym_index];
+        sym = &(symtab->data_sym)[sym_index];
         name = (char *) symtab->link->data + sym->st_name;
         dllindex = find_elf_sym(s1->dynsymtab_section, name);
         verndx = (dllindex && dllindex < nb_sym_to_version)
@@ -667,15 +667,16 @@ version_add (TCCState *s1)
             if (strcmp(sv->lib, "ld-linux.so.2"))
                 tcc_add_dllref(s1, sv->lib, 0);
 
-            vnofs = section_add(verneed_section, sizeof(*vn), 1);
-            vn = (ElfW(Verneed)*)(verneed_section->data + vnofs);
+            vnofs = sec_nrec(verneed_section, union vn_rec); /* record index */
+            section_ptr_add(verneed_section, sizeof(*vn));
+            vn = &verneed_section->data_vn[vnofs].vn;
             vn->vn_version = 1;
             vn->vn_file = put_elf_str(verneed_section->link, sv->lib);
             vn->vn_aux = sizeof (*vn);
             do {
                 prev = sv->prev_same_lib;
                 if (sv->out_index > 0) {
-                    vna = section_ptr_add(verneed_section, sizeof(*vna));
+                    vna = &sec_add_rec(verneed_section, data_vn)->vna;
                     vna->vna_hash = elf_hash ((const unsigned char *)sv->version);
                     vna->vna_flags = 0;
                     vna->vna_other = sv->out_index;
@@ -689,7 +690,7 @@ version_add (TCCState *s1)
                   sv = &sym_versions[prev];
             } while(prev >= 0);
             vna->vna_next = 0;
-            vn = (ElfW(Verneed)*)(verneed_section->data + vnofs);
+            vn = &verneed_section->data_vn[vnofs].vn;
             vn->vn_cnt = n_same_libs;
             vn->vn_next = sizeof(*vn) + n_same_libs * sizeof(*vna);
             nb_entries++;
@@ -715,6 +716,18 @@ static int IS_BSS(TCCState *s1, int ndx)
 ST_FUNC int set_elf_sym(Section *s, addr_t value, unsigned long size,
                        int info, int other, int shndx, const char *name)
 {
+/* was: labels 'do_patch'/'do_def' inside else-branches */
+#define TAIL_do_patch do { \
+            esym->st_info = ELFW(ST_INFO)(sym_bind, sym_type); \
+            esym->st_shndx = shndx; \
+            esym->st_value = value; \
+            esym->st_size = size; \
+        } while (0)
+#define TAIL_do_def do { \
+        sym_index = put_elf_sym(s, value, size, \
+                                ELFW(ST_INFO)(sym_bind, sym_type), other, \
+                                shndx, name); \
+    } while (0)
     TCCState *s1 = s->s1;
     ElfW(Sym) *esym;
     int sym_bind, sym_index, sym_type, esym_bind;
@@ -727,9 +740,11 @@ ST_FUNC int set_elf_sym(Section *s, addr_t value, unsigned long size,
     if (sym_bind != STB_LOCAL) {
         /* we search global or weak symbols */
         sym_index = find_elf_sym(s, name);
-        if (!sym_index)
-            goto do_def;
-        esym = &((ElfW(Sym) *)s->data)[sym_index];
+        if (!sym_index) {
+            TAIL_do_def; /* was: goto do_def */
+            return sym_index;
+        }
+        esym = &(s->data_sym)[sym_index];
         if (esym->st_value == value && esym->st_size == size && esym->st_info == info
             && esym->st_other == other && esym->st_shndx == shndx)
             return sym_index;
@@ -752,7 +767,7 @@ ST_FUNC int set_elf_sym(Section *s, addr_t value, unsigned long size,
                    corresponding symbol is already defined */
             } else if (sym_bind == STB_GLOBAL && esym_bind == STB_WEAK) {
                 /* global overrides weak, so patch */
-                goto do_patch;
+                { TAIL_do_patch; return sym_index; } /* was: goto do_patch */
             } else if (sym_bind == STB_WEAK && esym_bind == STB_GLOBAL) {
                 /* weak is ignored if already global */
             } else if (sym_bind == STB_WEAK && esym_bind == STB_WEAK) {
@@ -763,13 +778,13 @@ ST_FUNC int set_elf_sym(Section *s, addr_t value, unsigned long size,
                 /* we accept that two DLL define the same symbol */
             } else if (!IS_BSS(s1, shndx) && IS_BSS(s1, esym->st_shndx)) {
                 /* data symbol gets precedence over common/bss */
-                goto do_patch;
+                { TAIL_do_patch; return sym_index; } /* was: goto do_patch */
             } else if (IS_BSS(s1, shndx)) {
                 /* data symbol keeps precedence over common/bss */
 	    } else if (esym->st_other & ST_ASM_SET) {
 		/* If the existing symbol came from an asm .set
 		   we can override.  */
-		goto do_patch;
+		{ TAIL_do_patch; return sym_index; } /* was: goto do_patch */
             } else {
 #if 0
                 printf("new_bind=%x new_shndx=%x new_vis=%x old_bind=%x old_shndx=%x old_vis=%x\n",
@@ -779,18 +794,13 @@ ST_FUNC int set_elf_sym(Section *s, addr_t value, unsigned long size,
             }
         } else {
             esym->st_other = other;
-        do_patch:
-            esym->st_info = ELFW(ST_INFO)(sym_bind, sym_type);
-            esym->st_shndx = shndx;
-            esym->st_value = value;
-            esym->st_size = size;
+            TAIL_do_patch;
         }
     } else {
-    do_def:
-        sym_index = put_elf_sym(s, value, size,
-                                ELFW(ST_INFO)(sym_bind, sym_type), other,
-                                shndx, name);
+        TAIL_do_def;
     }
+#undef TAIL_do_patch
+#undef TAIL_do_def
     return sym_index;
 }
 
@@ -815,7 +825,7 @@ ST_FUNC void put_elf_reloca(Section *symtab, Section *s, unsigned long offset,
         sr->sh_info = s->sh_num;
         s->reloc = sr;
     }
-    rel = section_ptr_add(sr, sizeof(ElfW_Rel));
+    rel = sec_add_rec(sr, data_rel);
     rel->r_offset = offset;
     rel->r_info = ELFW(R_INFO)(symbol, type);
 #if SHT_RELX == SHT_RELA
@@ -889,7 +899,7 @@ static void sort_syms(TCCState *s1, Section *s)
     old_to_new_syms = tcc_malloc(nb_syms * sizeof(int));
 
     /* first pass for local symbols */
-    p = (ElfW(Sym) *)s->data;
+    p = s->data_sym;
     q = new_syms;
     for(i = 0; i < nb_syms; i++) {
         if (ELFW(ST_BIND)(p->st_info) == STB_LOCAL) {
@@ -903,7 +913,7 @@ static void sort_syms(TCCState *s1, Section *s)
         s->sh_info = q - new_syms;
 
     /* then second pass for non local symbols */
-    p = (ElfW(Sym) *)s->data;
+    p = s->data_sym;
     for(i = 0; i < nb_syms; i++) {
         if (ELFW(ST_BIND)(p->st_info) != STB_LOCAL) {
             old_to_new_syms[i] = q - new_syms;
@@ -939,7 +949,7 @@ static Section *create_gnu_hash(TCCState *s1)
 
     /* count def symbols */
     ndef = 0;
-    p = (ElfW(Sym) *)dynsym->data;
+    p = dynsym->data_sym;
     for(i = 0; i < nb_syms; i++, p++)
         ndef += p->st_shndx != SHN_UNDEF;
 
@@ -950,10 +960,10 @@ static Section *create_gnu_hash(TCCState *s1)
     bloom_size = 1; /* must be power of two */
     while (ndef >= bloom_size * (1 << (bloom_shift - 3)))
 	bloom_size *= 2;
-    ptr = section_ptr_add(gnu_hash, 4 * 4 +
+    ptr = TCC_HINT_ALIGNED(section_ptr_add(gnu_hash, 4 * 4 +
 				    PTR_SIZE * bloom_size +
 				    nbuckets * 4 +
-				    ndef * 4);
+				    ndef * 4), 8); /* fresh section: header words + bloom */
     ptr[0] = nbuckets;
     ptr[1] = symoffset;
     ptr[2] = bloom_size;
@@ -993,7 +1003,7 @@ static void update_gnu_hash(TCCState *s1, Section *gnu_hash)
     nextbuck = tcc_malloc(nb_syms * sizeof(int));
 
     /* calculate hashes and copy undefs */
-    p = (ElfW(Sym) *)dynsym->data;
+    p = dynsym->data_sym;
     q = new_syms;
     for(i = 0; i < nb_syms; i++, p++) {
         if (p->st_shndx == SHN_UNDEF) {
@@ -1004,11 +1014,11 @@ static void update_gnu_hash(TCCState *s1, Section *gnu_hash)
 	    hash[i] = elf_gnu_hash(strtab + p->st_name);
     }
 
-    ptr = (Elf32_Word *) gnu_hash->data;
+    ptr = gnu_hash->data_w32;
     nbuckets = ptr[0];
     bloom_size = ptr[2];
     bloom_shift = ptr[3];
-    bloom = (addr_t *) (void *) &ptr[4];
+    bloom = (addr_t *) (void *) ((Elf32_Word *) gnu_hash->data_a8 + 4); /* = &ptr[4]; base is max-aligned */
     buckets = (Elf32_Word*) (void *) &bloom[bloom_size];
     chain = &buckets[nbuckets];
     buck = tcc_malloc(nbuckets * sizeof(*buck));
@@ -1023,7 +1033,7 @@ static void update_gnu_hash(TCCState *s1, Section *gnu_hash)
     for(i = 0; i < nbuckets; i++)
 	buck[i].first = -1;
 
-    p = (ElfW(Sym) *)dynsym->data;
+    p = dynsym->data_sym;
     for(i = 0; i < nb_syms; i++, p++)
         if (p->st_shndx != SHN_UNDEF) {
 	    int bucket = hash[i] % nbuckets;
@@ -1037,7 +1047,7 @@ static void update_gnu_hash(TCCState *s1, Section *gnu_hash)
 	}
 
     /* fill buckets/chains/bloom and sort symbols */
-    p = (ElfW(Sym) *)dynsym->data;
+    p = dynsym->data_sym;
     for(i = 0; i < nbuckets; i++) {
 	int cur = buck[i].first;
 
@@ -1069,7 +1079,7 @@ static void update_gnu_hash(TCCState *s1, Section *gnu_hash)
     /* modify the versions */
     vs = versym_section;
     if (vs) {
-	ElfW(Half) *newver, *versym = (ElfW(Half) *)vs->data;
+	ElfW(Half) *newver, *versym = vs->data_half;
 
 	if (1/*versym*/) {
             newver = tcc_malloc(nb_syms * sizeof(*newver));
@@ -1083,7 +1093,7 @@ static void update_gnu_hash(TCCState *s1, Section *gnu_hash)
     tcc_free(old_to_new_syms);
 
     /* rebuild hash */
-    ptr = (Elf32_Word *) dynsym->hash->data;
+    ptr = dynsym->hash->data_w32;
     rebuild_hash(dynsym, ptr[0]);
 }
 #endif /* ELF_OBJ_ONLY */
@@ -1167,13 +1177,13 @@ static void relocate_section(TCCState *s1, Section *s, Section *sr)
     addr_t tgt, addr;
     int is_dwarf = s->sh_num >= s1->dwlo && s->sh_num < s1->dwhi;
 
-    qrel = (ElfW_Rel *)sr->data;
+    qrel = sr->data_rel;
     for_each_elem(sr, 0, rel, ElfW_Rel) {
 	if (s->data == NULL) /* bss */
 	    continue;
         ptr = s->data + rel->r_offset;
         sym_index = ELFW(R_SYM)(rel->r_info);
-        sym = &((ElfW(Sym) *)symtab_section->data)[sym_index];
+        sym = &(symtab_section->data_sym)[sym_index];
         type = ELFW(R_TYPE)(rel->r_info);
         tgt = sym->st_value;
 #if SHT_RELX == SHT_RELA
@@ -1259,7 +1269,7 @@ static int prepare_dynamic_rel(TCCState *s1, Section *sr)
 #if defined(TCC_TARGET_I386)
         case R_386_32:
             if (!get_sym_attr(s1, sym_index, 0)->dyn_index
-                && ((ElfW(Sym)*)symtab_section->data + sym_index)->st_shndx == SHN_UNDEF) {
+                && (symtab_section->data_sym + sym_index)->st_shndx == SHN_UNDEF) {
                 /* don't fixup unresolved (weak) symbols */
                 rel->r_info = ELFW(R_INFO)(sym_index, R_386_RELATIVE);
                 break;
@@ -1283,7 +1293,7 @@ static int prepare_dynamic_rel(TCCState *s1, Section *sr)
 #if defined(TCC_TARGET_I386)
         case R_386_PC32:
 	{
-	    ElfW(Sym) *sym = &((ElfW(Sym) *)symtab_section->data)[sym_index];
+	    ElfW(Sym) *sym = &(symtab_section->data_sym)[sym_index];
             /* Hidden defined symbols can and must be resolved locally.
                We're misusing a PLT32 reloc for this, as that's always
                resolved to its address even in shared libs.  */
@@ -1296,7 +1306,7 @@ static int prepare_dynamic_rel(TCCState *s1, Section *sr)
 #elif defined(TCC_TARGET_X86_64)
         case R_X86_64_PC32:
 	{
-	    ElfW(Sym) *sym = &((ElfW(Sym) *)symtab_section->data)[sym_index];
+	    ElfW(Sym) *sym = &(symtab_section->data_sym)[sym_index];
             /* Hidden defined symbols can and must be resolved locally.
                We're misusing a PLT32 reloc for this, as that's always
                resolved to its address even in shared libs.  */
@@ -1381,7 +1391,7 @@ static struct sym_attr * put_got_entry(TCCState *s1, int dyn_reloc_type,
        associated to a PLT entry) but is currently done at load time for an
        unknown reason. */
 
-    sym = &((ElfW(Sym) *) symtab_section->data)[sym_index];
+    sym = &(symtab_section->data_sym)[sym_index];
     name = (char *) symtab_section->link->data + sym->st_name;
     //printf("sym %d %s\n", need_plt_entry, name);
 
@@ -1445,7 +1455,7 @@ static struct sym_attr * put_got_entry(TCCState *s1, int dyn_reloc_type,
 /* GOT entry for initial-exec TLS */
 static void put_tls_got_entry(TCCState *s1, int sym_index)
 {
-    ElfW(Sym) *sym = &((ElfW(Sym) *) symtab_section->data)[sym_index];
+    ElfW(Sym) *sym = &(symtab_section->data_sym)[sym_index];
     struct sym_attr *attr = get_sym_attr(s1, sym_index, 1);
 
     if (attr->got_offset)
@@ -1484,6 +1494,7 @@ redo:
         if (s->link != symtab_section)
             continue;
         for_each_elem(s, 0, rel, ElfW_Rel) {
+            int force_jmp_slot = 0; /* was: goto jmp_slot into the branch below */
             type = ELFW(R_TYPE)(rel->r_info);
             gotplt_entry = gotplt_entry_type(type);
             if (gotplt_entry == -1) {
@@ -1491,7 +1502,7 @@ redo:
                 continue;
             }
             sym_index = ELFW(R_SYM)(rel->r_info);
-            sym = &((ElfW(Sym) *)symtab_section->data)[sym_index];
+            sym = &(symtab_section->data_sym)[sym_index];
 
             if (gotplt_entry == NO_GOTPLT_ENTRY) {
                 continue;
@@ -1521,12 +1532,12 @@ redo:
 		    if (s1->dynsym) {
 			/* dynsym isn't set for -run :-/  */
 			dynindex = get_sym_attr(s1, sym_index, 0)->dyn_index;
-			esym = (ElfW(Sym) *)s1->dynsym->data + dynindex;
+			esym = s1->dynsym->data_sym + dynindex;
 			if (dynindex
 			    && (ELFW(ST_TYPE)(esym->st_info) == STT_FUNC
 				|| (ELFW(ST_TYPE)(esym->st_info) == STT_NOTYPE
 				    && ELFW(ST_TYPE)(sym->st_info) == STT_FUNC)))
-			    goto jmp_slot;
+			    force_jmp_slot = 1;
 		    }
                 } else if (sym->st_shndx == SHN_ABS) {
                     if (sym->st_value == 0) /* from tcc_add_btstub() */
@@ -1541,6 +1552,7 @@ redo:
                     continue;
             }
 
+            if (!force_jmp_slot) {
 #ifdef TCC_TARGET_I386
             if ((type == R_386_PLT32 || type == R_386_PC32) &&
 		sym->st_shndx != SHN_UNDEF &&
@@ -1571,8 +1583,8 @@ redo:
                 continue;
             }
 
-            if (reloc_type != 0) {
-        jmp_slot:
+            }
+            if (force_jmp_slot || reloc_type != 0) {
 	        if (pass != 0)
                     continue;
                 reloc_type = R_JMP_SLOT;
@@ -1605,7 +1617,7 @@ redo:
     if (s1->plt && s1->plt->reloc)
         s1->plt->reloc->sh_info = s1->got->sh_num;
     if (got_sym) /* set size */
-        ((ElfW(Sym)*)symtab_section->data)[got_sym].st_size = s1->got->data_offset;
+        (symtab_section->data_sym)[got_sym].st_size = s1->got->data_offset;
 }
 #endif /* def NEED_BUILD_GOT */
 
@@ -1661,7 +1673,7 @@ static void set_local_sym(TCCState *s1, const char *name, Section *s, int offset
 {
     int c = find_elf_sym(s1->symtab, name);
     if (c) {
-        ElfW(Sym) *esym = (ElfW(Sym)*)s1->symtab->data + c;
+        ElfW(Sym) *esym = s1->symtab->data_sym + c;
         esym->st_info = ELFW(ST_INFO)(STB_LOCAL, STT_NOTYPE);
         esym->st_value = offset;
         esym->st_shndx = s->sh_num;
@@ -1741,7 +1753,7 @@ ST_FUNC void tcc_add_btstub(TCCState *s1)
     }
 #endif
     section_ptr_add(s, n);
-    p = section_ptr_add(s, 2 * sizeof (int));
+    p = TCC_HINT_ALIGNED(section_ptr_add(s, 2 * sizeof (int)), 4); /* after n = k*PTR_SIZE bytes of pointers */
     p[0] = s1->rt_num_callers;
     p[1] = s1->dwarf;
     // if (s->data_offset - o != 10*PTR_SIZE + 2*sizeof (int)) exit(99);
@@ -1954,9 +1966,9 @@ static void set_linker_sym(TCCState *s1, const char *name, Section *sec, int f)
     int sym_index, esym_index, defined;
     ElfW(Sym) *sym, *esym;
     sym_index = find_elf_sym(symtab_section, name);
-    sym = (ElfW(Sym) *)symtab_section->data + sym_index;
+    sym = symtab_section->data_sym + sym_index;
     esym_index = find_elf_sym(s1->dynsymtab_section, name);
-    esym = (ElfW(Sym) *)s1->dynsymtab_section->data + esym_index;
+    esym = s1->dynsymtab_section->data_sym + esym_index;
     defined = sym->st_shndx != SHN_UNDEF
         || (esym->st_shndx != SHN_UNDEF && esym->st_size);
     switch (f) {
@@ -2058,7 +2070,7 @@ ST_FUNC void resolve_common_syms(TCCState *s1)
 ST_FUNC void fill_got_entry(TCCState *s1, ElfW_Rel *rel)
 {
     int sym_index = ELFW(R_SYM) (rel->r_info);
-    ElfW(Sym) *sym = &((ElfW(Sym) *) symtab_section->data)[sym_index];
+    ElfW(Sym) *sym = &(symtab_section->data_sym)[sym_index];
     struct sym_attr *attr = get_sym_attr(s1, sym_index, 0);
     unsigned offset = attr->got_offset;
 
@@ -2112,14 +2124,14 @@ static void fill_local_got_entries(TCCState *s1)
 #ifdef TCC_TARGET_X86_64
 	if (type == R_X86_64_TPOFF64 && ELFW(R_SYM)(rel->r_info) == 0) {
 	    int sym_index = rel->r_addend;
-	    ElfW(Sym) *sym = &((ElfW(Sym) *) symtab_section->data)[sym_index];
+	    ElfW(Sym) *sym = &(symtab_section->data_sym)[sym_index];
 	    rel->r_addend = sym->st_value - s1->tls_start;
 	    continue;
 	}
 #endif
 	if (type == R_RELATIVE) {
 	    int sym_index = ELFW(R_SYM) (rel->r_info);
-	    ElfW(Sym) *sym = &((ElfW(Sym) *) symtab_section->data)[sym_index];
+	    ElfW(Sym) *sym = &(symtab_section->data_sym)[sym_index];
 	    struct sym_attr *attr = get_sym_attr(s1, sym_index, 0);
 	    unsigned offset = attr->got_offset;
 	    if (offset != rel->r_offset - s1->got->sh_addr)
@@ -2154,7 +2166,7 @@ static void bind_exe_dynsyms(TCCState *s1, int is_PIE)
             || sym->st_shndx == bss_section->sh_num) {
             name = (char *) symtab_section->link->data + sym->st_name;
             sym_index = find_elf_sym(s1->dynsymtab_section, name);
-            esym = &((ElfW(Sym) *)s1->dynsymtab_section->data)[sym_index];
+            esym = &(s1->dynsymtab_section->data_sym)[sym_index];
             if (sym_index && esym->st_shndx != SHN_UNDEF) {
                 if (is_PIE)
                     continue;
@@ -2171,7 +2183,7 @@ static void bind_exe_dynsyms(TCCState *s1, int is_PIE)
 		      = put_elf_sym(s1->dynsym, 0, esym->st_size,
 				    ELFW(ST_INFO)(STB_GLOBAL,STT_FUNC), 0, 0,
 				    name);
-		    int index = sym - (ElfW(Sym) *) symtab_section->data;
+		    int index = sym - symtab_section->data_sym;
 		    get_sym_attr(s1, index, 1)->dyn_index = dynindex;
                 } else if (type == STT_OBJECT) {
                     unsigned long offset;
@@ -2209,7 +2221,7 @@ static void bind_exe_dynsyms(TCCState *s1, int is_PIE)
                     int dynindex = put_elf_sym(s1->dynsym, 0, esym->st_size,
                                                ELFW(ST_INFO)(STB_GLOBAL, STT_TLS),
                                                0, SHN_UNDEF, name);
-                    index = sym - (ElfW(Sym) *) symtab_section->data;
+                    index = sym - symtab_section->data_sym;
                     get_sym_attr(s1, index, 1)->dyn_index = dynindex;
                 }
             } else if (sym->st_shndx == SHN_UNDEF) {
@@ -2249,7 +2261,7 @@ static void bind_libs_dynsyms(TCCState *s1)
                 set_elf_sym(s1->dynsym, sym->st_value, sym->st_size,
                             sym->st_info, 0, sym->st_shndx, name);
         } else if (dynsym_index) {
-            esym = (ElfW(Sym) *)s1->dynsymtab_section->data + dynsym_index;
+            esym = s1->dynsymtab_section->data_sym + dynsym_index;
             if (esym->st_shndx == SHN_UNDEF) {
                 /* weak symbols can stay undefined */
                 if (ELFW(ST_BIND)(esym->st_info) != STB_WEAK)
@@ -2273,7 +2285,7 @@ static void export_global_syms(TCCState *s1)
 	    name = (char *) symtab_section->link->data + sym->st_name;
 	    dynindex = set_elf_sym(s1->dynsym, sym->st_value, sym->st_size,
 				   sym->st_info, 0, sym->st_shndx, name);
-	    index = sym - (ElfW(Sym) *) symtab_section->data;
+	    index = sym - symtab_section->data_sym;
             get_sym_attr(s1, index, 1)->dyn_index = dynindex;
         }
     }
@@ -2655,7 +2667,7 @@ static int layout_sections(TCCState *s1, int *sec_order, struct dyn_inf *d)
 static void put_dt(Section *dynamic, int dt, addr_t val)
 {
     ElfW(Dyn) *dyn;
-    dyn = section_ptr_add(dynamic, sizeof(ElfW(Dyn)));
+    dyn = sec_add_rec(dynamic, data_dyn);
     dyn->d_tag = dt;
     dyn->d_un.d_val = val;
 }
@@ -3051,7 +3063,7 @@ static void fill_bsd_note(Section *s, int type,
 
     /* check if type present */
     while (offset + sizeof(ElfW(Nhdr)) < s->data_offset) {
-        note = (ElfW(Nhdr) *) (s->data + offset);
+        note = (ElfW(Nhdr) *)TCC_HINT_ALIGNED(s->data + offset, 4);
 	if (note->n_type == type)
 	    return;
 	offset += (sizeof(ElfW(Nhdr)) + note->n_namesz + note->n_descsz +
@@ -3402,9 +3414,9 @@ ST_FUNC ssize_t full_read(int fd, void *buf, size_t count) {
     }
 }
 
-ST_FUNC void *load_data(int fd, unsigned long file_offset, unsigned long size)
+ST_FUNC tcc_a8 *(load_data)(int fd, unsigned long file_offset, unsigned long size)
 {
-    void *data;
+    tcc_a8 *data; /* from tcc_malloc: max-aligned */
 
     data = tcc_malloc(size);
     lseek(fd, file_offset, SEEK_SET);
@@ -3443,6 +3455,10 @@ ST_FUNC int tcc_object_type(int fd, ElfW(Ehdr) *h)
 ST_FUNC int tcc_load_object_file(TCCState *s1,
                                 int fd, unsigned long file_offset)
 {
+/* was: label 'invalid_reloc' inside an if-branch of the reloc loop */
+#define TAIL_invalid_reloc \
+                    tcc_error_noabort("Invalid relocation entry [%2d] '%s' @ %.8x", \
+                        i, strsec + sh->sh_name, (int)rel->r_offset)
     ElfW(Ehdr) ehdr;
     ElfW(Shdr) *shdr, *sh;
     unsigned long size, offset, offseti;
@@ -3461,11 +3477,10 @@ ST_FUNC int tcc_load_object_file(TCCState *s1,
 
     lseek(fd, file_offset, SEEK_SET);
     if (tcc_object_type(fd, &ehdr) != AFF_BINTYPE_REL)
-        goto invalid;
+        return tcc_error_noabort("invalid object file"); /* was: goto invalid */
     /* test CPU specific stuff */
     if (ehdr.e_ident[5] != ELFDATA2LSB ||
         ehdr.e_machine != EM_TCC_TARGET) {
-invalid:
         return tcc_error_noabort("invalid object file");
     }
     /* read sections */
@@ -3624,8 +3639,8 @@ invalid:
         Stab_Sym *a, *b;
         unsigned o;
         s = sm_table[stab_index].s;
-        a = (Stab_Sym *)(s->data + sm_table[stab_index].offset);
-        b = (Stab_Sym *)(s->data + s->data_offset);
+        a = s->data_stab + sm_table[stab_index].offset / sizeof(Stab_Sym);
+        b = s->data_stab + sec_nrec(s, Stab_Sym);
         o = sm_table[stabstr_index].offset;
         while (a < b) {
             if (a->n_strx)
@@ -3726,8 +3741,8 @@ invalid:
         case SHT_RELX:
             /* take relocation offset information */
             offseti = sm_table[sh->sh_info].offset;
-	    for (rel = (ElfW_Rel *) s->data + (offset / sizeof(*rel));
-		 rel < (ElfW_Rel *) s->data + ((offset + size) / sizeof(*rel));
+	    for (rel = s->data_rel + (offset / sizeof(*rel));
+		 rel < s->data_rel + ((offset + size) / sizeof(*rel));
 		 rel++) {
                 int type;
                 unsigned sym_index;
@@ -3735,8 +3750,10 @@ invalid:
                 type = ELFW(R_TYPE)(rel->r_info);
                 sym_index = ELFW(R_SYM)(rel->r_info);
                 /* NOTE: only one symtab assumed */
-                if (sym_index >= nb_syms)
-                    goto invalid_reloc;
+                if (sym_index >= nb_syms) {
+                    TAIL_invalid_reloc; /* was: goto invalid_reloc */
+                    goto the_end;
+                }
                 sym_index = old_to_new_syms[sym_index];
                 /* ignore link_once in rel section. */
                 if (!sym_index && !sm_table[sh->sh_info].link_once
@@ -3747,9 +3764,7 @@ invalid:
                     && type != R_RISCV_RELAX
 #endif
                    ) {
-                invalid_reloc:
-                    tcc_error_noabort("Invalid relocation entry [%2d] '%s' @ %.8x",
-                        i, strsec + sh->sh_name, (int)rel->r_offset);
+                    TAIL_invalid_reloc;
                     goto the_end;
                 }
                 rel->r_info = ELFW(R_INFO)(sym_index, type);
@@ -3835,8 +3850,10 @@ static int tcc_load_alacarte(TCCState *s1, int fd, int size, int entrysize)
     ArchiveHeader hdr;
 
     data = tcc_malloc(size);
-    if (full_read(fd, data, size) != size)
-        goto invalid;
+    if (full_read(fd, data, size) != size) {
+        tcc_error_noabort("invalid archive"); /* was: goto invalid */
+        goto the_end;
+    }
     nsyms = get_be(data, entrysize);
     ar_index = data + entrysize;
     ar_names = (char *) ar_index + nsyms * entrysize;
@@ -3848,13 +3865,12 @@ static int tcc_load_alacarte(TCCState *s1, int fd, int size, int entrysize)
             sym_index = find_elf_sym(s, p);
             if (!sym_index)
                 continue;
-            sym = &((ElfW(Sym) *)s->data)[sym_index];
+            sym = &(s->data_sym)[sym_index];
             if(sym->st_shndx != SHN_UNDEF)
                 continue;
             off = get_be(ar_index + i * entrysize, entrysize);
             len = read_ar_header(fd, off, &hdr);
             if (len <= 0 || memcmp(hdr.ar_fmag, ARFMAG, 2)) {
-        invalid:
                 tcc_error_noabort("invalid archive");
                 goto the_end;
             }
@@ -3980,7 +3996,7 @@ static void store_version(TCCState *s1, struct versym_info *v, char *dynstr)
       lib = NULL;
       do {
         ElfW(Verdaux) *verdaux =
-	  (ElfW(Verdaux) *) (((char *) vdef) + vdef->vd_aux);
+	  (ElfW(Verdaux) *) TCC_CHECK_ALIGNED(((char *) vdef) + vdef->vd_aux, 4); /* offset from file */
 
 #if DEBUG_VERSION
 	printf ("verdef: version:%u flags:%u index:%u, hash:%u\n",
@@ -4000,14 +4016,14 @@ static void store_version(TCCState *s1, struct versym_info *v, char *dynstr)
 #endif
 	}
         next = vdef->vd_next;
-        vdef = (ElfW(Verdef) *) (((char *) vdef) + next);
+        vdef = (ElfW(Verdef) *) TCC_CHECK_ALIGNED(((char *) vdef) + next, 4); /* offset from file */
       } while (next);
     }
     if (v->versym && v->verneed) {
       ElfW(Verneed) *vneed = v->verneed;
       do {
         ElfW(Vernaux) *vernaux =
-	  (ElfW(Vernaux) *) (((char *) vneed) + vneed->vn_aux);
+	  (ElfW(Vernaux) *) TCC_CHECK_ALIGNED(((char *) vneed) + vneed->vn_aux, 4); /* offset from file */
 
         lib = dynstr + vneed->vn_file;
 #if DEBUG_VERSION
@@ -4024,10 +4040,10 @@ static void store_version(TCCState *s1, struct versym_info *v, char *dynstr)
 		    vernaux->vna_flags, version);
 #endif
 	  }
-	  vernaux = (ElfW(Vernaux) *) (((char *) vernaux) + vernaux->vna_next);
+	  vernaux = (ElfW(Vernaux) *) TCC_CHECK_ALIGNED(((char *) vernaux) + vernaux->vna_next, 4); /* offset from file */
 	}
         next = vneed->vn_next;
-        vneed = (ElfW(Verneed) *) (((char *) vneed) + next);
+        vneed = (ElfW(Verneed) *) TCC_CHECK_ALIGNED(((char *) vneed) + next, 4); /* offset from file */
       } while (next);
     }
 
@@ -4195,6 +4211,23 @@ static int ld_next(TCCState *s1, char *name, int name_size)
 {
     int c, d, ch;
     char *q;
+/* was: label 'parse_name' inside the name loop; loop rotated so it is
+   entered with ch already read */
+#define TAIL_parse_name do { \
+        for(;;) { \
+            if (!((ch >= 'a' && ch <= 'z') || \
+                  (ch >= 'A' && ch <= 'Z') || \
+                  (ch >= '0' && ch <= '9') || \
+                  strchr("/.-_+=$:\\,~", ch))) \
+                break; \
+            if ((q - name) < name_size - 1) { \
+                *q++ = ch; \
+            } \
+            ch = ld_inp(s1); \
+        } \
+        ld_unget(s1, ch); \
+        c = LD_TOK_NAME; \
+    } while (0)
 
  redo:
     ch = ld_inp(s1);
@@ -4217,7 +4250,7 @@ static int ld_next(TCCState *s1, char *name, int name_size)
             }
             goto redo;
         } else {
-            goto parse_name;
+            TAIL_parse_name; /* was: goto parse_name (ch already read) */
         }
         break;
     case '\\':
@@ -4280,20 +4313,8 @@ static int ld_next(TCCState *s1, char *name, int name_size)
     case '.':
     case '$':
     case '~':
-        for(;;) {
-            ch = ld_inp(s1);
-    parse_name:
-            if (!((ch >= 'a' && ch <= 'z') ||
-                  (ch >= 'A' && ch <= 'Z') ||
-                  (ch >= '0' && ch <= '9') ||
-                  strchr("/.-_+=$:\\,~", ch)))
-                break;
-            if ((q - name) < name_size - 1) {
-                *q++ = ch;
-            }
-        }
-        ld_unget(s1, ch);
-        c = LD_TOK_NAME;
+        ch = ld_inp(s1);
+        TAIL_parse_name;
         break;
     case CH_EOF:
         c = LD_TOK_EOF;
@@ -4322,11 +4343,11 @@ static int ld_add_file(TCCState *s1, const char filename[])
 /* did static libraries add new undefined symbols? */
 static int new_undef_sym(TCCState *s1, int sym_offset)
 {
-    while (sym_offset < s1->symtab->data_offset) {
-        ElfW(Sym) *esym = (void*)(s1->symtab->data + sym_offset);
+    while (sym_offset < sec_nrec(s1->symtab, ElfW(Sym))) { /* sym_offset: record index */
+        ElfW(Sym) *esym = s1->symtab->data_sym + sym_offset;
         if (esym->st_shndx == SHN_UNDEF)
             return 1;
-        sym_offset += sizeof (ElfW(Sym));
+        sym_offset++;
     }
     return 0;
 }
@@ -4339,7 +4360,7 @@ static int ld_add_file_list(TCCState *s1, const char *cmd)
 
 repeat:
     s1->ld_p = pos;
-    sym_offset = s1->symtab->data_offset;
+    sym_offset = sec_nrec(s1->symtab, ElfW(Sym));
     c = cmd[0];
 
     t = ld_next(s1, filename, sizeof(filename));
