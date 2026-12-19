@@ -1566,6 +1566,7 @@ static int get_temp_local_var(int size,int align, int *r2)
 	        used |= 1<<r;
 	}
     }
+#ifndef TCC_TARGET_ASTIR
     for (i=0;i<nb_temp_local_vars;i++) {
 	temp_var=&arr_temp_local_vars[i];
 	if(!(used & 1<<i)
@@ -1575,6 +1576,9 @@ static int get_temp_local_var(int size,int align, int *r2)
 	    return temp_var->location;
 	}
     }
+#else
+    i = nb_temp_local_vars;
+#endif
     loc = (loc - size) & -align;
     if (nb_temp_local_vars<MAX_TEMP_LOCAL_VARIABLE_NUMBER) {
 	temp_var=&arr_temp_local_vars[i];
@@ -6576,7 +6580,7 @@ ST_FUNC void unary(void)
             }
         }
         break;
-#if defined(TCC_TARGET_RISCV64) || defined(TCC_TARGET_PCCIR)
+#if defined(TCC_TARGET_RISCV64) || defined(TCC_TARGET_PCCIR) || defined(TCC_TARGET_ASTIR)
     case TOK_builtin_va_start:
         parse_builtin_params(0, "ee");
         r = vtop->r & VT_VALMASK;
