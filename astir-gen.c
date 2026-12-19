@@ -3877,6 +3877,173 @@ static void astir_materialize_to_pycode(TCCState *s1)
     tcc_free(py.data);
 }
 
+ST_FUNC const char *astir_py_ident_pub(const char *raw, char *buf, int bufsz)
+{
+    return astir_py_ident(raw, buf, bufsz);
+}
+
+static int astir_is_ident_start(unsigned char c)
+{
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+}
+
+static int astir_is_ident_char(unsigned char c)
+{
+    return astir_is_ident_start(c) || (c >= '0' && c <= '9');
+}
+
+static int astir_should_scope_tok(const char *tok, int len,
+                                  const char **local_py_names, int n_local_py_names)
+{
+    int i;
+    if (len > 5 && memcmp(tok, "_SWT_", 5) == 0)
+        return 1;
+    for (i = 0; i < n_local_py_names; i++) {
+        const char *ln = local_py_names[i];
+        if ((int)strlen(ln) == len && memcmp(tok, ln, len) == 0)
+            return 1;
+    }
+    return 0;
+}
+
+static void astir_rewrite_strtab_entry(AStrBuf *dst, const char *s, int slen,
+                                       unsigned int obj_id,
+                                       const char **local_py_names, int n_local_py_names)
+{
+    int i = 0;
+    while (i < slen) {
+        unsigned char c = (unsigned char)s[i];
+        /* Skip Python string literals verbatim */
+        if (c == '\'' || c == '"') {
+            char q = (char)c;
+            asb_append(dst, s + i, 1);
+            i++;
+            while (i < slen) {
+                char sc = s[i];
+                asb_append(dst, s + i, 1);
+                i++;
+                if (sc == '\\' && i < slen) {
+                    asb_append(dst, s + i, 1);
+                    i++;
+                } else if (sc == q) {
+                    break;
+                }
+            }
+            continue;
+        }
+        if (astir_is_ident_start(c)) {
+            int start = i;
+            int prev_dot = (start > 0 && s[start - 1] == '.');
+            i++;
+            while (i < slen && astir_is_ident_char((unsigned char)s[i]))
+                i++;
+            if (!prev_dot && astir_should_scope_tok(s + start, i - start, local_py_names, n_local_py_names)) {
+                asb_printf(dst, "_O%u_", obj_id);
+            }
+            asb_append(dst, s + start, i - start);
+            continue;
+        }
+        asb_append(dst, s + i, 1);
+        i++;
+    }
+}
+
+ST_FUNC void astir_scope_loaded_chunk(Section *air_sec, unsigned long chunk_off, unsigned long chunk_len,
+                                      unsigned int obj_id, const char **local_py_names, int n_local_py_names)
+{
+    BinBuf out;
+    unsigned char *src_copy;
+    int pos = 0, total = (int)chunk_len;
+    unsigned long tail_off, tail_len;
+    unsigned char *tail_copy = NULL;
+
+    if (!air_sec || !air_sec->data || chunk_len < 8 || chunk_off + chunk_len > air_sec->data_offset)
+        return;
+
+    src_copy = tcc_malloc(chunk_len);
+    memcpy(src_copy, air_sec->data + chunk_off, chunk_len);
+    memset(&out, 0, sizeof(out));
+
+    while (pos + 8 <= total) {
+        unsigned int plen;
+        int p, end, scount, i;
+        BinBuf chunk_body;
+        AStrBuf rw;
+
+        if (memcmp(src_copy + pos, "AIR\x01", 4) != 0) {
+            bb_bytes(&out, src_copy + pos, total - pos);
+            break;
+        }
+        plen = (unsigned int)src_copy[pos + 4]
+             | ((unsigned int)src_copy[pos + 5] << 8)
+             | ((unsigned int)src_copy[pos + 6] << 16)
+             | ((unsigned int)src_copy[pos + 7] << 24);
+        pos += 8;
+        if (pos + (int)plen > total) {
+            bb_bytes(&out, src_copy + pos - 8, total - (pos - 8));
+            break;
+        }
+
+        p = pos;
+        end = pos + (int)plen;
+        pos = end;
+
+        memset(&chunk_body, 0, sizeof(chunk_body));
+        memset(&rw, 0, sizeof(rw));
+
+        scount = (int)air_rd_uleb(src_copy, &p, end);
+        bb_uleb(&chunk_body, (unsigned long long)scount);
+        for (i = 1; i <= scount; i++) {
+            int slen = (int)air_rd_uleb(src_copy, &p, end);
+            const char *sp = (const char *)(src_copy + p);
+            if (p + slen > end)
+                slen = end - p;
+            p += slen;
+            asb_reset(&rw);
+            astir_rewrite_strtab_entry(&rw, sp, slen, obj_id, local_py_names, n_local_py_names);
+            bb_uleb(&chunk_body, (unsigned long long)rw.len);
+            if (rw.len > 0)
+                bb_bytes(&chunk_body, rw.data, rw.len);
+        }
+        /* Copy bytecode records verbatim (they reference strtab by 1-based index only) */
+        if (p < end)
+            bb_bytes(&chunk_body, src_copy + p, end - p);
+
+        bb_bytes(&out, "AIR\x01", 4);
+        {
+            unsigned int cbl = (unsigned int)chunk_body.len;
+            bb_u8(&out, (unsigned char)(cbl & 0xff));
+            bb_u8(&out, (unsigned char)((cbl >> 8) & 0xff));
+            bb_u8(&out, (unsigned char)((cbl >> 16) & 0xff));
+            bb_u8(&out, (unsigned char)((cbl >> 24) & 0xff));
+        }
+        if (chunk_body.len > 0)
+            bb_bytes(&out, chunk_body.data, chunk_body.len);
+
+        tcc_free(chunk_body.data);
+        tcc_free(rw.data);
+    }
+
+    tail_off = chunk_off + chunk_len;
+    tail_len = air_sec->data_offset - tail_off;
+    if (tail_len > 0) {
+        tail_copy = tcc_malloc(tail_len);
+        memcpy(tail_copy, air_sec->data + tail_off, tail_len);
+    }
+    air_sec->data_offset = chunk_off;
+    if (out.len > 0) {
+        unsigned char *dst = section_ptr_add(air_sec, out.len);
+        memcpy(dst, out.data, out.len);
+    }
+    if (tail_len > 0) {
+        unsigned char *dst = section_ptr_add(air_sec, tail_len);
+        memcpy(dst, tail_copy, tail_len);
+        tcc_free(tail_copy);
+    }
+    tcc_free(out.data);
+    tcc_free(src_copy);
+}
+
 ST_FUNC void astir_emit_elf_section(TCCState *s1)
 {
     BinStrTab st;
