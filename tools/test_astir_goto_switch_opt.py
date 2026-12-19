@@ -442,15 +442,21 @@ int main(void){ return fa() + fb(); }
                 assert lp.returncode == 0, f"{name}/{mode}: link failed:\n{lp.stderr}"
 
                 pycode = extract_pycode(ebin)
-                assert "_SWT_811C9DC5_" not in pycode, (
-                    f"{name}/{mode}: empty-filename TU hash _SWT_811C9DC5_ found in .pycode!"
+                assert not re.search(r"_L[0-9A-F]{8}_", pycode), (
+                    f"{name}/{mode}: legacy filename-hash _L<8hex>_ found in .pycode!"
+                )
+                assert not re.search(r"_O\d+_", pycode), (
+                    f"{name}/{mode}: legacy _O<n>_ prefix found in .pycode!"
+                )
+                assert "~" not in pycode, (
+                    f"{name}/{mode}: unexpanded '~' marker found in final .pycode!"
                 )
                 assert "raise _G_" not in pycode and "except _G_" not in pycode, (
                     f"{name}/{mode}: unexpected _G_ exception in .pycode!"
                 )
-                swt_defs = re.findall(r"^(_SWT_[0-9A-F]+_\d+)\s*=", pycode, re.M)
-                assert len(swt_defs) == len(set(swt_defs)), (
-                    f"{name}/{mode}: duplicate _SWT_ definitions in .pycode: {swt_defs}"
+                swt_defs = re.findall(r"^(_u\d+__SWT_\d+)\s*=", pycode, re.M)
+                assert len(swt_defs) >= 2 and len(swt_defs) == len(set(swt_defs)), (
+                    f"{name}/{mode}: bad/duplicate _u<n>__SWT_ definitions in .pycode: {swt_defs}"
                 )
 
                 rr = subprocess.run([sys.executable, str(ELF_RUN), str(ebin)],

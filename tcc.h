@@ -769,7 +769,10 @@ struct TCCState {
     unsigned char gnu89_inline; /* treat 'extern inline' like 'static inline' */
     unsigned char unwind_tables; /* create eh_frame section */
     unsigned char astir_stack_mirror; /* -fastir-stack-mirror: keep &local in Py local + mirror to stack */
-    unsigned int ir_obj_seq; /* monotonic per-loaded-object ID for ASTIR local symbol scoping */
+    int air_chunk_count; /* number of AIR\x01 chunks loaded from .o/.a */
+    int *air_sym_u_idx;  /* per-symtab-index chunk u_idx (-1 if code-less .o) */
+    int *air_sym_orig_idx; /* per-symtab-index original .o sym_idx (>0 if from .o) */
+    int air_sym_origin_cap;
 
     /* warning switches */
     unsigned char warn_none;
@@ -1776,9 +1779,6 @@ ST_FUNC void gen_cvt_csti(int t);
 ST_FUNC void gen_increment_tcov(SValue *sv);
 ST_FUNC void gen_clear_cache(void);
 ST_FUNC void astir_emit_elf_section(TCCState *s1);
-ST_FUNC const char *astir_py_ident_pub(const char *raw, char *buf, int bufsz);
-ST_FUNC void astir_scope_loaded_chunk(Section *air_sec, unsigned long chunk_off, unsigned long chunk_len,
-                                      unsigned int obj_id, const char **local_py_names, int n_local_py_names);
 ST_FUNC void astir_mark(const char *tag);
 ST_FUNC void astir_switch_begin(SValue *sv);
 ST_FUNC void astir_switch_case(uint64_t v1, uint64_t v2, int is_unsigned);

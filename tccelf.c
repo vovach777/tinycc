@@ -3450,8 +3450,7 @@ ST_FUNC int tcc_load_object_file(TCCState *s1,
     char *strsec, *strtab;
     int stab_index, stabstr_index;
 #ifdef TCC_TARGET_ASTIR
-    Section *air_sec = NULL;
-    unsigned long air_chunk_off = 0, air_chunk_len = 0;
+    int air_obj_u_idx = -1;
 #endif
     int *old_to_new_syms;
     char *sh_name, *name;
@@ -3607,10 +3606,8 @@ invalid:
             s1->seen_execstack |=
                 SHF_ALLOC | (s->sh_flags & (SHF_WRITE|SHF_EXECINSTR));
 #ifdef TCC_TARGET_ASTIR
-        if (!strcmp(sh_name, ".astir")) {
-            air_sec = s;
-            air_chunk_off = offset;
-            air_chunk_len = size;
+        if (!strcmp(sh_name, ".astir") && size >= 8) {
+            air_obj_u_idx = s1->air_chunk_count++;
         }
 #endif
 #if defined TCC_TARGET_ARM || defined TCC_TARGET_ARM64 || defined TCC_TARGET_RISCV64
@@ -3658,15 +3655,17 @@ invalid:
 
     /* resolve symbols */
     old_to_new_syms = tcc_mallocz(nb_syms * sizeof(int));
-#ifdef TCC_TARGET_ASTIR
-    {
-        unsigned int obj_id = ++s1->ir_obj_seq;
-        char **local_py_names = NULL;
-        int n_local_py_names = 0, cap_local_py_names = 0;
-#endif
 
+
+#ifdef TCC_TARGET_ASTIR
+    int air_local_ord = 0;
+#endif
     sym = symtab + 1;
     for(i = 1; i < nb_syms; i++, sym++) {
+#ifdef TCC_TARGET_ASTIR
+        if (ELFW(ST_BIND)(sym->st_info) == STB_LOCAL)
+            air_local_ord++;
+#endif
         if (sym->st_shndx != SHN_UNDEF &&
             sym->st_shndx < SHN_LORESERVE) {
             sm = &sm_table[sym->st_shndx];
@@ -3692,45 +3691,28 @@ invalid:
         }
         /* add symbol */
         name = strtab + sym->st_name;
-#ifdef TCC_TARGET_ASTIR
-        {
-            char renamed_buf[320];
-            if (ELFW(ST_BIND)(sym->st_info) == STB_LOCAL &&
-                sym->st_shndx != SHN_UNDEF &&
-                ELFW(ST_TYPE)(sym->st_info) != STT_SECTION &&
-                ELFW(ST_TYPE)(sym->st_info) != STT_FILE &&
-                name && name[0]) {
-                char py_buf[256];
-                astir_py_ident_pub(name, py_buf, sizeof(py_buf));
-                if (n_local_py_names >= cap_local_py_names) {
-                    cap_local_py_names = cap_local_py_names ? cap_local_py_names * 2 : 16;
-                    local_py_names = tcc_realloc(local_py_names, cap_local_py_names * sizeof(char *));
-                }
-                local_py_names[n_local_py_names++] = tcc_strdup(py_buf);
-                snprintf(renamed_buf, sizeof(renamed_buf), "_O%u_%s", obj_id, py_buf);
-                name = renamed_buf;
-            }
-            sym_index = set_elf_sym(symtab_section, sym->st_value, sym->st_size,
-                                    sym->st_info, sym->st_other,
-                                    sym->st_shndx, name);
-        }
-#else
         sym_index = set_elf_sym(symtab_section, sym->st_value, sym->st_size,
                                 sym->st_info, sym->st_other,
                                 sym->st_shndx, name);
+#ifdef TCC_TARGET_ASTIR
+        if (ELFW(ST_BIND)(sym->st_info) == STB_LOCAL && sym_index > 0) {
+            if (sym_index >= s1->air_sym_origin_cap) {
+                int nc = s1->air_sym_origin_cap ? s1->air_sym_origin_cap * 2 : 64;
+                while (nc <= sym_index) nc *= 2;
+                s1->air_sym_u_idx = tcc_realloc(s1->air_sym_u_idx, nc * sizeof(int));
+                s1->air_sym_orig_idx = tcc_realloc(s1->air_sym_orig_idx, nc * sizeof(int));
+                memset(s1->air_sym_u_idx + s1->air_sym_origin_cap, 0,
+                       (nc - s1->air_sym_origin_cap) * sizeof(int));
+                memset(s1->air_sym_orig_idx + s1->air_sym_origin_cap, 0,
+                       (nc - s1->air_sym_origin_cap) * sizeof(int));
+                s1->air_sym_origin_cap = nc;
+            }
+            s1->air_sym_u_idx[sym_index] = air_obj_u_idx;
+            s1->air_sym_orig_idx[sym_index] = air_local_ord;
+        }
 #endif
         old_to_new_syms[i] = sym_index;
     }
-#ifdef TCC_TARGET_ASTIR
-        if (air_sec && air_chunk_len > 0) {
-            astir_scope_loaded_chunk(air_sec, air_chunk_off, air_chunk_len,
-                                     obj_id, (const char **)local_py_names, n_local_py_names);
-        }
-        for (i = 0; i < n_local_py_names; i++)
-            tcc_free(local_py_names[i]);
-        tcc_free(local_py_names);
-    }
-#endif
 
     /* third pass to patch relocation entries */
     for(i = 1; i < ehdr.e_shnum; i++) {

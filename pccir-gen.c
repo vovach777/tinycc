@@ -325,6 +325,23 @@ static void sanitize_sym_name(const char *raw, int sym_idx, char *buf, int bufsz
     buf[j] = 0;
 }
 
+static int pccir_local_sym_ord(int sym_idx)
+{
+    int i, ord = 0, nsyms;
+    ElfW(Sym) *syms;
+    if (!symtab_section || !symtab_section->data || sym_idx <= 0)
+        return sym_idx;
+    nsyms = (int)(symtab_section->data_offset / sizeof(ElfW(Sym)));
+    if (sym_idx >= nsyms)
+        return sym_idx;
+    syms = (ElfW(Sym) *)symtab_section->data;
+    for (i = 1; i <= sym_idx; i++) {
+        if (ELFW(ST_BIND)(syms[i].st_info) == STB_LOCAL)
+            ord++;
+    }
+    return ord;
+}
+
 static void get_elf_sym_pcc_name(int sym_idx, char *buf, int bufsz)
 {
     if (sym_idx <= 0 || !symtab_section) {
@@ -334,8 +351,9 @@ static void get_elf_sym_pcc_name(int sym_idx, char *buf, int bufsz)
     ElfW(Sym) *esym = &((ElfW(Sym) *)symtab_section->data)[sym_idx];
     const char *raw = (const char *)symtab_section->link->data + esym->st_name;
     if (ELFW(ST_BIND)(esym->st_info) == STB_LOCAL && bufsz > 2) {
-        buf[0] = '~';
-        sanitize_sym_name(raw, sym_idx, buf + 1, bufsz - 1);
+        char tmp[220];
+        sanitize_sym_name(raw, sym_idx, tmp, sizeof(tmp));
+        snprintf(buf, bufsz, "~s%d_%s", pccir_local_sym_ord(sym_idx), tmp);
     } else {
         sanitize_sym_name(raw, sym_idx, buf, bufsz);
     }

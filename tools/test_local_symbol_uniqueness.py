@@ -2,6 +2,8 @@
 """Tests for link-time per-object uniqueness of local symbols (STB_LOCAL, static vars/funcs,
 _SWT_ switch tables, L.<N> literals, static inline in shared .h) on BOTH ASTIR and PCCIR."""
 import os
+import re
+import struct
 import subprocess
 import sys
 import tempfile
@@ -32,13 +34,37 @@ LIBPY_INC = find_libpy_inc()
 PY_ENV = dict(os.environ, PYTHONPATH=str((ROOT / "tools").resolve()))
 
 
+def extract_pycode(epath: Path) -> str:
+    data = epath.read_bytes()
+    e_shoff = struct.unpack_from("<Q", data, 40)[0]
+    e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHH", data, 58)
+    shstr_off = struct.unpack_from("<Q", data, e_shoff + e_shstrndx * e_shentsize + 24)[0]
+    for i in range(e_shnum):
+        off = e_shoff + i * e_shentsize
+        sh_name = struct.unpack_from("<I", data, off)[0]
+        end = data.index(b"\x00", shstr_off + sh_name)
+        if data[shstr_off + sh_name : end] == b".pycode":
+            foff, fsz = struct.unpack_from("<QQ", data, off + 24)
+            return data[foff : foff + fsz].decode("utf-8", "replace")
+    return ""
+
+
+def check_clean_python(backend: str, py_code: str, ctx: str):
+    assert not re.search(r"_L[0-9A-F]{8}_", py_code), f"{backend}/{ctx}: legacy _L<8hex>_ found!"
+    assert not re.search(r"_O\d+_", py_code), f"{backend}/{ctx}: legacy _O<n>_ found!"
+    assert not re.search(r"~[A-Za-z_]", py_code), f"{backend}/{ctx}: unexpanded ~name found!"
+
+
 def run_elf(backend: str, elf_path: Path):
     if backend == "astir":
+        pycode = extract_pycode(elf_path)
+        check_clean_python(backend, pycode, elf_path.name)
         return subprocess.run([sys.executable, str(ELF_RUN), str(elf_path)],
                               capture_output=True, text=True)
     py_code = subprocess.check_output(
         [sys.executable, str(PCCIR_TO_PY), str(elf_path)], text=True
     )
+    check_clean_python(backend, py_code, elf_path.name)
     py_path = elf_path.with_suffix(".py")
     py_path.write_text(py_code)
     return subprocess.run([sys.executable, str(py_path)],

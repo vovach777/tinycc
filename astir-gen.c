@@ -246,6 +246,25 @@ static const char *astir_py_ident(const char *raw, char *buf, int bufsz)
     return buf;
 }
 
+/* 1-based ordinal of STB_LOCAL symbol sym_idx within symtab_section.
+ * Invariant across sort_syms() (which stably partitions STB_LOCAL to 1..sh_info-1). */
+static int astir_local_sym_ord(Section *stsec, int sym_idx)
+{
+    int i, ord = 0, nsyms;
+    ElfW(Sym) *syms;
+    if (!stsec || !stsec->data || sym_idx <= 0)
+        return sym_idx;
+    nsyms = (int)(stsec->data_offset / sizeof(ElfW(Sym)));
+    if (sym_idx >= nsyms)
+        return sym_idx;
+    syms = (ElfW(Sym) *)stsec->data;
+    for (i = 1; i <= sym_idx; i++) {
+        if (ELFW(ST_BIND)(syms[i].st_info) == STB_LOCAL)
+            ord++;
+    }
+    return ord;
+}
+
 static const char *astir_sym_ident(Sym *sym, char *buf, int bufsz)
 {
     const char *raw;
@@ -258,9 +277,15 @@ static const char *astir_sym_ident(Sym *sym, char *buf, int bufsz)
         sym->c < (int)(symtab_section->data_offset / sizeof(ElfW(Sym)))) {
         ElfW(Sym) *esym = &((ElfW(Sym) *)symtab_section->data)[sym->c];
         raw = (const char *)symtab_section->link->data + esym->st_name;
-    } else {
-        raw = get_tok_str(sym->v, NULL);
+        if (ELFW(ST_BIND)(esym->st_info) == STB_LOCAL) {
+            char tmp[220];
+            astir_py_ident(raw, tmp, sizeof(tmp));
+            snprintf(buf, bufsz, "~s%d_%s", astir_local_sym_ord(symtab_section, sym->c), tmp);
+            return buf;
+        }
+        return astir_py_ident(raw, buf, bufsz);
     }
+    raw = get_tok_str(sym->v, NULL);
     return astir_py_ident(raw, buf, bufsz);
 }
 
@@ -663,28 +688,6 @@ static int brk_stk[64];
 static int brk_sp = 0;
 static AStrBuf sw_pytop_out;
 
-static unsigned int astir_tu_hash(void)
-{
-    const char *fn = NULL;
-    if (tcc_state && tcc_state->current_filename && tcc_state->current_filename[0]) {
-        fn = tcc_state->current_filename;
-    } else if (file) {
-        const BufferedFile *bf = file;
-        while (bf->prev)
-            bf = bf->prev;
-        fn = (bf->true_filename && bf->true_filename[0]) ? bf->true_filename
-           : (bf->filename[0] ? bf->filename : "");
-    } else {
-        fn = "";
-    }
-    unsigned int h = 2166136261u;
-    while (*fn) {
-        h ^= (unsigned char)*fn++;
-        h *= 16777619u;
-    }
-    return h;
-}
-
 static void asb_insert(AStrBuf *sb, int pos, const char *s, int n)
 {
     if (n <= 0 || pos < 0 || pos > sb->len)
@@ -928,13 +931,12 @@ ST_FUNC void astir_switch_end(void)
     } else {
         int def_idx = (ctx.def_idx >= 0) ? ctx.def_idx : ctx.next_idx;
         int n_single = 0, k;
-        unsigned int h = astir_tu_hash();
         for (k = 0; k < ctx.ncases; k++)
             if (ctx.cases[k].v1 == ctx.cases[k].v2)
                 n_single++;
         if (n_single > 0) {
             int first = 1;
-            asb_printf(&sw_pytop_out, "PYTOP _SWT_%08X_%d = {", h, ctx.id);
+            asb_printf(&sw_pytop_out, "PYTOP ~_SWT_%d = {", ctx.id);
             for (k = 0; k < ctx.ncases; k++) {
                 if (ctx.cases[k].v1 != ctx.cases[k].v2)
                     continue;
@@ -949,16 +951,16 @@ ST_FUNC void astir_switch_end(void)
             asb_append(&sw_pytop_out, "}\n", 2);
         }
         if (!ctx.has_range && n_single > 0) {
-            asb_printf(&hdr, "  SET _sw_%d_i:i32 = _SWT_%08X_%d.get(%s, %d)\n",
-                       ctx.id, h, ctx.id, ctx.expr_str, def_idx);
+            asb_printf(&hdr, "  SET _sw_%d_i:i32 = ~_SWT_%d.get(%s, %d)\n",
+                       ctx.id, ctx.id, ctx.expr_str, def_idx);
         } else if (!ctx.has_range) {
             asb_printf(&hdr, "  SET _sw_%d:%s = %s\n", ctx.id, ctx.expr_ty, ctx.expr_str);
             asb_printf(&hdr, "  SET _sw_%d_i:i32 = %d\n", ctx.id, def_idx);
         } else {
             asb_printf(&hdr, "  SET _sw_%d:%s = %s\n", ctx.id, ctx.expr_ty, ctx.expr_str);
             if (n_single > 0)
-                asb_printf(&hdr, "  SET _sw_%d_i:i32 = _SWT_%08X_%d.get(_sw_%d, %d)\n",
-                           ctx.id, h, ctx.id, ctx.id, def_idx);
+                asb_printf(&hdr, "  SET _sw_%d_i:i32 = ~_SWT_%d.get(_sw_%d, %d)\n",
+                           ctx.id, ctx.id, ctx.id, def_idx);
             else
                 asb_printf(&hdr, "  SET _sw_%d_i:i32 = %d\n", ctx.id, def_idx);
             for (k = 0; k < ctx.ncases; k++) {
@@ -3168,6 +3170,74 @@ static void py_emit_buffered_lines(AStrBuf *dst, int base_depth, const AStrBuf *
     }
 }
 
+/* Expand ~name -> _u{u_idx}_name in an AIR strtab entry (PCCIR LTO internal linkage pattern) */
+static char *astir_expand_tilde_str(const char *s, int slen, int u_idx)
+{
+    AStrBuf dst;
+    int i = 0;
+    memset(&dst, 0, sizeof(dst));
+    while (i < slen) {
+        char c = s[i];
+        if (c == '\'' || c == '"') {
+            char q = c;
+            asb_append(&dst, s + i, 1);
+            i++;
+            while (i < slen) {
+                char sc = s[i];
+                asb_append(&dst, s + i, 1);
+                i++;
+                if (sc == '\\' && i < slen) {
+                    asb_append(&dst, s + i, 1);
+                    i++;
+                } else if (sc == q) {
+                    break;
+                }
+            }
+            continue;
+        }
+        if (c == '~' && i + 1 < slen &&
+            ((s[i + 1] >= 'a' && s[i + 1] <= 'z') ||
+             (s[i + 1] >= 'A' && s[i + 1] <= 'Z') || s[i + 1] == '_')) {
+            int start = ++i;
+            while (i < slen &&
+                   ((s[i] >= 'a' && s[i] <= 'z') || (s[i] >= 'A' && s[i] <= 'Z') ||
+                    (s[i] >= '0' && s[i] <= '9') || s[i] == '_'))
+                i++;
+            asb_printf(&dst, "_u%d_", u_idx);
+            asb_append(&dst, s + start, i - start);
+            continue;
+        }
+        asb_append(&dst, s + i, 1);
+        i++;
+    }
+    if (!dst.data)
+        return tcc_strdup("");
+    return dst.data;
+}
+
+static int astir_format_final_sym(TCCState *s1, int sym_idx, const ElfW(Sym) *es,
+                                  const char *sname, int c_chunk_idx, char *buf, int bufsz)
+{
+    if (ELFW(ST_BIND)(es->st_info) == STB_LOCAL) {
+        int u_idx = c_chunk_idx;
+        int orig_idx;
+        char tmp[220];
+        if (sym_idx > 0 && sym_idx < s1->air_sym_origin_cap && s1->air_sym_orig_idx[sym_idx] > 0) {
+            u_idx = s1->air_sym_u_idx[sym_idx];
+            orig_idx = s1->air_sym_orig_idx[sym_idx];
+        } else {
+            orig_idx = astir_local_sym_ord(s1->symtab, sym_idx);
+        }
+        if (u_idx < 0)
+            return 0;
+        astir_py_ident(sname, tmp, sizeof(tmp));
+        snprintf(buf, bufsz, "_u%d_s%d_%s", u_idx, orig_idx, tmp);
+        return 1;
+    }
+    astir_py_ident(sname, buf, bufsz);
+    return 1;
+}
+
 static void astir_materialize_to_pycode(TCCState *s1)
 {
     Section *air_sec = find_section(s1, ".astir");
@@ -3187,6 +3257,8 @@ static void astir_materialize_to_pycode(TCCState *s1)
     asb_printf(&py, "SP = _STACK_BASE\n");
     asb_printf(&py, "HP = SP + _STACK_SZ\n");
 
+    int u_idx = 0;
+    int c_chunk_idx = s1->air_chunk_count;
     pos = 0;
     total = (int)air_sec->data_offset;
     while (pos + 8 <= total) {
@@ -3221,12 +3293,19 @@ static void astir_materialize_to_pycode(TCCState *s1)
         strtab[0] = tcc_strdup("");
         for (i = 1; i <= scount; i++) {
             int slen = (int)air_rd_uleb(air_sec->data, &p, end);
-            strtab[i] = tcc_malloc(slen + 1);
-            if (slen > 0 && p + slen <= end)
-                memcpy(strtab[i], air_sec->data + p, slen);
-            strtab[i][slen] = 0;
+            const char *raw_s = (const char *)(air_sec->data + p);
+            if (p + slen > end) slen = end - p;
+            if (slen > 0 && memchr(raw_s, '~', slen)) {
+                strtab[i] = astir_expand_tilde_str(raw_s, slen, u_idx);
+            } else {
+                strtab[i] = tcc_malloc(slen + 1);
+                if (slen > 0)
+                    memcpy(strtab[i], raw_s, slen);
+                strtab[i][slen] = 0;
+            }
             p += slen;
         }
+        u_idx++;
         for (i = 1; i <= scount; i++) {
             if (strncmp(strtab[i], "_G_", 3) == 0)
                 asb_printf(&py, "class %s(BaseException): pass\n", strtab[i]);
@@ -3813,7 +3892,8 @@ static void astir_materialize_to_pycode(TCCState *s1)
                     char sbuf[256];
                     if (!sname || !sname[0] || st_type == STT_SECTION || st_type == STT_FILE || st_type == STT_FUNC)
                         continue;
-                    astir_py_ident(sname, sbuf, sizeof(sbuf));
+                    if (!astir_format_final_sym(s1, si, es, sname, c_chunk_idx, sbuf, sizeof(sbuf)))
+                        continue;
                     if (has_data && es->st_shndx == dsec->sh_num) {
                         asb_printf(&py, "%s = _astir_data + %lu\n", sbuf, (unsigned long)es->st_value);
                     } else if (has_rodata && es->st_shndx == rosec->sh_num) {
@@ -3843,7 +3923,8 @@ static void astir_materialize_to_pycode(TCCState *s1)
                             char tbuf[256];
                             if (ttype == STT_FUNC || (tsec && tsym->st_shndx == tsec->sh_num)) {
                                 if (!tname || !tname[0]) continue;
-                                astir_py_ident(tname, tbuf, sizeof(tbuf));
+                                if (!astir_format_final_sym(s1, sym_idx, tsym, tname, c_chunk_idx, tbuf, sizeof(tbuf)))
+                                    continue;
                                 asb_printf(&py, "st_u64(%s + %lu, _fn_to_addr(%s))\n",
                                            rel_bases[ri], (unsigned long)rel->r_offset, tbuf);
                             } else if (has_data && tsym->st_shndx == dsec->sh_num) {
@@ -3875,173 +3956,6 @@ static void astir_materialize_to_pycode(TCCState *s1)
         memcpy(dst, py.data, py.len);
     }
     tcc_free(py.data);
-}
-
-ST_FUNC const char *astir_py_ident_pub(const char *raw, char *buf, int bufsz)
-{
-    return astir_py_ident(raw, buf, bufsz);
-}
-
-static int astir_is_ident_start(unsigned char c)
-{
-    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
-}
-
-static int astir_is_ident_char(unsigned char c)
-{
-    return astir_is_ident_start(c) || (c >= '0' && c <= '9');
-}
-
-static int astir_should_scope_tok(const char *tok, int len,
-                                  const char **local_py_names, int n_local_py_names)
-{
-    int i;
-    if (len > 5 && memcmp(tok, "_SWT_", 5) == 0)
-        return 1;
-    for (i = 0; i < n_local_py_names; i++) {
-        const char *ln = local_py_names[i];
-        if ((int)strlen(ln) == len && memcmp(tok, ln, len) == 0)
-            return 1;
-    }
-    return 0;
-}
-
-static void astir_rewrite_strtab_entry(AStrBuf *dst, const char *s, int slen,
-                                       unsigned int obj_id,
-                                       const char **local_py_names, int n_local_py_names)
-{
-    int i = 0;
-    while (i < slen) {
-        unsigned char c = (unsigned char)s[i];
-        /* Skip Python string literals verbatim */
-        if (c == '\'' || c == '"') {
-            char q = (char)c;
-            asb_append(dst, s + i, 1);
-            i++;
-            while (i < slen) {
-                char sc = s[i];
-                asb_append(dst, s + i, 1);
-                i++;
-                if (sc == '\\' && i < slen) {
-                    asb_append(dst, s + i, 1);
-                    i++;
-                } else if (sc == q) {
-                    break;
-                }
-            }
-            continue;
-        }
-        if (astir_is_ident_start(c)) {
-            int start = i;
-            int prev_dot = (start > 0 && s[start - 1] == '.');
-            i++;
-            while (i < slen && astir_is_ident_char((unsigned char)s[i]))
-                i++;
-            if (!prev_dot && astir_should_scope_tok(s + start, i - start, local_py_names, n_local_py_names)) {
-                asb_printf(dst, "_O%u_", obj_id);
-            }
-            asb_append(dst, s + start, i - start);
-            continue;
-        }
-        asb_append(dst, s + i, 1);
-        i++;
-    }
-}
-
-ST_FUNC void astir_scope_loaded_chunk(Section *air_sec, unsigned long chunk_off, unsigned long chunk_len,
-                                      unsigned int obj_id, const char **local_py_names, int n_local_py_names)
-{
-    BinBuf out;
-    unsigned char *src_copy;
-    int pos = 0, total = (int)chunk_len;
-    unsigned long tail_off, tail_len;
-    unsigned char *tail_copy = NULL;
-
-    if (!air_sec || !air_sec->data || chunk_len < 8 || chunk_off + chunk_len > air_sec->data_offset)
-        return;
-
-    src_copy = tcc_malloc(chunk_len);
-    memcpy(src_copy, air_sec->data + chunk_off, chunk_len);
-    memset(&out, 0, sizeof(out));
-
-    while (pos + 8 <= total) {
-        unsigned int plen;
-        int p, end, scount, i;
-        BinBuf chunk_body;
-        AStrBuf rw;
-
-        if (memcmp(src_copy + pos, "AIR\x01", 4) != 0) {
-            bb_bytes(&out, src_copy + pos, total - pos);
-            break;
-        }
-        plen = (unsigned int)src_copy[pos + 4]
-             | ((unsigned int)src_copy[pos + 5] << 8)
-             | ((unsigned int)src_copy[pos + 6] << 16)
-             | ((unsigned int)src_copy[pos + 7] << 24);
-        pos += 8;
-        if (pos + (int)plen > total) {
-            bb_bytes(&out, src_copy + pos - 8, total - (pos - 8));
-            break;
-        }
-
-        p = pos;
-        end = pos + (int)plen;
-        pos = end;
-
-        memset(&chunk_body, 0, sizeof(chunk_body));
-        memset(&rw, 0, sizeof(rw));
-
-        scount = (int)air_rd_uleb(src_copy, &p, end);
-        bb_uleb(&chunk_body, (unsigned long long)scount);
-        for (i = 1; i <= scount; i++) {
-            int slen = (int)air_rd_uleb(src_copy, &p, end);
-            const char *sp = (const char *)(src_copy + p);
-            if (p + slen > end)
-                slen = end - p;
-            p += slen;
-            asb_reset(&rw);
-            astir_rewrite_strtab_entry(&rw, sp, slen, obj_id, local_py_names, n_local_py_names);
-            bb_uleb(&chunk_body, (unsigned long long)rw.len);
-            if (rw.len > 0)
-                bb_bytes(&chunk_body, rw.data, rw.len);
-        }
-        /* Copy bytecode records verbatim (they reference strtab by 1-based index only) */
-        if (p < end)
-            bb_bytes(&chunk_body, src_copy + p, end - p);
-
-        bb_bytes(&out, "AIR\x01", 4);
-        {
-            unsigned int cbl = (unsigned int)chunk_body.len;
-            bb_u8(&out, (unsigned char)(cbl & 0xff));
-            bb_u8(&out, (unsigned char)((cbl >> 8) & 0xff));
-            bb_u8(&out, (unsigned char)((cbl >> 16) & 0xff));
-            bb_u8(&out, (unsigned char)((cbl >> 24) & 0xff));
-        }
-        if (chunk_body.len > 0)
-            bb_bytes(&out, chunk_body.data, chunk_body.len);
-
-        tcc_free(chunk_body.data);
-        tcc_free(rw.data);
-    }
-
-    tail_off = chunk_off + chunk_len;
-    tail_len = air_sec->data_offset - tail_off;
-    if (tail_len > 0) {
-        tail_copy = tcc_malloc(tail_len);
-        memcpy(tail_copy, air_sec->data + tail_off, tail_len);
-    }
-    air_sec->data_offset = chunk_off;
-    if (out.len > 0) {
-        unsigned char *dst = section_ptr_add(air_sec, out.len);
-        memcpy(dst, out.data, out.len);
-    }
-    if (tail_len > 0) {
-        unsigned char *dst = section_ptr_add(air_sec, tail_len);
-        memcpy(dst, tail_copy, tail_len);
-        tcc_free(tail_copy);
-    }
-    tcc_free(out.data);
-    tcc_free(src_copy);
 }
 
 ST_FUNC void astir_emit_elf_section(TCCState *s1)
