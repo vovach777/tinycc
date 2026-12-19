@@ -688,7 +688,7 @@ static void gen_bounds_epilog(void)
         return;
 
     /* add end of table info */
-    bounds_ptr = section_ptr_add(lbounds_section, sizeof(addr_t));
+    bounds_ptr = sec_add_rec(lbounds_section, data_addr);
     *bounds_ptr = 0;
 
     sym_data = get_sym_ref(&char_pointer_type, lbounds_section, 

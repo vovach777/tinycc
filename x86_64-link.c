@@ -258,7 +258,7 @@ ST_FUNC void relocate(TCCState *s1, ElfW_Rel *rel, int type, unsigned char *ptr,
             if (diff < -2147483648LL || diff > 2147483647LL) {
 #ifdef TCC_TARGET_PE
               /* ignore overflow with undefined weak symbols */
-              if (((ElfW(Sym)*)symtab_section->data)[sym_index].st_shndx != SHN_UNDEF)
+              if ((symtab_section->data_sym)[sym_index].st_shndx != SHN_UNDEF)
 #endif
                 tcc_error_noabort("relocation '%d' out of range", type);
             }
@@ -308,7 +308,7 @@ ST_FUNC void relocate(TCCState *s1, ElfW_Rel *rel, int type, unsigned char *ptr,
         case R_X86_64_GOTTPOFF:
             {
                 struct sym_attr *attr = get_sym_attr(s1, sym_index, 0);
-                ElfW(Sym) *sym = &((ElfW(Sym) *)symtab_section->data)[sym_index];
+                ElfW(Sym) *sym = &(symtab_section->data_sym)[sym_index];
 
                 if (!(s1->output_type & TCC_OUTPUT_DYN)
                     && sym->st_shndx != SHN_UNDEF)
@@ -348,7 +348,7 @@ ST_FUNC void relocate(TCCState *s1, ElfW_Rel *rel, int type, unsigned char *ptr,
 
                     memcpy(ptr-4, replace, sizeof(replace));
                     rel[1].r_info = ELFW(R_INFO)(0, R_X86_64_NONE);
-                    sym = &((ElfW(Sym) *)symtab_section->data)[sym_index];
+                    sym = &(symtab_section->data_sym)[sym_index];
                     sec = s1->sections[sym->st_shndx];
                     x = sym->st_value - sec->sh_addr - sec->data_offset;
                     add32le(ptr + 8, x);
@@ -387,7 +387,7 @@ ST_FUNC void relocate(TCCState *s1, ElfW_Rel *rel, int type, unsigned char *ptr,
                 if (s1->tls_end) {
                     x = val - s1->tls_end;
                 } else {
-                    ElfW(Sym) *sym = &((ElfW(Sym) *)symtab_section->data)[sym_index];
+                    ElfW(Sym) *sym = &(symtab_section->data_sym)[sym_index];
                     Section *sec = s1->sections[sym->st_shndx];
                     x = val - sec->sh_addr - sec->data_offset;
                 }

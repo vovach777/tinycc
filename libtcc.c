@@ -282,25 +282,32 @@ LIBTCCAPI void tcc_set_realloc(TCCReallocFunc *my_realloc)
 #undef tcc_realloc
 #undef tcc_mallocz
 #undef tcc_strdup
+#ifndef MEM_DEBUG
+/* the allocators return the aligned carrier; callers see void* (definitions below use (name)) */
+#define tcc_malloc(s) ((void *)tcc_malloc(s))
+#define tcc_mallocz(s) ((void *)tcc_mallocz(s))
+#define tcc_realloc(p,s) ((void *)tcc_realloc(p,s))
+#endif
 
 PUB_FUNC void tcc_free(void *ptr)
 {
     reallocator(ptr, 0);
 }
 
-PUB_FUNC void *tcc_malloc(unsigned long size)
+PUB_FUNC tcc_a8 *(tcc_malloc)(unsigned long size)
 {
-    return reallocator(0, size);
+    /* reallocator: libc realloc or a user one (tcc_set_realloc) */
+    return TCC_CHECK_ALIGNED(reallocator(0, size), 8);
 }
 
-PUB_FUNC void *tcc_realloc(void *ptr, unsigned long size)
+PUB_FUNC tcc_a8 *(tcc_realloc)(void *ptr, unsigned long size)
 {
-    return reallocator(ptr, size);
+    return TCC_CHECK_ALIGNED(reallocator(ptr, size), 8);
 }
 
-PUB_FUNC void *tcc_mallocz(unsigned long size)
+PUB_FUNC tcc_a8 *(tcc_mallocz)(unsigned long size)
 {
-    void *ptr;
+    tcc_a8 *ptr;
     ptr = tcc_malloc(size);
     if (size)
         memset(ptr, 0, size);

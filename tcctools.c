@@ -210,24 +210,24 @@ finish:
         fseek(fi, 0, SEEK_END);
         fsize = ftell(fi);
         fseek(fi, 0, SEEK_SET);
-        buf = tcc_malloc(fsize + 1);
+        ehdr = tcc_malloc(fsize + 1); /* max-aligned: the ELF header view of buf */
+        buf = (void *)ehdr;
         fread(buf, fsize, 1, fi);
         fclose(fi);
 
         // elf header
-        ehdr = (ElfW(Ehdr) *)buf;
         if (ehdr->e_ident[4] != ELFCLASSW)
         {
             fprintf(stderr, "tcc: ar: Unsupported Elf Class: %s\n", argv[i_obj]);
             goto the_end;
         }
 
-        shdr = (ElfW(Shdr) *) (buf + ehdr->e_shoff + ehdr->e_shstrndx * ehdr->e_shentsize);
+        shdr = (ElfW(Shdr) *) TCC_CHECK_ALIGNED(buf + ehdr->e_shoff + ehdr->e_shstrndx * ehdr->e_shentsize, 8); /* offset from file */
         shstr = (char *)(buf + shdr->sh_offset);
         symtab = strtab = NULL;
         for (i = 0; i < ehdr->e_shnum; i++)
         {
-            shdr = (ElfW(Shdr) *) (buf + ehdr->e_shoff + i * ehdr->e_shentsize);
+            shdr = (ElfW(Shdr) *) TCC_CHECK_ALIGNED(buf + ehdr->e_shoff + i * ehdr->e_shentsize, 8); /* offset from file */
             if (!shdr->sh_offset)
                 continue;
             if (shdr->sh_type == SHT_SYMTAB)
@@ -251,7 +251,7 @@ finish:
             //printf("symtab: info size shndx name\n");
             for (i = 1; i < nsym; i++)
             {
-                sym = (ElfW(Sym) *) (symtab + i * sizeof(ElfW(Sym)));
+                sym = (ElfW(Sym) *) TCC_CHECK_ALIGNED(symtab + i * sizeof(ElfW(Sym)), 8); /* from file */
                 if (sym->st_shndx &&
                     (sym->st_info == 0x10
                     || sym->st_info == 0x11

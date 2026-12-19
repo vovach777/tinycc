@@ -181,7 +181,7 @@ ST_FUNC void relocate(TCCState *s1, ElfW_Rel *rel, int type, unsigned char *ptr,
 {
     int sym_index = ELFW(R_SYM)(rel->r_info), esym_index;
 #ifdef DEBUG_RELOC
-    ElfW(Sym) *sym = &((ElfW(Sym) *)symtab_section->data)[sym_index];
+    ElfW(Sym) *sym = &(symtab_section->data_sym)[sym_index];
 #endif
 
     switch(type) {
@@ -252,7 +252,7 @@ ST_FUNC void relocate(TCCState *s1, ElfW_Rel *rel, int type, unsigned char *ptr,
                encode that from the default 64-bit image base, so materialize
                zero directly and let the paired ADD handle any low addend. */
             if ((off + ((uint64_t)1 << 20)) >> 21) {
-                ElfW(Sym) *sym = &((ElfW(Sym) *)symtab_section->data)[sym_index];
+                ElfW(Sym) *sym = &(symtab_section->data_sym)[sym_index];
                 if (sym->st_shndx == SHN_UNDEF
                     && ELFW(ST_BIND)(sym->st_info) == STB_WEAK) {
                     write32le(ptr, 0xd2800000 | (read32le(ptr) & 0x1f));
@@ -323,7 +323,7 @@ ST_FUNC void relocate(TCCState *s1, ElfW_Rel *rel, int type, unsigned char *ptr,
 #endif
             if (((val - addr) + ((uint64_t)1 << 27)) & ~(uint64_t)0xffffffc) {
 #ifdef TCC_TARGET_PE
-                ElfW(Sym) *sym = &((ElfW(Sym) *)symtab_section->data)[sym_index];
+                ElfW(Sym) *sym = &(symtab_section->data_sym)[sym_index];
                 if (sym->st_shndx == SHN_UNDEF
                     && ELFW(ST_BIND)(sym->st_info) == STB_WEAK) {
                     write32le(ptr, ARM64_NOP); /* nop */
@@ -331,7 +331,7 @@ ST_FUNC void relocate(TCCState *s1, ElfW_Rel *rel, int type, unsigned char *ptr,
                 }
 #endif
                 name = (char *)symtab_section->link->data +
-                    ((ElfW(Sym) *)symtab_section->data)[sym_index].st_name;
+                    (symtab_section->data_sym)[sym_index].st_name;
                 tcc_error_noabort("R_AARCH64_(JUMP|CALL)26 relocation failed"
                           " for '%s' (val=%lx, addr=%lx)",
                           name, (long)val, (long)addr);

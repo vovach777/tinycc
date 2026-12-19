@@ -206,7 +206,7 @@ ST_FUNC void relocate(TCCState *s1, ElfW_Rel *rel, int type, unsigned char *ptr,
     uint64_t off64;
     uint32_t off32;
     int sym_index = ELFW(R_SYM)(rel->r_info), esym_index;
-    ElfW(Sym) *sym = &((ElfW(Sym) *)symtab_section->data)[sym_index];
+    ElfW(Sym) *sym = &(symtab_section->data_sym)[sym_index];
 
     switch(type) {
     case R_RISCV_ALIGN:
