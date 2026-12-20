@@ -490,6 +490,25 @@ def main() -> None:
         test_6_mixed_modules_and_heap(tmp)
         test_stack_size_flag_and_pt_gnu_stack(tmp)
         test_7_fr_benchmark(tmp)
+        # Test 8: -fastir-stack-mirror skips reload for const local variables
+        c8_src = (
+            "int read_c(const int *p) { return *p; }\n"
+            "void inc_m(int *p) { *p += 1; }\n"
+            "int main(void) {\n"
+            "    const int cx = 40;\n"
+            "    int mx = 1;\n"
+            "    int r = read_c(&cx);\n"
+            "    inc_m(&mx);\n"
+            "    return r + mx;\n"
+            "}\n"
+        )
+        elf_c8 = compile_astir(c8_src, tmp, "const_mirror", ["-fastir-stack-mirror"])
+        py_c8 = elf_ir.read_elf64_sections(elf_c8.read_bytes())[".pycode"].decode("utf-8")
+        main_body = py_c8[py_c8.index("def main"):]
+        assert "cx = ld_i32(" not in main_body, "const local cx must not reload after call"
+        assert "mx = ld_i32(" in main_body, "mutable local mx must reload after call"
+        assert run_elf(elf_c8) == 42
+        print("PASS Test 8 (const local in -fastir-stack-mirror): no reload for const cx, rc=42")
         print("ALL test_local_addr_stack_frame TESTS PASSED")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

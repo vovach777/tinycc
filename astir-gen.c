@@ -556,6 +556,8 @@ static void snapshot_memory_regs(int skip_r)
 }
 
 /* Format a TCC SValue directly as a symbolic expression (no register needed!) */
+static char *astir_wrap_expr(const char *ty, const char *e);
+
 static char *sv_to_expr(SValue *sv, char *ty_out, int ty_sz)
 {
     int fr = sv->r;
@@ -577,27 +579,45 @@ static char *sv_to_expr(SValue *sv, char *ty_out, int ty_sz)
             if (ty_out) snprintf(ty_out, ty_sz, "%s", is_uns ? "u64" : "i64");
             if (is_uns) {
                 if (bit_size >= 64)
-                    res = astr_fmt("u64(%s)", raw);
-                else
-                    res = astr_fmt("u64((u64(%s) >> %d) & %llu)", raw, bit_pos,
-                                   (unsigned long long)((1ULL << bit_size) - 1));
+                    res = astir_wrap_expr("u64", raw);
+                else {
+                    char *wraw = astir_wrap_expr("u64", raw);
+                    if (bit_pos == 0)
+                        res = astr_fmt("u64(%s & %llu)", wraw,
+                                       (unsigned long long)((1ULL << bit_size) - 1));
+                    else
+                        res = astr_fmt("u64((%s >> %d) & %llu)", wraw, bit_pos,
+                                       (unsigned long long)((1ULL << bit_size) - 1));
+                    tcc_free(wraw);
+                }
             } else {
                 int shl = 64 - bit_pos - bit_size;
                 int shr = 64 - bit_size;
-                res = astr_fmt("i64(i64(u64(%s) << %d) >> %d)", raw, shl, shr);
+                char *wraw = astir_wrap_expr("u64", raw);
+                res = astr_fmt("i64(i64(%s << %d) >> %d)", wraw, shl, shr);
+                tcc_free(wraw);
             }
         } else {
             if (ty_out) snprintf(ty_out, ty_sz, "%s", is_uns ? "u32" : "i32");
             if (is_uns) {
                 if (bit_size >= 32)
-                    res = astr_fmt("u32(%s)", raw);
-                else
-                    res = astr_fmt("u32((u32(%s) >> %d) & %u)", raw, bit_pos,
-                                   (unsigned int)((1U << bit_size) - 1));
+                    res = astir_wrap_expr("u32", raw);
+                else {
+                    char *wraw = astir_wrap_expr("u32", raw);
+                    if (bit_pos == 0)
+                        res = astr_fmt("u32(%s & %u)", wraw,
+                                       (unsigned int)((1U << bit_size) - 1));
+                    else
+                        res = astr_fmt("u32((%s >> %d) & %u)", wraw, bit_pos,
+                                       (unsigned int)((1U << bit_size) - 1));
+                    tcc_free(wraw);
+                }
             } else {
                 int shl = 32 - bit_pos - bit_size;
                 int shr = 32 - bit_size;
-                res = astr_fmt("i32(i32(u32(%s) << %d) >> %d)", raw, shl, shr);
+                char *wraw = astir_wrap_expr("u32", raw);
+                res = astr_fmt("i32(i32(%s << %d) >> %d)", wraw, shl, shr);
+                tcc_free(wraw);
             }
         }
         tcc_free(raw);
@@ -667,7 +687,10 @@ static char *sv_to_expr(SValue *sv, char *ty_out, int ty_sz)
         } else {
             const char *sname = lookup_slot(sv->c.i, ty);
             const char *sty = lookup_slot_ty(sv->c.i, ty);
-            return astr_fmt("addr(%s:%s)", sname, sty);
+            int is_const = (sv->type.t & VT_CONSTANT) ||
+                           ((sv->type.t & VT_BTYPE) == VT_PTR && sv->type.ref &&
+                            (sv->type.ref->type.t & VT_CONSTANT));
+            return astr_fmt(is_const ? "addr(%s:c_%s)" : "addr(%s:%s)", sname, sty);
         }
     }
     if (v == VT_LLOCAL) {
@@ -1437,6 +1460,149 @@ ST_FUNC void load(int r, SValue *sv)
     set_reg(r, e, ty, hc);
 }
 
+/* Check if expression e is a single balanced call `pfx(...)` covering the whole string. */
+static int astir_is_whole_call(const char *e, const char *pfx)
+{
+    size_t plen = strlen(pfx);
+    const char *p;
+    int depth = 0;
+    if (strncmp(e, pfx, plen) != 0 || e[plen] != '(')
+        return 0;
+    for (p = e + plen; *p; p++) {
+        if (*p == '(') depth++;
+        else if (*p == ')') {
+            depth--;
+            if (depth == 0)
+                return p[1] == '\0';
+        } else if (*p == '\'' || *p == '"') {
+            char q = *p++;
+            while (*p && *p != q) {
+                if (*p == '\\' && p[1]) p++;
+                p++;
+            }
+            if (!*p) return 0;
+        }
+    }
+    return 0;
+}
+
+/* Return canonical ASTIR type if e is already a whole-expression cast or typed load. */
+static const char *astir_expr_known_ty(const char *e)
+{
+    static const char *const tys[] = {
+        "i8", "u8", "i16", "u16", "i32", "u32", "i64", "u64", "ptr", "f32", "f64"
+    };
+    int i;
+    char buf[16];
+    if (!e || !e[0]) return NULL;
+    for (i = 0; i < (int)(sizeof(tys) / sizeof(tys[0])); i++) {
+        if (astir_is_whole_call(e, tys[i]))
+            return tys[i];
+        snprintf(buf, sizeof(buf), "ld_%s", tys[i]);
+        if (astir_is_whole_call(e, buf))
+            return tys[i];
+        snprintf(buf, sizeof(buf), "ldu_%s", tys[i]);
+        if (astir_is_whole_call(e, buf))
+            return tys[i];
+    }
+    /* Bare identifier matching a known non-param, non-agg, non-_tmp local slot */
+    if ((e[0] >= 'a' && e[0] <= 'z') || (e[0] >= 'A' && e[0] <= 'Z') || e[0] == '_') {
+        const char *p = e + 1;
+        while ((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
+               (*p >= '0' && *p <= '9') || *p == '_')
+            p++;
+        if (*p == '\0' && strncmp(e, "_tmp", 4) != 0) {
+            for (i = 0; i < nb_cur_locals; i++) {
+                if (!cur_locals[i].is_param && !cur_locals[i].is_agg &&
+                    strcmp(cur_locals[i].name, e) == 0)
+                    return cur_locals[i].ty;
+            }
+        }
+    }
+    return NULL;
+}
+
+/* True if every value of src_ty is already an exact valid value of dst_ty in Python. */
+static int astir_ty_subset(const char *src_ty, const char *dst_ty)
+{
+    if (!src_ty || !dst_ty) return 0;
+    if (strcmp(src_ty, dst_ty) == 0) return 1;
+    if (strcmp(src_ty, "bool") == 0)
+        return strcmp(dst_ty, "i8") == 0 || strcmp(dst_ty, "u8") == 0 ||
+               strcmp(dst_ty, "i16") == 0 || strcmp(dst_ty, "u16") == 0 ||
+               strcmp(dst_ty, "i32") == 0 || strcmp(dst_ty, "u32") == 0 ||
+               strcmp(dst_ty, "i64") == 0 || strcmp(dst_ty, "u64") == 0 ||
+               strcmp(dst_ty, "ptr") == 0;
+    if ((strcmp(src_ty, "u64") == 0 && strcmp(dst_ty, "ptr") == 0) ||
+        (strcmp(src_ty, "ptr") == 0 && strcmp(dst_ty, "u64") == 0))
+        return 1;
+    if (strcmp(dst_ty, "i16") == 0)
+        return strcmp(src_ty, "i8") == 0 || strcmp(src_ty, "u8") == 0;
+    if (strcmp(dst_ty, "u16") == 0)
+        return strcmp(src_ty, "u8") == 0;
+    if (strcmp(dst_ty, "i32") == 0)
+        return strcmp(src_ty, "i8") == 0 || strcmp(src_ty, "u8") == 0 ||
+               strcmp(src_ty, "i16") == 0 || strcmp(src_ty, "u16") == 0;
+    if (strcmp(dst_ty, "u32") == 0)
+        return strcmp(src_ty, "u8") == 0 || strcmp(src_ty, "u16") == 0;
+    if (strcmp(dst_ty, "i64") == 0)
+        return strcmp(src_ty, "i8") == 0 || strcmp(src_ty, "u8") == 0 ||
+               strcmp(src_ty, "i16") == 0 || strcmp(src_ty, "u16") == 0 ||
+               strcmp(src_ty, "i32") == 0 || strcmp(src_ty, "u32") == 0;
+    if (strcmp(dst_ty, "u64") == 0 || strcmp(dst_ty, "ptr") == 0)
+        return strcmp(src_ty, "u8") == 0 || strcmp(src_ty, "u16") == 0 ||
+               strcmp(src_ty, "u32") == 0;
+    return 0;
+}
+
+/* True if e is a plain decimal integer literal whose value fits in dst_ty. */
+static int astir_lit_fits_ty(const char *e, const char *dst_ty)
+{
+    const char *p = e;
+    int neg = 0;
+    unsigned long long uv = 0;
+    if (!e || !e[0] || !dst_ty) return 0;
+    if (strcmp(dst_ty, "f32") == 0 || strcmp(dst_ty, "f64") == 0 || strcmp(dst_ty, "bool") == 0)
+        return 0;
+    if (*p == '-') { neg = 1; p++; }
+    if (!(*p >= '0' && *p <= '9')) return 0;
+    while (*p) {
+        unsigned int d;
+        if (!(*p >= '0' && *p <= '9')) return 0;
+        d = (unsigned int)(*p - '0');
+        if (uv > (18446744073709551615ULL - d) / 10ULL)
+            return 0;
+        uv = uv * 10ULL + d;
+        p++;
+    }
+    if (strcmp(dst_ty, "i8") == 0)  return neg ? uv <= 128ULL : uv <= 127ULL;
+    if (strcmp(dst_ty, "u8") == 0)  return !neg && uv <= 255ULL;
+    if (strcmp(dst_ty, "i16") == 0) return neg ? uv <= 32768ULL : uv <= 32767ULL;
+    if (strcmp(dst_ty, "u16") == 0) return !neg && uv <= 65535ULL;
+    if (strcmp(dst_ty, "i32") == 0) return neg ? uv <= 2147483648ULL : uv <= 2147483647ULL;
+    if (strcmp(dst_ty, "u32") == 0) return !neg && uv <= 4294967295ULL;
+    if (strcmp(dst_ty, "i64") == 0) return neg ? uv <= 9223372036854775808ULL : uv <= 9223372036854775807ULL;
+    if (strcmp(dst_ty, "u64") == 0 || strcmp(dst_ty, "ptr") == 0) return !neg;
+    return 0;
+}
+
+static int astir_expr_needs_wrap(const char *ty, const char *e)
+{
+    const char *kty;
+    if (!ty || !e) return 1;
+    if (astir_lit_fits_ty(e, ty)) return 0;
+    kty = astir_expr_known_ty(e);
+    if (kty && astir_ty_subset(kty, ty)) return 0;
+    return 1;
+}
+
+static char *astir_wrap_expr(const char *ty, const char *e)
+{
+    if (!astir_expr_needs_wrap(ty, e))
+        return astr_fmt("%s", e);
+    return astr_fmt("%s(%s)", ty, e);
+}
+
 ST_FUNC void store(int r, SValue *sv)
 {
     int fr = sv->r;
@@ -1479,11 +1645,12 @@ ST_FUNC void store(int r, SValue *sv)
             snapshot_dependent_regs(name, r);
             if (strcmp(ty, "bool") == 0)
                 asb_printf(&func_body, "  SET %s:%s = (1 if ((%s) != 0) else 0)\n", name, ty, val);
-            else if (strcmp(ty, "i8") == 0 || strcmp(ty, "u8") == 0 ||
-                     strcmp(ty, "i16") == 0 || strcmp(ty, "u16") == 0 ||
-                     strcmp(ty, "i32") == 0 || strcmp(ty, "u32") == 0 ||
-                     strcmp(ty, "i64") == 0 || strcmp(ty, "u64") == 0 ||
-                     strcmp(ty, "f32") == 0 || strcmp(ty, "f64") == 0)
+            else if ((strcmp(ty, "i8") == 0 || strcmp(ty, "u8") == 0 ||
+                      strcmp(ty, "i16") == 0 || strcmp(ty, "u16") == 0 ||
+                      strcmp(ty, "i32") == 0 || strcmp(ty, "u32") == 0 ||
+                      strcmp(ty, "i64") == 0 || strcmp(ty, "u64") == 0 ||
+                      strcmp(ty, "f32") == 0 || strcmp(ty, "f64") == 0) &&
+                     astir_expr_needs_wrap(ty, val))
                 asb_printf(&func_body, "  SET %s:%s = %s(%s)\n", name, ty, ty, val);
             else
                 asb_printf(&func_body, "  SET %s:%s = %s\n", name, ty, val);
@@ -1592,18 +1759,28 @@ static void gen_binop_common(int op, int is_fp)
         res = astr_fmt("%s(_c_div(%s, %s))", res_ty, e1, e2);
     } else if (op == TOK_UDIV) {
         const char *uty = (strcmp(res_ty, "u64") == 0 || strcmp(res_ty, "i64") == 0 || strcmp(res_ty, "ptr") == 0) ? "u64" : "u32";
-        res = astr_fmt("%s(%s(%s) // %s(%s))", res_ty, uty, e1, uty, e2);
+        char *w1 = astir_wrap_expr(uty, e1), *w2 = astir_wrap_expr(uty, e2);
+        res = astr_fmt("%s(%s // %s)", res_ty, w1, w2);
+        tcc_free(w1); tcc_free(w2);
     } else if (op == '%') {
         res = astr_fmt("%s(_c_mod(%s, %s))", res_ty, e1, e2);
     } else if (op == TOK_UMOD) {
         const char *uty = (strcmp(res_ty, "u64") == 0 || strcmp(res_ty, "i64") == 0 || strcmp(res_ty, "ptr") == 0) ? "u64" : "u32";
-        res = astr_fmt("%s(%s(%s) %% %s(%s))", res_ty, uty, e1, uty, e2);
+        char *w1 = astir_wrap_expr(uty, e1), *w2 = astir_wrap_expr(uty, e2);
+        res = astr_fmt("%s(%s %% %s)", res_ty, w1, w2);
+        tcc_free(w1); tcc_free(w2);
     } else if (op == TOK_SHR) {
         const char *uty = (strcmp(res_ty, "u64") == 0 || strcmp(res_ty, "i64") == 0 || strcmp(res_ty, "ptr") == 0) ? "u64" : "u32";
-        res = astr_fmt("%s(%s(%s) >> (%s))", res_ty, uty, e1, e2);
+        char *w1 = astir_wrap_expr(uty, e1);
+        res = astr_fmt("%s(%s >> (%s))", res_ty, w1, e2);
+        tcc_free(w1);
     } else if (op == TOK_SAR) {
         const char *sty = (strcmp(res_ty, "u64") == 0 || strcmp(res_ty, "i64") == 0 || strcmp(res_ty, "ptr") == 0) ? "i64" : "i32";
-        res = astr_fmt("%s(%s(%s) >> (%s))", res_ty, sty, e1, e2);
+        char *w1 = astir_wrap_expr(sty, e1);
+        res = astr_fmt("%s(%s >> (%s))", res_ty, w1, e2);
+        tcc_free(w1);
+    } else if ((op == '+' || op == '-') && strcmp(e2, "0") == 0) {
+        res = astir_wrap_expr(res_ty, e1);
     } else {
         res = astr_fmt("%s(%s %s %s)", res_ty, e1, os, e2);
     }
@@ -1624,7 +1801,7 @@ ST_FUNC void gen_cvt_csti(int t)
     int hc = get_reg_has_call(r);
     char *e = (strcmp(ty, "bool") == 0)
         ? astr_fmt("(1 if (%s != 0) else 0)", get_reg_expr(r))
-        : astr_fmt("%s(%s)", ty, get_reg_expr(r));
+        : astir_wrap_expr(ty, get_reg_expr(r));
     clear_reg_has_call(r);
     set_reg(r, e, ty, hc);
 }
@@ -1633,7 +1810,7 @@ ST_FUNC void gen_cvt_sxtw(void)
 {
     int r = gv(RC_INT);
     int hc = get_reg_has_call(r);
-    char *e = astr_fmt("i64(%s)", get_reg_expr(r));
+    char *e = astir_wrap_expr("i64", get_reg_expr(r));
     clear_reg_has_call(r);
     set_reg(r, e, "i64", hc);
 }
@@ -1671,7 +1848,7 @@ ST_FUNC void gen_cvt_ftof(int t)
     int r = gv(RC_FLOAT);
     CType ct = { t, NULL };
     const char *ty = astir_ty(&ct);
-    { int hc = get_reg_has_call(r); char *ce = astr_fmt("%s(%s)", ty, get_reg_expr(r)); clear_reg_has_call(r); set_reg(r, ce, ty, hc); }
+    { int hc = get_reg_has_call(r); char *ce = astir_wrap_expr(ty, get_reg_expr(r)); clear_reg_has_call(r); set_reg(r, ce, ty, hc); }
 }
 
 ST_FUNC void astir_on_cast(const CType *src_ty, const CType *dst_ty)
@@ -1947,19 +2124,19 @@ static void astir_emit_eb_check(AStrBuf *out, const GotoSpan *spans, const int *
     }
     if (parent_eb >= 0) {
         asb_printf(out, "  @IF_COND\n");
-        asb_printf(out, "  COND i32(_eb_%d != 0)\n", spans[si].eb_id);
+        asb_printf(out, "  COND (_eb_%d != 0)\n", spans[si].eb_id);
         asb_printf(out, "  @IF_THEN\n");
         asb_printf(out, "  SET _eb_%d:i32 = _eb_%d\n", parent_eb, spans[si].eb_id);
         asb_printf(out, "  @BREAK\n");
         asb_printf(out, "  @IF_END\n");
     } else {
         asb_printf(out, "  @IF_COND\n");
-        asb_printf(out, "  COND i32(_eb_%d == 1)\n", spans[si].eb_id);
+        asb_printf(out, "  COND (_eb_%d == 1)\n", spans[si].eb_id);
         asb_printf(out, "  @IF_THEN\n");
         asb_printf(out, "  @BREAK\n");
         asb_printf(out, "  @IF_END\n");
         asb_printf(out, "  @IF_COND\n");
-        asb_printf(out, "  COND i32(_eb_%d == 2)\n", spans[si].eb_id);
+        asb_printf(out, "  COND (_eb_%d == 2)\n", spans[si].eb_id);
         asb_printf(out, "  @IF_THEN\n");
         asb_printf(out, "  @CONTINUE\n");
         asb_printf(out, "  @IF_END\n");
@@ -3008,6 +3185,7 @@ typedef struct {
     int off;
     int size;
     int align;
+    int is_const;
 } AddrVar;
 
 static int astir_is_scalar_ty(const char *ty)
@@ -3053,17 +3231,28 @@ static void parse_agg_ty(const char *tb, int *sz_out, int *al_out)
 
 static void add_addr_var(AddrVar *av, int *nav, int max_av, const char *name, int nlen, const char *ty, int tlen)
 {
+    char tb[24];
+    const char *tstr = NULL;
+    int ic = 0;
     int idx = find_addr_var(av, *nav, name, nlen);
+    if (tlen > 0 && tlen < 23) {
+        memcpy(tb, ty, tlen);
+        tb[tlen] = 0;
+        if (memcmp(tb, "c_", 2) == 0) {
+            ic = 1;
+            tstr = tb + 2;
+        } else {
+            tstr = tb;
+        }
+    }
     if (idx >= 0) {
-        if (tlen > 0 && tlen < 23) {
-            char tb[24];
-            memcpy(tb, ty, tlen);
-            tb[tlen] = 0;
-            if (memcmp(tb, "agg", 3) == 0 && memcmp(av[idx].ty, "agg", 3) != 0) {
-                snprintf(av[idx].ty, sizeof(av[idx].ty), "%s", tb);
-                parse_agg_ty(tb, &av[idx].size, &av[idx].align);
-            } else if (astir_is_scalar_ty(tb) && !astir_is_scalar_ty(av[idx].ty) && memcmp(av[idx].ty, "agg", 3) != 0) {
-                snprintf(av[idx].ty, sizeof(av[idx].ty), "%s", tb);
+        if (!ic) av[idx].is_const = 0;
+        if (tstr) {
+            if (memcmp(tstr, "agg", 3) == 0 && memcmp(av[idx].ty, "agg", 3) != 0) {
+                snprintf(av[idx].ty, sizeof(av[idx].ty), "%s", tstr);
+                parse_agg_ty(tstr, &av[idx].size, &av[idx].align);
+            } else if (astir_is_scalar_ty(tstr) && !astir_is_scalar_ty(av[idx].ty) && memcmp(av[idx].ty, "agg", 3) != 0) {
+                snprintf(av[idx].ty, sizeof(av[idx].ty), "%s", tstr);
             }
         }
         return;
@@ -3073,9 +3262,9 @@ static void add_addr_var(AddrVar *av, int *nav, int max_av, const char *name, in
     idx = (*nav)++;
     memcpy(av[idx].name, name, nlen);
     av[idx].name[nlen] = 0;
-    if (tlen > 0 && tlen < 23) {
-        memcpy(av[idx].ty, ty, tlen);
-        av[idx].ty[tlen] = 0;
+    av[idx].is_const = ic;
+    if (tstr && tstr[0]) {
+        snprintf(av[idx].ty, sizeof(av[idx].ty), "%s", tstr);
     } else {
         snprintf(av[idx].ty, sizeof(av[idx].ty), "i64");
     }
@@ -3168,6 +3357,8 @@ static void py_emit_mirror_sync(AStrBuf *out, int depth, int in_for_step,
     if (!mask) return;
     for (i = 0; i < cur_nav && i < 64; i++) {
         if (!(mask & (1ULL << i)) || i == skip_idx)
+            continue;
+        if (is_reload && cur_av[i].is_const)
             continue;
         if (!in_for_step)
             py_indent(out, depth);

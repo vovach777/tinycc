@@ -219,7 +219,59 @@ int main(void) {
 }
 """, expected_rc=42)
 
-    print("ALL 9 TCC-IN-PYTHON & SELF-HOST DEFECT REGRESSION TESTS PASSED!")
+    # Test 10: Redundant type-wrapper elision preserves exact C overflow/narrowing semantics
+    # and does not emit redundant i32(const), T(T(...)), T(ld_T(...)), or u32(ld_u16(...)).
+    wrap_src = """
+#include <stdint.h>
+struct BF { unsigned short a : 5; int b : 6; };
+static int work(struct BF *p, int *arr) {
+    int x = 42;
+    int y = x;
+    int64_t z = y;
+    uint32_t u = (uint32_t)y;
+    int32_t s = (int32_t)0x80000000u;
+    uint8_t b = (uint8_t)(x + 250);
+    int v = arr[0];
+    int bf = p->a + p->b;
+    uint32_t q = u / 3u;
+    int32_t sh = s >> 31;
+    return (int)(z + (int64_t)q + (int64_t)b + (int64_t)v + (int64_t)bf + (int64_t)sh);
+}
+int main(void) {
+    struct BF bf = { 17, -5 };
+    int arr[2] = { 10, 20 };
+    /* 42 + 14 + 36 + 10 + 12 + (-1) = 113 */
+    return work(&bf, arr) == 113 ? 42 : 1;
+}
+"""
+    run_both("d10_wrapper_elision_semantics", wrap_src, expected_rc=42)
+    with tempfile.TemporaryDirectory() as td:
+        cfile = os.path.join(td, "wrap.c")
+        efile = os.path.join(td, "wrap.elf")
+        with open(cfile, "w") as f:
+            f.write(wrap_src)
+        subprocess.run([str(ASTIR), "-D__x86_64__", "-Iinclude", "-I/usr/include/x86_64-linux-gnu", "-o", efile, cfile], check=True)
+        with open(efile, "rb") as f:
+            data = f.read()
+        import struct, re
+        e_shoff = struct.unpack_from("<Q", data, 40)[0]
+        e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHH", data, 58)
+        shstr_off = struct.unpack_from("<Q", data, e_shoff + e_shstrndx * e_shentsize + 24)[0]
+        pycode = ""
+        for i in range(e_shnum):
+            off = e_shoff + i * e_shentsize
+            sh_name, _, _, _, sh_offset, sh_size = struct.unpack_from("<IIQQQQ", data, off)
+            end = data.index(b"\x00", shstr_off + sh_name)
+            if data[shstr_off + sh_name:end] == b".pycode":
+                pycode = data[sh_offset:sh_offset + sh_size].decode("utf-8", "replace")
+                break
+        assert "i32(42)" not in pycode, f"redundant i32(42) in pycode:\n{pycode}"
+        assert "i32(x)" not in pycode, f"redundant i32(x) in pycode:\n{pycode}"
+        assert "i64(y)" not in pycode, f"redundant i64(y) in pycode:\n{pycode}"
+        assert not re.search(r"\bu32\(ld_u16\([^)]+\)\)", pycode), f"redundant u32(ld_u16(...)) in pycode:\n{pycode}"
+        assert "v = ld_i32(arr)" in pycode, f"expected clean v = ld_i32(arr) in pycode:\n{pycode}"
+
+    print("ALL 10 TCC-IN-PYTHON & SELF-HOST DEFECT REGRESSION TESTS PASSED!")
 
 
 if __name__ == "__main__":
