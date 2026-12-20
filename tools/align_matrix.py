@@ -157,6 +157,28 @@ case("r_typeof_wv_ok", RS + "int f(void){ __typeof__(&w.v) pv = &w.v; pv->x = 3;
 case("r_wv_decl_p4_err", RS + "int f(void){ struct V *pv = &w.v; return pv->x; }", expect="err")
 case("r_is_aligned_fold2", RS + "int f(void){ return __builtin_is_aligned(&p2.b, 2); }", run=False)
 
+# --- integer trailing-zero (tz) arithmetic alignment provenance ---
+case("tz_shl2_int",       "int f(void){ static int a[4]={11,22,33,44}; volatile int n=2; int *p=(int*)((char*)a + (n << 2)); return *p; }", path="fast")
+case("tz_shl3_i64",       "int f(void){ static i64 a[4]={10,20,30,40}; volatile int n=2; i64 *p=(i64*)((char*)a + (n << 3)); return (int)*p; }", path="fast")
+case("tz_mul4_int",       "int f(void){ static int a[4]={11,22,33,44}; volatile int n=3; int *p=(int*)((char*)a + n * 4); return *p; }", path="fast")
+case("tz_mul8_i64",       "int f(void){ static i64 a[4]={10,20,30,40}; volatile int n=3; i64 *p=(i64*)((char*)a + n * 8); return (int)*p; }", path="fast")
+case("tz_and_mask4",      "int f(void){ static int a[4]={11,22,33,44}; volatile int n=9; int *p=(int*)((char*)a + (n & ~3)); return *p; }", path="fast")
+case("tz_and_mask8",      "int f(void){ static i64 a[4]={10,20,30,40}; volatile int n=17; i64 *p=(i64*)((char*)a + (n & ~7)); return (int)*p; }", path="fast")
+case("tz_align_up8",      "int f(void){ static i64 a[4]={10,20,30,40}; volatile int n=9; i64 *p=(i64*)((char*)a + ((n + 7) & ~7)); return (int)*p; }", path="fast")
+case("tz_add_combo",      "int f(void){ static int a[8]={0,1,2,3,4,5,6,7}; volatile int n=1; int *p=(int*)((char*)a + ((n << 2) + 8)); return *p; }", path="fast")
+case("tz_sub_neg",        "int f(void){ static i64 a[4]={10,20,30,40}; volatile int n=1; i64 *p=(i64*)((char*)(a + 2) + (-(n << 3))); return (int)*p; }", path="fast")
+case("tz_mul_chain",      "int f(void){ static i64 a[4]={10,20,30,40}; volatile int n=1, m=1; i64 *p=(i64*)((char*)a + ((n << 1) * (m << 2))); return (int)*p; }", path="fast")
+case("tz_or_aligned",     "int f(void){ static int a[4]={11,22,33,44}; volatile int n=1; int *p=(int*)((char*)a + ((n << 3) | 4)); return *p; }", path="fast")
+case("tz_short_shl1",     "int f(void){ static int a[4]={11,22,33,44}; volatile int n=2; int *p=(int*)((short*)a + (n << 1)); return *p; }", path="fast")
+case("tz_cast_widen",     "int f(void){ static i64 a[4]={10,20,30,40}; volatile int n=2; i64 *p=(i64*)((char*)a + (unsigned long)(n << 3)); return (int)*p; }", path="fast")
+case("tz_ternary_min",    "int f(void){ static int a[4]={11,22,33,44}; volatile int c=0, n=1, m=3; int *p=(int*)((char*)a + (c ? (n << 3) : (m << 2))); return *p; }", path="fast")
+case("tz_ternary_err",    "int f(void){ static i64 a[4]={10,20,30,40}; volatile int c=1, n=1, m=1; i64 *p=(i64*)((char*)a + (c ? (n << 3) : (m << 2))); return (int)*p; }", "err")
+case("tz_mask4_i64_err",  "int f(void){ static i64 a[4]={10,20,30,40}; volatile int n=8; i64 *p=(i64*)((char*)a + (n & ~3)); return (int)*p; }", "err")
+case("tz_add_odd_err",    "int f(void){ static int a[4]={11,22,33,44}; volatile int n=1; int *p=(int*)((char*)a + ((n << 2) + 2)); return *p; }", "err")
+case("tz_or_odd_err",     "int f(void){ static int a[4]={11,22,33,44}; volatile int n=1; int *p=(int*)((char*)a + ((n << 3) | 1)); return *p; }", "err")
+case("tz_shr_reset_err",  "int f(void){ static int a[4]={11,22,33,44}; volatile int n=1; int *p=(int*)((char*)a + ((n << 3) >> 1)); return *p; }", "err")
+case("tz_bool_reset_err", "int f(void){ static int a[4]={11,22,33,44}; volatile int n=1; int *p=(int*)((char*)a + (int)(_Bool)(n << 3)); return *p; }", "err")
+
 
 def sh(cmd, cwd=None):
     return subprocess.run(cmd, cwd=cwd, env=ENV, capture_output=True, text=True, timeout=120)

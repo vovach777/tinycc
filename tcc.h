@@ -494,6 +494,7 @@ typedef struct SValue {
     unsigned short r2;     /* second register, used for 'long long'
                               type. If not used, set to VT_CONST */
     unsigned short eff_align; /* effective alignment of lvalue (field/aligned var), 0=type default */
+    unsigned char int_tz;     /* proven trailing zero bits of integer rvalue (0..63, 64=exact 0) */
     union {
       struct { int jtrue, jfalse; }; /* forward jmps */
       CValue c;         /* constant, if VT_CONST */

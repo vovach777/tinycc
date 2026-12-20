@@ -887,6 +887,45 @@ static void vcheck_cmp(void)
         gv(RC_INT);
 }
 
+static int int_btype_bits(int bt)
+{
+    switch (bt & VT_BTYPE) {
+    case VT_BOOL:  return 1;
+    case VT_BYTE:  return 8;
+    case VT_SHORT: return 16;
+    case VT_INT:   return 32;
+    case VT_LLONG: return 64;
+    }
+    return 0;
+}
+
+static unsigned char int_const_tz(uint64_t v, int bt)
+{
+    int w = int_btype_bits(bt);
+    unsigned char tz = 0;
+    if (w <= 0)
+        return 0;
+    if (w < 64)
+        v &= ((1ULL << w) - 1ULL);
+    if (v == 0)
+        return 64;
+    while ((v & 1ULL) == 0) {
+        tz++;
+        v >>= 1;
+    }
+    return tz;
+}
+
+static unsigned char svalue_int_tz(const SValue *sv)
+{
+    int bt = sv->type.t & VT_BTYPE;
+    if (!is_integer_btype(bt))
+        return 0;
+    if ((sv->r & (VT_VALMASK | VT_LVAL | VT_SYM)) == VT_CONST)
+        return int_const_tz((uint64_t)sv->c.i, bt);
+    return sv->int_tz;
+}
+
 static void vsetc(CType *type, int r, CValue *vc)
 {
     if (vtop >= vstack + (VSTACK_SIZE - 1))
@@ -899,6 +938,10 @@ static void vsetc(CType *type, int r, CValue *vc)
     vtop->c = *vc;
     vtop->sym = NULL;
     vtop->eff_align = 0;
+    vtop->int_tz = ((r & (VT_VALMASK | VT_LVAL | VT_SYM)) == VT_CONST &&
+                    is_integer_btype(type->t & VT_BTYPE))
+                   ? int_const_tz((uint64_t)vc->i, type->t & VT_BTYPE)
+                   : 0;
 }
 
 ST_FUNC void vswap(void)
@@ -3431,7 +3474,9 @@ redo:
                         }
                     } else {
                         int esz_a = elem_sz & -elem_sz;
-                        delta_a = (esz_a < src_a) ? esz_a : src_a;
+                        unsigned char idx_tz = svalue_int_tz(vtop);
+                        uint64_t step_a = (idx_tz >= 15) ? (uint64_t)src_a : ((uint64_t)esz_a << idx_tz);
+                        delta_a = (step_a >= (uint64_t)src_a) ? src_a : (int)step_a;
                     }
                     if (delta_a < src_a)
                         set_ptr_effective_align(&type1, delta_a);
@@ -3495,15 +3540,65 @@ redo:
         gen_cast_s(t);
         vswap();
         gen_cast_s(t2);
-        if (is_float(t))
-            gen_opif(op);
-        else
-            gen_opic(op);
-        if (op_class == CMP_OP) {
-            /* relational op: the result is an int */
-            vtop->type.t = VT_INT;
-        } else {
-            vtop->type.t = t;
+        {
+            unsigned char res_tz = 0;
+            if (!is_float(t) && op_class != CMP_OP) {
+                unsigned char tz1 = svalue_int_tz(vtop - 1);
+                unsigned char tz2 = svalue_int_tz(vtop);
+                int r_is_const = ((vtop->r & (VT_VALMASK | VT_LVAL | VT_SYM)) == VT_CONST);
+                int64_t r_val = r_is_const ? vtop->c.i : 0;
+                int wbits = int_btype_bits(t);
+                switch (op) {
+                case '+':
+                case '-':
+                case '|':
+                case '^':
+                    res_tz = (tz1 < tz2) ? tz1 : tz2;
+                    break;
+                case '*':
+                    if (tz1 == 64 || tz2 == 64) {
+                        res_tz = 64;
+                    } else {
+                        int sum = (int)tz1 + (int)tz2;
+                        res_tz = (unsigned char)(sum > 64 ? 64 : sum);
+                    }
+                    break;
+                case '&':
+                    res_tz = (tz1 > tz2) ? tz1 : tz2;
+                    break;
+                case TOK_SHL:
+                    if (tz1 == 64) {
+                        res_tz = 64;
+                    } else if (r_is_const && r_val >= 0 && r_val < wbits) {
+                        int sum = (int)tz1 + (int)r_val;
+                        res_tz = (unsigned char)(sum > 64 ? 64 : sum);
+                    } else {
+                        res_tz = tz1;
+                    }
+                    break;
+                default:
+                    res_tz = 0;
+                    break;
+                }
+                if (res_tz != 64 && wbits > 0 && res_tz >= wbits)
+                    res_tz = 64;
+            }
+            if (is_float(t))
+                gen_opif(op);
+            else
+                gen_opic(op);
+            if (op_class == CMP_OP) {
+                /* relational op: the result is an int */
+                vtop->type.t = VT_INT;
+                vtop->int_tz = 0;
+            } else {
+                vtop->type.t = t;
+                if ((vtop->r & (VT_VALMASK | VT_LVAL | VT_SYM)) == VT_CONST &&
+                    is_integer_btype(t & VT_BTYPE))
+                    vtop->int_tz = int_const_tz((uint64_t)vtop->c.i, t);
+                else
+                    vtop->int_tz = res_tz;
+            }
         }
     }
     // Make sure that we have converted to an rvalue:
@@ -3593,6 +3688,7 @@ static void gen_cast(CType *type)
     CType orig_src_type = vtop->type;
     int orig_is_const = ((vtop->r & (VT_VALMASK | VT_LVAL | VT_SYM)) == VT_CONST);
     uint64_t orig_const_val = orig_is_const ? (uint64_t)vtop->c.i : 0;
+    unsigned char orig_int_tz = svalue_int_tz(vtop);
 
     /* special delayed cast for char/short */
     if (vtop->r & VT_MUSTCAST)
@@ -3846,6 +3942,22 @@ done:
     vtop->type = *type;
     vtop->type.t &= ~ ( VT_QUAL | VT_RALIGN_MASK | VT_ARRAY | VT_TLS );
     vtop->eff_align = 0;
+    if (is_integer_btype(type->t & VT_BTYPE)) {
+        int dst_bt = type->t & VT_BTYPE;
+        if ((vtop->r & (VT_VALMASK | VT_LVAL | VT_SYM)) == VT_CONST) {
+            vtop->int_tz = int_const_tz((uint64_t)vtop->c.i, dst_bt);
+        } else if (is_integer_btype(orig_src_type.t & VT_BTYPE) && dst_bt != VT_BOOL) {
+            int dw = int_btype_bits(dst_bt);
+            if (orig_int_tz == 64 || (dw > 0 && orig_int_tz >= dw))
+                vtop->int_tz = 64;
+            else
+                vtop->int_tz = orig_int_tz;
+        } else {
+            vtop->int_tz = 0;
+        }
+    } else {
+        vtop->int_tz = 0;
+    }
     if ((type->t & VT_BTYPE) == VT_PTR) {
         CType *dpt = pointed_type(&vtop->type);
         int dpt_bt = dpt->t & VT_BTYPE;
@@ -7439,10 +7551,20 @@ static void expr_cond(void)
             if (!combine_types(&type, &sv, vtop, '?'))
                 type_incompatibility_error(&sv.type, &vtop->type,
                     "type mismatch in conditional expression (have '%s' and '%s')");
-            islv = VT_STRUCT == (type.t & VT_BTYPE);
-            astir_cond_else_done(qid, &type, islv);
-            astir_cond_end(qid, &type, islv);
-            return;
+            {
+                unsigned char tz1 = svalue_int_tz(&sv);
+                unsigned char tz2 = svalue_int_tz(vtop);
+                unsigned char mtz = (tz1 < tz2) ? tz1 : tz2;
+                int dw = int_btype_bits(type.t);
+                islv = VT_STRUCT == (type.t & VT_BTYPE);
+                astir_cond_else_done(qid, &type, islv);
+                astir_cond_end(qid, &type, islv);
+                if (!islv && is_integer_btype(type.t & VT_BTYPE) && (type.t & VT_BTYPE) != VT_BOOL)
+                    vtop->int_tz = (mtz == 64 || (dw > 0 && mtz >= dw)) ? 64 : mtz;
+                else
+                    vtop->int_tz = 0;
+                return;
+            }
         }
 #endif
         tt = 0;
@@ -7515,8 +7637,10 @@ static void expr_cond(void)
         islv = VT_STRUCT == (type.t & VT_BTYPE);
 
         /* now we convert second operand */
+        unsigned char cond_tz1 = 0, cond_tz2 = 0;
         if (c != 1) {
             gen_cast(&type);
+            cond_tz2 = svalue_int_tz(vtop);
             if (islv) {
                 mk_pointer(&vtop->type);
                 gaddrof();
@@ -7544,6 +7668,7 @@ static void expr_cond(void)
         if (c != 0) {
             *vtop = sv;
             gen_cast(&type);
+            cond_tz1 = svalue_int_tz(vtop);
             if (islv) {
                 mk_pointer(&vtop->type);
                 gaddrof();
@@ -7561,6 +7686,8 @@ static void expr_cond(void)
 
         if (c < 0 && !islv && (type.t & VT_BTYPE) == VT_PTR)
             vtop->type = type;
+        if (c < 0 && !islv && is_integer_btype(type.t & VT_BTYPE))
+            vtop->int_tz = (cond_tz1 < cond_tz2) ? cond_tz1 : cond_tz2;
 
         if (islv)
           indir();
