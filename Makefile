@@ -46,10 +46,10 @@ astir-tcc: $(CORE_DEPS) astir-gen.c astir-link.c
 
 LIBPY_DIR ?= ../libpy_repo
 
-libpy.so: astir-tcc tools/gen_libpy.py
+libpy.so: astir-tcc tools/gen_libpy.py tools/libpy_cabi.py tools/py2o.py
 	$(PYTHON) tools/gen_libpy.py $(LIBPY_DIR) $@ ./astir-tcc
 
-libpy.a: astir-tcc tools/gen_libpy.py
+libpy.a: astir-tcc tools/gen_libpy.py tools/libpy_cabi.py tools/py2o.py
 	$(PYTHON) tools/gen_libpy.py $(LIBPY_DIR) $@ ./astir-tcc
 
 astir-tcc-static.elf: astir-tcc libpy.a $(CORE_DEPS) astir-gen.c astir-link.c
@@ -75,6 +75,7 @@ pyz: static-packed
 
 test: pccir-tcc astir-tcc libpy.so libpy.a
 	$(PYTHON) tools/test_elf_ir.py
+	$(PYTHON) tools/test_libpy_cabi.py
 	$(PYTHON) tools/test_vt_unaligned.py
 	$(PYTHON) tools/test_abi_link.py
 	$(PYTHON) tools/test_defects_v2.py

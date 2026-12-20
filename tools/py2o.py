@@ -32,13 +32,29 @@ def _elf_info(bind: int, stype: int) -> int:
     return ((bind & 0xF) << 4) | (stype & 0xF)
 
 
+def _is_cfunc(node: ast.FunctionDef) -> bool:
+    """True if `node` is decorated with `@cfunc` in any spelling: `@cfunc`,
+    `@_crt0.cfunc`, `@cfunc(...)`, `@_crt0.cfunc(pure=True)`."""
+    for dec in node.decorator_list:
+        target = dec.func if isinstance(dec, ast.Call) else dec
+        attr = target.attr if isinstance(target, ast.Attribute) else getattr(target, "id", None)
+        if attr == "cfunc":
+            return True
+    return False
+
+
 def extract_exports(src: str) -> List[str]:
+    """Exported symbols, in priority order: `@cfunc`-decorated functions, then
+    `__all__`, then every public top-level `def`."""
     tree = ast.parse(src)
     explicit_all: List[str] = []
     defs: List[str] = []
+    cfuncs: List[str] = []
     for node in tree.body:
         if isinstance(node, ast.FunctionDef):
             defs.append(node.name)
+            if _is_cfunc(node):
+                cfuncs.append(node.name)
         elif isinstance(node, ast.Assign):
             for tgt in node.targets:
                 if isinstance(tgt, ast.Name) and tgt.id == "__all__":
@@ -46,6 +62,8 @@ def extract_exports(src: str) -> List[str]:
                         for elt in node.value.elts:
                             if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
                                 explicit_all.append(elt.value)
+    if cfuncs:
+        return cfuncs
     if explicit_all:
         return explicit_all
     return [name for name in defs if not name.startswith("_")]

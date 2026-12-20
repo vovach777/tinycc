@@ -23,7 +23,7 @@ make all test
 
 Опциональные цели (если рядом лежит `../libpy_repo`):
 ```bash
-make libpy.so    # сборка ELF64 libpy.so как чистого C-модуля через __asm__(python)
+make libpy.so    # сборка ELF64 libpy.so из Python-модуля tools/libpy_cabi.py (@cfunc, py2o)
 make libpy.a     # сборка статического архива libpy.a
 ```
 
@@ -137,8 +137,8 @@ python3 tools/elf_run.py app.elf
 
 | Вариант | Команда сборки | Как устроен | Экспорты в `.dynsym` | Размер |
 |---|---|---|---|---|
-| `libpy.so` | `make libpy.so` | Чистый C-файл (`tools/gen_libpy.py`) + `__asm__(python)` + `astir-tcc -c/-shared` | Динамическая C-библиотека (ET_DYN) | ~90 КБ |
-| `libpy.a` | `make libpy.a` | То же + `tools/tcc_ar.py rcs` | Статический архив (`-static`) | ~46 КБ |
+| `libpy.so` | `make libpy.so` | Python-модуль `tools/libpy_cabi.py` (функции под `@_crt0.cfunc`) → `py2o.py` → `astir-tcc -shared` | Динамическая C-библиотека (ET_DYN) | ~16 КБ |
+| `libpy.a` | `make libpy.a` | То же + `tools/tcc_ar.py rcs` | Статический архив (`-static`) | ~15 КБ |
 
 Пример C-программы с `libpy.so` и `include/libpy_asm.h`:
 ```c
@@ -198,6 +198,7 @@ make test
 - `include/libpy_asm.h` — header-only Python-биндинги через `__asm__(python)`.
 - `tools/elf_run.py` — ELF64-загрузчик с `FlatMemoryFabric`, `DT_NEEDED`, `dlopen`/`dlsym`/`dlclose`, изоляцией `mod_ns` и `__elf_init__`/`__elf_fini__`.
 - `tools/py2o.py` — упаковщик `.py` → ELF64 `ET_REL` `.o` (`.pycode` + `.symtab`).
-- `tools/gen_libpy.py` — генератор и сборщик C-рантайма `libpy.so` и `libpy.a` через `__asm__(python)`.
+- `tools/libpy_cabi.py` — libc целевой платформы: тонкий слой над рантаймом LibPy, по одной функции Python под `@_crt0.cfunc` на каждую функцию C; без C и без `__asm__`.
+- `tools/gen_libpy.py` — сборщик `libpy.so` / `libpy.a` из `tools/libpy_cabi.py` (`py2o.py` → `astir-tcc -shared` / `tcc_ar.py`).
 - `tools/elf_ir.py` — ридер ELF64-секций и декодер `AIR\x01`/`PIR\x01`.
 - `tools/test_elf_ir.py` — сквозной тест-сьют (`make test`).

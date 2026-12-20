@@ -85,6 +85,32 @@ def const(fn: Callable[..., Any]) -> Callable[..., Any]:
     return fn
 
 
+def cfunc(fn: Optional[Callable[..., Any]] = None, *,
+          mode: str = "call", pure: bool = False, const: bool = False) -> Any:
+    """Mark a Python function as a C-callable library function (C ABI export).
+
+    Library modules (e.g. the libpy C layer) are plain Python: each exported C
+    function is a `def` decorated with `@cfunc` / `@cfunc(pure=..., const=...)`.
+    Tools read the decorator statically (via AST): `py2o.py` exports exactly the
+    decorated functions as STT_FUNC symbols, and a materializer may later inline
+    `mode="inline"` bodies at call sites. At run time the decorator only records
+    metadata in `fn.__cfunc__`.
+
+    The Python function name IS the C symbol: the same module source works both
+    as a shared object (elf_run publishes the module's definitions) and when statically linked
+    into one namespace (callers reach the function as a plain global).
+    """
+    if mode not in ("inline", "call"):
+        raise ValueError(f"Unsupported cfunc mode {mode!r}")
+
+    def _wrap(f: Callable[..., Any]) -> Callable[..., Any]:
+        f.__cfunc__ = {"name": f.__name__, "mode": mode,
+                       "pure": bool(pure or const), "const": bool(const)}
+        return f
+
+    return _wrap(fn) if fn is not None else _wrap
+
+
 # ---------- Fallback flat memory (when LibPy is not installed) ----------
 
 

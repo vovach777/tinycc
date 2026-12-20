@@ -187,7 +187,7 @@ def main() -> None:
             assert p_lp.stdout == "OK\n", f"LIBPY expected stdout='OK\\n', got {p_lp.stdout!r}"
             print(f"PASS ELF64 libpy.so + libmath.so (DT_NEEDED): rc={p_lp.returncode} stdout={p_lp.stdout.strip()!r}")
 
-            # 1e. Pure-C port of LibPy via __asm__(python) + libpy_asm.h -> libpy.so
+            # 1e. C program using libpy_asm.h (__asm__(python)) linked against libpy.so
             lpc_c = os.path.join(d, "app_libpy_asm.c")
             lpc_o = os.path.join(d, "app_libpy_asm.o")
             lpc_elf = os.path.join(d, "app_libpy_asm.elf")
@@ -212,7 +212,7 @@ def main() -> None:
             p_lpc = subprocess.run([sys.executable, "tools/elf_run.py", lpc_elf], capture_output=True, text=True)
             assert p_lpc.returncode == 60, f"LIBPY_C expected rc=60, got {p_lpc.returncode} stderr={p_lpc.stderr!r}"
             assert p_lpc.stdout == "OK\n", f"LIBPY_C expected stdout='OK\\n', got {p_lpc.stdout!r}"
-            print(f"PASS ELF64 libpy.so (pure C __asm__ port + libpy_asm.h): rc={p_lpc.returncode} stdout={p_lpc.stdout.strip()!r}")
+            print(f"PASS ELF64 C app + libpy_asm.h + libpy.so: rc={p_lpc.returncode} stdout={p_lpc.stdout.strip()!r}")
 
         # 2. PCCIR separate compile + link -> ELF -> decode -> optional cc2.python.exe -> EXIT=120
         m_p = os.path.join(d, "m_p.o")
