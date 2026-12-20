@@ -251,7 +251,7 @@
 #pragma pyabi sym _sem_post     "_lc.sem_post"
 #pragma pyabi sym _sem_destroy  "_lc.sem_destroy"
 
-#pragma pyabi fn  _qsort   "def _qsort(base, nmemb, size, cmp_id): _lc.qsort(base, nmemb, size, _FTAB[cmp_id])"
+#pragma pyabi fn  _qsort   "def _qsort(base, nmemb, size, cmp_id): _lc.qsort(base, nmemb, size, _crt0.fn_resolve(cmp_id))"
 #pragma pyabi fn  _memcpy  "def _memcpy(d, s, k): M.buf[d:d+k] = M.buf[s:s+k]; return d"
 #pragma pyabi fn  _memset  "def _memset(d, c, k): M.buf[d:d+k] = bytes([c & 0xff]) * k; return d"
 #pragma pyabi fn  _strlen  "def _strlen(p): e = M.buf.find(b'\\0', p); return (e if e >= 0 else len(M.buf)) - p"
@@ -312,5 +312,12 @@
 #pragma pyabi sym _isinf     "_lm.isinf"
 #pragma pyabi sym _isfinite  "_lm.isfinite"
 #pragma pyabi sym _signbit   "_lm.signbit"
+
+/* Compiler-rt / POSIX shims shared with libpy_c */
+#pragma pyabi sym ___fixunsdfdi         "_crt0.fixunsdfdi"
+#pragma pyabi sym ___fixunssfdi         "_crt0.fixunsdfdi"
+#pragma pyabi sym ___cpyast_assert_fail "_crt0.cpyast_assert_fail"
+#pragma pyabi sym _readlink             "_crt0.c_readlink"
+#pragma pyabi sym _execvp               "_crt0.c_execvp"
 
 #endif /* LIBPY_ABI_H */

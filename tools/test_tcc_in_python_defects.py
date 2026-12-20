@@ -271,7 +271,26 @@ int main(void) {
         assert not re.search(r"\bu32\(ld_u16\([^)]+\)\)", pycode), f"redundant u32(ld_u16(...)) in pycode:\n{pycode}"
         assert "v = ld_i32(arr)" in pycode, f"expected clean v = ld_i32(arr) in pycode:\n{pycode}"
 
-    print("ALL 10 TCC-IN-PYTHON & SELF-HOST DEFECT REGRESSION TESTS PASSED!")
+    # Test 11: double -> unsigned long long (native gen_cvt_ftoi, > 2^31) & qsort on both ASTIR and PCCIR
+    run_both("d11_ftoi_u64_and_qsort", """
+#include <stdlib.h>
+static unsigned long long cvt(double d) { return d; }
+static int cmp_int(const void *a, const void *b) {
+    int x = *(const int *)a, y = *(const int *)b;
+    return (x > y) - (x < y);
+}
+int main(void) {
+    unsigned long long a = cvt(42.9);
+    unsigned long long b = cvt(10000000000.0);
+    int arr[4] = { 30, 10, 42, 20 };
+    qsort(arr, 4, sizeof(int), cmp_int);
+    if (a != 42ULL || b != 10000000000ULL) return 1;
+    if (arr[0] != 10 || arr[1] != 20 || arr[2] != 30 || arr[3] != 42) return 2;
+    return arr[3];
+}
+""", expected_rc=42)
+
+    print("ALL 11 TCC-IN-PYTHON & SELF-HOST DEFECT REGRESSION TESTS PASSED!")
 
 
 if __name__ == "__main__":

@@ -899,3 +899,47 @@ def va_pack(va_tuple) -> int:
 
 # ---------- Convenience alias for self-referencing inline templates ----------
 _crt0 = __import__(__name__)
+
+
+def fixunsdfdi(x: float) -> int:
+    return int(x) & 0xFFFFFFFFFFFFFFFF
+
+
+def cpyast_assert_fail(file_p: int, line: int, expr_p: int) -> None:
+    b = M.buf
+    ef = b.find(b"\x00", file_p)
+    ee = b.find(b"\x00", expr_p)
+    sf = bytes(b[file_p:ef]).decode("latin1") if ef >= 0 else ""
+    se = bytes(b[expr_p:ee]).decode("latin1") if ee >= 0 else ""
+    _sys.stderr.write(f"Assertion failed: {se} at {sf}:{line}\n")
+    raise SystemExit(1)
+
+
+def c_readlink(path_p: int, buf_p: int, bufsiz: int) -> int:
+    b = M.buf
+    ep = b.find(b"\x00", path_p)
+    ps = bytes(b[path_p:ep]).decode("latin1") if ep >= 0 else ""
+    try:
+        tgt = _os.readlink(ps).encode("latin1")
+        n = min(len(tgt), int(bufsiz))
+        b[buf_p:buf_p + n] = tgt[:n]
+        return n
+    except OSError:
+        return -1
+
+
+def c_execvp(file_p: int, argv_p: int) -> int:
+    b = M.buf
+    ef = b.find(b"\x00", file_p)
+    fn = bytes(b[file_p:ef]).decode("latin1") if ef >= 0 else ""
+    args = []
+    p = argv_p
+    while True:
+        ap = ld_ptr(p)
+        if not ap:
+            break
+        ea = b.find(b"\x00", ap)
+        args.append(bytes(b[ap:ea]).decode("latin1") if ea >= 0 else "")
+        p += 8
+    _os.execvp(fn, args)
+    return -1
