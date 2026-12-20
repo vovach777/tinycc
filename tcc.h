@@ -241,6 +241,13 @@ extern long double strtold (const char *__nptr, char **__endptr);
 # define TCC_USING_DOUBLE_FOR_LDOUBLE 1
 #endif
 
+/* host without 80-bit long double cannot fold target long double exactly */
+#if defined __SIZEOF_LONG_DOUBLE__ && __SIZEOF_LONG_DOUBLE__ == 8
+# ifndef TCC_USING_DOUBLE_FOR_LDOUBLE
+#  define TCC_USING_DOUBLE_FOR_LDOUBLE 1
+# endif
+#endif
+
 #ifdef CONFIG_TCC_PIE
 # define CONFIG_TCC_PIC 1
 #endif
