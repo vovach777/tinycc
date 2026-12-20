@@ -2,7 +2,8 @@
 """Gate test for TinyCC (astir-tcc-port) compiled by astir-tcc (-O1) running in Python:
   - Uses tinycc_port/configure to generate unified config.h (CONFIG_TRIPLET, CONFIG_OS_RELEASE,
     CONFIG_TCC_PREDEFS, CONFIG_TCC_BACKTRACE=0, CONFIG_TCC_BCHECK=0, CONFIG_TCC_SEMLOCK=0)
-    plus ONE_SOURCE=1, CONFIG_TCC_STATIC=1, and TCC_USING_DOUBLE_FOR_LDOUBLE=1 (no manual -D).
+    plus ONE_SOURCE=1 and CONFIG_TCC_STATIC=1 (no manual -D; TCC_USING_DOUBLE_FOR_LDOUBLE is
+    derived automatically in tcc.h from host __SIZEOF_LONG_DOUBLE__ == 8).
   - Milestone 1: hello.c -> hello.o byte-for-byte identical to ordinary native tcc, links & runs (rc=42).
   - Milestone 1b: #include <stdio.h> works without extra -I flags.
   - Milestone 1c: TCC_USING_DOUBLE_FOR_LDOUBLE (sizeof(long double)==8, __SIZEOF_LONG_DOUBLE__==8,
@@ -70,7 +71,7 @@ def prepare_port_sources(tmp: Path) -> Path:
     )
 
 
-def prepare_configured_tree(port_dir: Path, build_dir: Path, *, ldouble_as_double: bool) -> None:
+def prepare_configured_tree(port_dir: Path, build_dir: Path) -> None:
     """Configure an out-of-tree build via tinycc_port/configure and generate tccdefs_.h."""
     build_dir.mkdir(parents=True, exist_ok=True)
     run_cmd([
@@ -91,8 +92,6 @@ def prepare_configured_tree(port_dir: Path, build_dir: Path, *, ldouble_as_doubl
         "#define CONFIG_TCC_STATIC 1",
         "#endif",
     ]
-    if ldouble_as_double:
-        extra.append("#define TCC_USING_DOUBLE_FOR_LDOUBLE 1")
     (build_dir / "config.h").write_text(cfg + "\n".join(extra) + "\n", encoding="utf-8")
 
     run_cmd([
@@ -107,35 +106,32 @@ def main():
         tmp = Path(td)
         port_dir = prepare_port_sources(tmp)
 
-        # Configure two trees:
-        #   - nat_cfg: ordinary native tcc (standard x86-64 long double)
-        #   - py_cfg:  tcc-in-Python (TCC_USING_DOUBLE_FOR_LDOUBLE=1)
-        nat_cfg = tmp / "nat_cfg"
-        py_cfg = tmp / "py_cfg"
-        prepare_configured_tree(port_dir, nat_cfg, ldouble_as_double=False)
-        prepare_configured_tree(port_dir, py_cfg, ldouble_as_double=True)
+        # Single configured tree (TCC_USING_DOUBLE_FOR_LDOUBLE is NOT in config.h;
+        # tcc.h derives it automatically when built by a host with __SIZEOF_LONG_DOUBLE__ == 8)
+        cfg_dir = tmp / "cfg"
+        prepare_configured_tree(port_dir, cfg_dir)
 
-        # 1. Build native tcc reference binaries (no manual -D flags):
-        #    - tcc_native:      ordinary x86-64 native tcc (standard 80-bit long double)
-        #    - tcc_native_ldbl: native tcc with TCC_USING_DOUBLE_FOR_LDOUBLE=1
+        # 1. Build native tcc reference binaries:
+        #    - tcc_native:      ordinary x86-64 native tcc (gcc host has __SIZEOF_LONG_DOUBLE__==16)
+        #    - tcc_native_ldbl: gcc reference explicitly matching 8-byte host long double
         tcc_native = tmp / "tcc_native"
         run_cmd([
-            "cc", "-O2", f"-I{nat_cfg}", f"-I{port_dir}",
+            "cc", "-O2", f"-I{cfg_dir}", f"-I{port_dir}",
             str(port_dir / "tcc.c"), "-lm", "-ldl", "-o", str(tcc_native),
         ])
         tcc_native_ldbl = tmp / "tcc_native_ldbl"
         run_cmd([
-            "cc", "-O2", f"-I{py_cfg}", f"-I{port_dir}",
+            "cc", "-O2", "-DTCC_USING_DOUBLE_FOR_LDOUBLE=1", f"-I{cfg_dir}", f"-I{port_dir}",
             str(port_dir / "tcc.c"), "-lm", "-ldl", "-o", str(tcc_native_ldbl),
         ])
 
-        # 2. Build tcc_py.elf via astir-tcc -O1 (no manual -D flags; config from py_cfg/config.h)
+        # 2. Build tcc_py.elf via astir-tcc -O1 (zero manual -D flags)
         t0 = time.monotonic()
         tcc_py_o = tmp / "tcc_py.o"
         tcc_py_elf = tmp / "tcc_py.elf"
         run_cmd([
             str(ASTIR), "-O1", "-c", "-nostdinc",
-            f"-I{py_cfg}", f"-I{port_dir}",
+            f"-I{cfg_dir}", f"-I{port_dir}",
             f"-I{ROOT / 'include'}", f"-I{LIBPY_ROOT / 'libpy' / 'include'}",
             str(port_dir / "tcc.c"), "-o", str(tcc_py_o),
         ])
@@ -226,7 +222,7 @@ def main():
         common_self_args = [
             f"-B{port_dir}",
             "-c",
-            f"-I{py_cfg}",
+            f"-I{cfg_dir}",
             f"-I{port_dir}",
             str(port_dir / "tcc.c"),
         ]

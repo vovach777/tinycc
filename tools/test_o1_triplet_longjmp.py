@@ -104,7 +104,10 @@ def check_ldouble_headers(tmp: Path):
     run([str(ASTIR), "-O1", "-nostdinc", f"-I{ROOT / 'include'}", f"-I{LIBPY_INC}", str(src), "-o", str(elf)], cwd=ROOT)
     rr = run([sys.executable, str(ELF_RUN), str(elf)], cwd=ROOT)
     assert rr.returncode == 0
-    print("PASS Test 3: astir-tcc __SIZEOF_LONG_DOUBLE__ == 8 and <float.h> LDBL_* == double")
+    # Verify pccir-tcc host also defines __SIZEOF_LONG_DOUBLE__ == 8 and <float.h> LDBL_* == double
+    pccir_o = tmp / "ldbl_pccir.o"
+    run([str(ROOT / "pccir-tcc"), "-c", "-nostdinc", f"-I{ROOT / 'include'}", f"-I{LIBPY_INC}", str(src), "-o", str(pccir_o)], cwd=ROOT)
+    print("PASS Test 3: astir-tcc & pccir-tcc __SIZEOF_LONG_DOUBLE__ == 8 and <float.h> LDBL_* == double")
 
 
 def check_longjmp_compile_errors(tmp: Path):
