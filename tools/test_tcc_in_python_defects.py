@@ -325,7 +325,20 @@ int main(void) {
 }
 """, expected_rc=42)
 
-    print("ALL 13 TCC-IN-PYTHON & SELF-HOST DEFECT REGRESSION TESTS PASSED!")
+    # Test 14: Type-punning local scalar to struct passed by value (sv_to_expr VT_LOCAL struct)
+    run_both("d14_local_scalar_pun_struct", """
+struct Pair { unsigned short a; unsigned short b; };
+static int sum_pair(struct Pair p) { return p.a + p.b; }
+int main(void) {
+    unsigned int x = 0x001e000cU; /* a=12, b=30 */
+    if (sum_pair(*(struct Pair *)&x) != 42) return 1;
+    struct Pair q = { 20, 22 };
+    *(struct Pair *)&x = q;
+    return sum_pair(*(struct Pair *)&x);
+}
+""", expected_rc=42)
+
+    print("ALL 14 TCC-IN-PYTHON & SELF-HOST DEFECT REGRESSION TESTS PASSED!")
 
 
 if __name__ == "__main__":

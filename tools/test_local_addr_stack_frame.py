@@ -558,6 +558,33 @@ def main() -> None:
             rc_m = run_elf(elf_m)
             assert rc_g == 42 and rc_m == 42, f"Test 10 {mname}: gcc={rc_g}, mirror={rc_m}"
         print("PASS Test 10 (callee-escaped &local m1/m2/m3 in -fastir-stack-mirror): all 3/3 == gcc (42)")
+        # Test 11: -fastir-stack-mirror edge cases:
+        #   a) const T * cast-away-const on non-const local
+        #   b) > 64 mirrored locals in one function (bitmask cap)
+        #   c) same-expression call taking &x and reading x (def == mirror)
+        over64_body = "".join(f"    int v{i} = {i}; inc(&v{i});\n" for i in range(68))
+        edge_cases = [
+            ("e1_const_cast_direct",
+             "static void sneaky(const int *p){ *(int *)p = 99; }\n"
+             "int main(void){ int x = 10; sneaky(&x); return x == 99 ? 42 : 1; }\n"),
+            ("e2_const_cast_explicit",
+             "static void sneaky(const int *p){ *(int *)p = 99; }\n"
+             "int main(void){ int x = 10; sneaky((const int *)&x); return x == 99 ? 42 : 1; }\n"),
+            ("e3_over_64_locals",
+             "static void inc(int *p){ *p += 1; }\n"
+             "int main(void){\n" + over64_body +
+             "    return (v0 == 1 && v63 == 64 && v64 == 65 && v67 == 68) ? 42 : 1;\n}\n"),
+            ("e4_same_expr_read",
+             "static int inc(int *p){ *p += 10; return 1; }\n"
+             "int main(void){ int x = 31; return inc(&x) + x; }\n"),
+        ]
+        for ename, esrc in edge_cases:
+            elf_d = compile_astir(esrc, tmp, f"{ename}_def", [])
+            elf_m = compile_astir(esrc, tmp, f"{ename}_mirror", ["-fastir-stack-mirror"])
+            rc_d = run_elf(elf_d)
+            rc_m = run_elf(elf_m)
+            assert rc_d == 42 and rc_m == 42, f"Test 11 {ename}: def={rc_d}, mirror={rc_m}"
+        print("PASS Test 11 (-fastir-stack-mirror const-cast, >64 locals, same-expr read): all 4/4 == 42")
         print("ALL test_local_addr_stack_frame TESTS PASSED")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

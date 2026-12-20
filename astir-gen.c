@@ -189,6 +189,7 @@ typedef struct {
     int size;
     int align;
     int is_agg;
+    int is_const;
 } LocalSlot;
 
 static LocalSlot cur_locals[2048];
@@ -302,7 +303,7 @@ static const char *astir_sym_ident(Sym *sym, char *buf, int bufsz)
 }
 
 static const char *register_slot_ex(long long off, const char *raw_name, const char *ty,
-                                    int is_param, int size, int align, int is_agg)
+                                    int is_param, int size, int align, int is_agg, int is_const)
 {
     int i, dup = 0;
     for (i = 0; i < nb_cur_locals; i++) {
@@ -312,6 +313,8 @@ static const char *register_slot_ex(long long off, const char *raw_name, const c
                 cur_locals[i].size = size;
                 cur_locals[i].align = align;
             }
+            if (!is_const)
+                cur_locals[i].is_const = 0;
             return cur_locals[i].name;
         }
         if (raw_name && strcmp(cur_locals[i].name, raw_name) == 0)
@@ -325,6 +328,7 @@ static const char *register_slot_ex(long long off, const char *raw_name, const c
     ls->size = size > 0 ? size : 8;
     ls->align = align > 0 ? align : 1;
     ls->is_agg = is_agg;
+    ls->is_const = is_const;
     snprintf(ls->ty, sizeof(ls->ty), "%s", ty);
     if (raw_name && raw_name[0] && !(raw_name[0] == 'L' && raw_name[1] == '.')) {
         char sbuf[80];
@@ -343,7 +347,7 @@ static const char *register_slot_ex(long long off, const char *raw_name, const c
 
 static const char *register_slot(long long off, const char *raw_name, const char *ty, int is_param)
 {
-    return register_slot_ex(off, raw_name, ty, is_param, 8, 8, 0);
+    return register_slot_ex(off, raw_name, ty, is_param, 8, 8, 0, 0);
 }
 
 static LocalSlot *find_enclosing_agg(long long off, long long *delta_out)
@@ -395,21 +399,32 @@ static const char *lookup_slot_ty(long long off, const char *fallback_ty)
     return fallback_ty ? fallback_ty : "i64";
 }
 
+static int lookup_slot_is_const(long long off)
+{
+    int i;
+    for (i = 0; i < nb_cur_locals; i++) {
+        if (cur_locals[i].off == off)
+            return cur_locals[i].is_const;
+    }
+    return 0;
+}
+
 ST_FUNC void astir_record_local(long long off, const char *name, CType *type)
 {
     int al = 1;
     int sz = type_size(type, &al);
     int is_agg = ((type->t & VT_BTYPE) == VT_STRUCT || (type->t & VT_ARRAY));
+    int is_const = (type->t & VT_CONSTANT) != 0;
     if (al < 1) al = 1;
     if (sz < 1) sz = 1;
-    register_slot_ex(off, name, astir_ty(type), 0, sz, al, is_agg);
+    register_slot_ex(off, name, astir_ty(type), 0, sz, al, is_agg, is_const);
 }
 
 ST_FUNC void astir_record_agg(long long off, int size, int align)
 {
     if (align < 1) align = 1;
     if (size < 1) size = 1;
-    register_slot_ex(off, NULL, "struct", 0, size, align, 1);
+    register_slot_ex(off, NULL, "struct", 0, size, align, 1, 0);
 }
 
 /* ---------- Abstract compile-time expression slots (NEVER emitted as regs) ---------- */
@@ -741,10 +756,12 @@ static char *sv_to_expr(SValue *sv, char *ty_out, int ty_sz)
         }
         if (fr & VT_LVAL) {
             LocalSlot *sc = find_enclosing_scalar(sv->c.i, &delta);
-            if (sc && (delta != 0 || (strcmp(ty, sc->ty) != 0 && strcmp(ty, "struct") != 0))) {
+            if (sc && (delta != 0 || strcmp(ty, sc->ty) != 0)) {
                 char *base = delta
                     ? astr_fmt("(addr(%s:%s) + %lld)", sc->name, sc->ty, delta)
                     : astr_fmt("addr(%s:%s)", sc->name, sc->ty);
+                if (strcmp(ty, "struct") == 0)
+                    return base;
                 int nat = astir_ty_nat_align(ty);
                 int unal = astir_is_unaligned(sv, ty) || (nat > 1 && (sc->align < nat || (delta & (nat - 1)) != 0));
                 char *res;
@@ -762,9 +779,7 @@ static char *sv_to_expr(SValue *sv, char *ty_out, int ty_sz)
                 return astr_fmt("(addr(%s:%s) + %lld)", sc->name, sc->ty, delta);
             const char *sname = lookup_slot(sv->c.i, ty);
             const char *sty = lookup_slot_ty(sv->c.i, ty);
-            int is_const = (sv->type.t & VT_CONSTANT) ||
-                           ((sv->type.t & VT_BTYPE) == VT_PTR && sv->type.ref &&
-                            (sv->type.ref->type.t & VT_CONSTANT));
+            int is_const = lookup_slot_is_const(sv->c.i);
             return astr_fmt(is_const ? "addr(%s:c_%s)" : "addr(%s:%s)", sname, sty);
         }
     }
@@ -2078,7 +2093,7 @@ ST_FUNC void gfunc_prolog(Sym *func_sym)
     asb_printf(&mod_out, "FUNC %s (", cur_func_name);
     int first = 1;
     if ((func_vt.t & VT_BTYPE) == VT_STRUCT) {
-        const char *sret_name = register_slot_ex(off, "_sret", "ptr", 1, 8, 8, 0);
+        const char *sret_name = register_slot_ex(off, "_sret", "ptr", 1, 8, 8, 0, 0);
         func_vc = off;
         asb_printf(&mod_out, "%s:ptr", sret_name);
         first = 0;
@@ -2095,7 +2110,8 @@ ST_FUNC void gfunc_prolog(Sym *func_sym)
         if (pal < 1) pal = 1;
         if (psz < 1) psz = 1;
         const char *pname = register_slot_ex(off, raw, ty, 1,
-                                             psz, pal, pis_agg);
+                                             psz, pal, pis_agg,
+                                             (type->t & VT_CONSTANT) != 0);
         sym_push(sym->v & ~SYM_FIELD, type, VT_LOCAL | VT_LVAL, off);
         if (!first)
             asb_append(&mod_out, ", ", 2);
@@ -3558,6 +3574,37 @@ static void add_addr_var(AddrVar *av, int *nav, int max_av, const char *name, in
     av[idx].off = idx * 8;
 }
 
+static int expr_mentions_ident_outside_addr(const char *e, const char *id, int idlen)
+{
+    int in_str = 0;
+    char qch = 0;
+    const char *p = e;
+    if (!e || idlen <= 0) return 0;
+    while (*p) {
+        if (in_str) {
+            if (*p == '\\' && p[1]) p += 2;
+            else { if (*p == qch) in_str = 0; p++; }
+            continue;
+        }
+        if (*p == '"' || *p == '\'') { in_str = 1; qch = *p++; continue; }
+        if (memcmp(p, "addr(", 5) == 0 && (p == e || !is_ident_ch(p[-1]))) {
+            const char *q = p + 5;
+            while (*q && *q != ')') q++;
+            if (*q == ')') { p = q + 1; continue; }
+        }
+        if (is_ident_ch(*p) && !(*p >= '0' && *p <= '9')) {
+            const char *s = p;
+            while (*p && is_ident_ch(*p)) p++;
+            if ((int)(p - s) == idlen && memcmp(s, id, idlen) == 0 &&
+                (s == e || s[-1] != '.'))
+                return 1;
+            continue;
+        }
+        p++;
+    }
+    return 0;
+}
+
 static void scan_expr_for_addr(const char *e, AddrVar *av, int *nav, int max_av)
 {
     int in_str = 0;
@@ -3587,6 +3634,30 @@ static void scan_expr_for_addr(const char *e, AddrVar *av, int *nav, int max_av)
             }
             if (*endp == ')' && ne > ns) {
                 int esc = !addr_is_direct_call_arg(e, p, endp);
+                if (!esc) {
+                    /* Find the closing ')' of the enclosing call that receives addr(x);
+                     * if x is read later in the same expression after that call returns,
+                     * the post-statement mirror reload would be too late. */
+                    const char *cp = endp + 1;
+                    int cdepth = 0, cin_str = 0;
+                    char cq = 0;
+                    while (*cp) {
+                        if (cin_str) {
+                            if (*cp == '\\' && cp[1]) cp += 2;
+                            else { if (*cp == cq) cin_str = 0; cp++; }
+                            continue;
+                        }
+                        if (*cp == '"' || *cp == '\'') { cin_str = 1; cq = *cp++; continue; }
+                        if (*cp == '(') cdepth++;
+                        else if (*cp == ')') {
+                            if (cdepth == 0) { cp++; break; }
+                            cdepth--;
+                        }
+                        cp++;
+                    }
+                    if (*cp && expr_mentions_ident_outside_addr(cp, ns, (int)(ne - ns)))
+                        esc = 1;
+                }
                 add_addr_var(av, nav, max_av, ns, (int)(ne - ns), ts, ts ? (int)(te - ts) : 0, esc);
                 p = endp + 1;
                 continue;
@@ -3602,7 +3673,7 @@ static int cur_mirror = 0;
 
 static int av_is_mirrored(const AddrVar *av, int nav, int idx)
 {
-    return cur_mirror && idx >= 0 && idx < nav && !av[idx].escaped && astir_is_scalar_ty(av[idx].ty);
+    return cur_mirror && idx >= 0 && idx < nav && idx < 64 && !av[idx].escaped && astir_is_scalar_ty(av[idx].ty);
 }
 
 static unsigned long long expr_addr_mask(const char *e)
