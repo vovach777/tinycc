@@ -786,6 +786,8 @@ struct TCCState {
     unsigned char gnu89_inline; /* treat 'extern inline' like 'static inline' */
     unsigned char unwind_tables; /* create eh_frame section */
     unsigned char astir_stack_mirror; /* -fastir-stack-mirror: keep &local in Py local + mirror to stack */
+    unsigned char fast_float;   /* -ffast-float: evaluate float in double, narrow at observation points */
+    unsigned char strict_float; /* -fstrict-float: IEEE-754 runtime /+-0.0 via _fdiv */
     int air_chunk_count; /* number of AIR\x01 chunks loaded from .o/.a */
     int *air_sym_u_idx;  /* per-symtab-index chunk u_idx (-1 if code-less .o) */
     int *air_sym_orig_idx; /* per-symtab-index original .o sym_idx (>0 if from .o) */

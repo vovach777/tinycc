@@ -163,7 +163,17 @@
 
     #define __builtin_offsetof(type, field) ((__SIZE_TYPE__)&((type*)0)->field)
     #define __builtin_extract_return_addr(x) x
-#if !defined __linux__ && !defined _WIN32
+#if defined TCC_TARGET_ASTIR
+    #define __builtin_huge_val() 1e500
+    #define __builtin_huge_valf() 1e50f
+    #define __builtin_huge_vall() 1e500
+    #define __builtin_inf() 1e500
+    #define __builtin_inff() 1e50f
+    #define __builtin_infl() 1e500
+    #define __builtin_nan(ignored_string) (0.0/0.0)
+    #define __builtin_nanf(ignored_string) (0.0F/0.0F)
+    #define __builtin_nanl(ignored_string) (0.0/0.0)
+#elif !defined __linux__ && !defined _WIN32
     /* used by math.h */
     #define __builtin_huge_val() 1e500
     #define __builtin_huge_valf() 1e50f

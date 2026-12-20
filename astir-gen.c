@@ -209,7 +209,7 @@ static int astir_is_py_keyword(const char *s)
         "lambda", "nonlocal", "not", "or", "pass", "raise", "return", "try",
         "while", "with", "yield",
         /* ASTIR runtime cast/memory/stack helpers & Python builtins used by codegen */
-        "i8", "u8", "i16", "u16", "i32", "u32", "i64", "u64", "ptr", "f32", "f64",
+        "i8", "u8", "i16", "u16", "i32", "u32", "i64", "u64", "ptr", "f32", "f64", "_fdiv",
         "M", "SP", "HP", "int", "float", "bytes", "len", "range", "str", "dict", "list",
         "ld_bool", "ld_i8", "ld_u8", "ld_i16", "ld_u16", "ld_i32", "ld_u32",
         "ld_i64", "ld_u64", "ld_ptr", "ld_f32", "ld_f64",
@@ -1627,8 +1627,11 @@ static const char *astir_expr_known_ty(const char *e)
         if (*p == '\0' && strncmp(e, "_tmp", 4) != 0) {
             for (i = 0; i < nb_cur_locals; i++) {
                 if (!cur_locals[i].is_param && !cur_locals[i].is_agg &&
-                    strcmp(cur_locals[i].name, e) == 0)
+                    strcmp(cur_locals[i].name, e) == 0) {
+                    if (strcmp(cur_locals[i].ty, "f32") == 0 && (tcc_state && tcc_state->fast_float && !tcc_state->strict_float))
+                        return "f64";
                     return cur_locals[i].ty;
+                }
             }
         }
     }
@@ -1774,6 +1777,8 @@ ST_FUNC void store(int r, SValue *sv)
             snapshot_dependent_regs(name, r);
             if (strcmp(ty, "bool") == 0)
                 asb_printf(&func_body, "  SET %s:%s = (1 if ((%s) != 0) else 0)\n", name, ty, val);
+            else if (strcmp(ty, "f32") == 0 && (tcc_state && tcc_state->fast_float && !tcc_state->strict_float))
+                asb_printf(&func_body, "  SET %s:%s = %s\n", name, ty, val);
             else if ((strcmp(ty, "i8") == 0 || strcmp(ty, "u8") == 0 ||
                       strcmp(ty, "i16") == 0 || strcmp(ty, "u16") == 0 ||
                       strcmp(ty, "i32") == 0 || strcmp(ty, "u32") == 0 ||
@@ -1880,10 +1885,20 @@ static void gen_binop_common(int op, int is_fp)
 
     char *res;
     if (is_fp) {
-        if (strcmp(res_ty, "f32") == 0)
+        int strict_fp = (tcc_state && tcc_state->strict_float);
+        int fast_fp = (tcc_state && tcc_state->fast_float && !strict_fp);
+        int div_zero_lit = (op == '/') &&
+            (strcmp(e2, "0.0") == 0 || strcmp(e2, "(-0.0)") == 0 || strcmp(e2, "0") == 0);
+        if (op == '/' && (strict_fp || div_zero_lit)) {
+            if (!fast_fp && strcmp(res_ty, "f32") == 0)
+                res = astr_fmt("f32(_fdiv(%s, %s))", e1, e2);
+            else
+                res = astr_fmt("_fdiv(%s, %s)", e1, e2);
+        } else if (!fast_fp && strcmp(res_ty, "f32") == 0) {
             res = astr_fmt("f32(%s %s %s)", e1, os, e2);
-        else
+        } else {
             res = astr_fmt("(%s %s %s)", e1, os, e2);
+        }
     } else if (op == '/' || op == TOK_PDIV) {
         res = astr_fmt("%s(_c_div(%s, %s))", res_ty, e1, e2);
     } else if (op == TOK_UDIV) {
@@ -1953,7 +1968,8 @@ ST_FUNC void gen_cvt_itof(int t)
     int r_dst = get_reg(RC_FLOAT);
     CType ct = { t, NULL };
     const char *ty = astir_ty(&ct);
-    set_reg(r_dst, astr_fmt("%s(%s)", ty, src), ty, hc);
+    const char *cast_fn = (strcmp(ty, "f32") == 0 && (tcc_state && tcc_state->fast_float && !tcc_state->strict_float)) ? "f64" : ty;
+    set_reg(r_dst, astr_fmt("%s(%s)", cast_fn, src), ty, hc);
     tcc_free(src);
     vtop->r = r_dst;
 }

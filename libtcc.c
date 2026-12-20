@@ -1713,6 +1713,8 @@ static const FlagDef options_f[] = {
     { offsetof(TCCState, gnu89_inline), 0, "gnu89-inline" },
     { offsetof(TCCState, unwind_tables), 0, "asynchronous-unwind-tables" },
     { offsetof(TCCState, astir_stack_mirror), 0, "astir-stack-mirror" },
+    { offsetof(TCCState, fast_float), 0, "fast-float" },
+    { offsetof(TCCState, strict_float), 0, "strict-float" },
     { 0, 0, NULL }
 };
 

@@ -26,7 +26,7 @@ def materialize_astir(text: str) -> ast.Module:
     n = len(lines)
 
     prelude = ast.parse(
-        "import sys as _sys, struct as _struct\n"
+        "import sys as _sys, struct as _struct, math as _math\n"
         "def i8(x): x &= 0xff; return x - 0x100 if x & 0x80 else x\n"
         "def u8(x): return int(x) & 0xff\n"
         "def i16(x): x &= 0xffff; return x - 0x10000 if x & 0x8000 else x\n"
@@ -35,8 +35,13 @@ def materialize_astir(text: str) -> ast.Module:
         "def u32(x): return int(x) & 0xffffffff\n"
         "def i64(x): x = int(x) & 0xffffffffffffffff; return x - 0x10000000000000000 if x & 0x8000000000000000 else x\n"
         "def u64(x): return int(x) & 0xffffffffffffffff\n"
-        "def f32(x): return _struct.unpack('<f', _struct.pack('<f', float(x)))[0]\n"
+        "_f32_mv = memoryview(bytearray(4)).cast('f')\n"
+        "def f32(x, _mv=_f32_mv): _mv[0] = x; return _mv[0]\n"
         "def f64(x): return float(x)\n"
+        "def _fdiv(a, b):\n"
+        "    try: return a / b\n"
+        "    except ZeroDivisionError:\n"
+        "        return float('nan') if (a == 0.0 or a != a) else _math.copysign(_math.inf, _math.copysign(1.0, a) * _math.copysign(1.0, b))\n"
         "def _c_div(a, b): q = (-a if a < 0 else a) // (-b if b < 0 else b); return -q if (a < 0) ^ (b < 0) else q\n"
         "def _c_mod(a, b): r = (-a if a < 0 else a) % (-b if b < 0 else b); return -r if a < 0 else r\n"
     ).body

@@ -150,6 +150,17 @@ class ElfLoader:
         self.next_handle = 1
         self.last_error: Optional[str] = None
 
+        _f32_mv = memoryview(bytearray(4)).cast('f')
+        def _f32(v: Any, _mv=_f32_mv) -> float:
+            _mv[0] = v
+            return _mv[0]
+        def _fdiv(a: float, b: float) -> float:
+            try:
+                return a / b
+            except ZeroDivisionError:
+                if a == 0.0 or a != a:
+                    return float('nan')
+                return math.copysign(math.inf, math.copysign(1.0, a) * math.copysign(1.0, b))
         def _signed(v: Any, bits: int) -> int:
             iv = int(v) & ((1 << bits) - 1)
             return iv - (1 << bits) if iv >= (1 << (bits - 1)) else iv
@@ -166,8 +177,9 @@ class ElfLoader:
             "i64": lambda v: _signed(v, 64),
             "u64": lambda v: int(v) & 0xFFFFFFFFFFFFFFFF,
             "ptr": lambda v: int(v) & 0xFFFFFFFFFFFFFFFF,
-            "f32": (lambda v: math.copysign(math.inf, float(v)) if abs(float(v)) > 3.4028234663852886e+38 else struct.unpack("<f", struct.pack("<f", float(v)))[0]),
+            "f32": _f32,
             "f64": float,
+            "_fdiv": _fdiv,
             "_c_div": lambda a, b: (lambda q: -q if (a < 0) ^ (b < 0) else q)((-a if a < 0 else a) // (-b if b < 0 else b)),
             "_c_mod": lambda a, b: (lambda r: -r if a < 0 else r)((-a if a < 0 else a) % (-b if b < 0 else b)),
             # Single process-wide LibPy FlatMemory & TLSFHeap via crt0
