@@ -509,6 +509,33 @@ def main() -> None:
         assert "mx = ld_i32(" in main_body, "mutable local mx must reload after call"
         assert run_elf(elf_c8) == 42
         print("PASS Test 8 (const local in -fastir-stack-mirror): no reload for const cx, rc=42")
+        # Test 9: -fastir-stack-mirror spills/reloads &local in if/while/for/do-while conditions
+        c9_src = (
+            "static int bump_lt(int *p, int lim) { *p += 1; return *p < lim; }\n"
+            "static int adv(const char **sp) { if (**sp == 'a') { (*sp)++; return 1; } return 0; }\n"
+            "int main(void) {\n"
+            "    const char *s = \"aab\";\n"
+            "    int acc = 0;\n"
+            "    if (adv(&s)) acc += (*s == 'a') ? 10 : 0;\n"
+            "    if (!adv(&s)) return 99;\n"
+            "    if (*s == 'b') acc += 20;\n"
+            "    int w = 0;\n"
+            "    while (bump_lt(&w, 4)) acc += w;\n"
+            "    acc += w;\n"
+            "    int f = 0;\n"
+            "    for (; bump_lt(&f, 3); ) acc += f;\n"
+            "    acc += f;\n"
+            "    int d = 0;\n"
+            "    do { acc += 1; } while (bump_lt(&d, 3));\n"
+            "    acc += d;\n"
+            "    return acc;\n"
+            "}\n"
+        )
+        rc_c9_gcc = run_gcc(c9_src, tmp, "cond_mirror_gcc")
+        elf_c9 = compile_astir(c9_src, tmp, "cond_mirror", ["-fastir-stack-mirror"])
+        rc_c9_mir = run_elf(elf_c9)
+        assert rc_c9_mir == rc_c9_gcc, f"Test 9 cond mirror mismatch: mirror={rc_c9_mir} != gcc={rc_c9_gcc}"
+        print(f"PASS Test 9 (if/while/for/do-while &local in -fastir-stack-mirror): mirror={rc_c9_mir} == gcc={rc_c9_gcc}")
         print("ALL test_local_addr_stack_frame TESTS PASSED")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

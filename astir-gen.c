@@ -3816,10 +3816,22 @@ static void astir_materialize_to_pycode(TCCState *s1)
                     }
                 } else if (strcmp(mname, "IF_THEN") == 0) {
                     if (sp > 0) {
-                        py_indent(cur_out, cur_depth);
-                        asb_append(cur_out, "if ", 3);
-                        py_append_expr(cur_out, stk[sp - 1].cond);
-                        asb_append(cur_out, ":\n", 2);
+                        unsigned long long mm = cur_mirror ? expr_addr_mask(stk[sp - 1].cond) : 0;
+                        if (mm) {
+                            py_emit_mirror_sync(cur_out, cur_depth, 0, mm, 0, -1);
+                            py_indent(cur_out, cur_depth);
+                            asb_append(cur_out, "__air_mc = bool(", 16);
+                            py_append_expr(cur_out, stk[sp - 1].cond);
+                            asb_append(cur_out, ")\n", 2);
+                            py_emit_mirror_sync(cur_out, cur_depth, 0, mm, 1, -1);
+                            py_indent(cur_out, cur_depth);
+                            asb_append(cur_out, "if __air_mc:\n", 13);
+                        } else {
+                            py_indent(cur_out, cur_depth);
+                            asb_append(cur_out, "if ", 3);
+                            py_append_expr(cur_out, stk[sp - 1].cond);
+                            asb_append(cur_out, ":\n", 2);
+                        }
                         depth++;
                         stk[sp - 1].has_body_stmt = 0;
                         if (sp > 1) stk[sp - 2].has_body_stmt = 1;
@@ -3865,20 +3877,34 @@ static void astir_materialize_to_pycode(TCCState *s1)
                         obk = py_active_buf_owner(stk, sp);
                         oout = (obk >= 0) ? (stk[obk].in_cond ? &stk[obk].cond_stmts : &stk[obk].step) : &py;
                         odepth = (obk >= 0) ? (depth - stk[obk].saved_depth) : depth;
-                        if (stk[sp - 1].cond_stmts.len > 0) {
+                        unsigned long long mm = cur_mirror ? expr_addr_mask(stk[sp - 1].cond) : 0;
+                        if (stk[sp - 1].cond_stmts.len > 0 || mm) {
                             py_indent(oout, odepth);
                             asb_printf(oout, "while True:\n");
                             depth++;
-                            py_emit_buffered_lines(oout, odepth + 1, &stk[sp - 1].cond_stmts);
-                            py_indent(oout, odepth + 1);
-                            asb_append(oout, "if not (", 8);
-                            py_append_expr(oout, stk[sp - 1].cond);
-                            asb_append(oout, "):\n", 3);
+                            if (stk[sp - 1].cond_stmts.len > 0) {
+                                py_emit_buffered_lines(oout, odepth + 1, &stk[sp - 1].cond_stmts);
+                                tcc_free(stk[sp - 1].cond_stmts.data);
+                                stk[sp - 1].cond_stmts.data = NULL;
+                                stk[sp - 1].cond_stmts.len = stk[sp - 1].cond_stmts.cap = 0;
+                            }
+                            if (mm) {
+                                py_emit_mirror_sync(oout, odepth + 1, 0, mm, 0, -1);
+                                py_indent(oout, odepth + 1);
+                                asb_append(oout, "__air_mc = bool(", 16);
+                                py_append_expr(oout, stk[sp - 1].cond);
+                                asb_append(oout, ")\n", 2);
+                                py_emit_mirror_sync(oout, odepth + 1, 0, mm, 1, -1);
+                                py_indent(oout, odepth + 1);
+                                asb_append(oout, "if not __air_mc:\n", 17);
+                            } else {
+                                py_indent(oout, odepth + 1);
+                                asb_append(oout, "if not (", 8);
+                                py_append_expr(oout, stk[sp - 1].cond);
+                                asb_append(oout, "):\n", 3);
+                            }
                             py_indent(oout, odepth + 2);
                             asb_printf(oout, "break\n");
-                            tcc_free(stk[sp - 1].cond_stmts.data);
-                            stk[sp - 1].cond_stmts.data = NULL;
-                            stk[sp - 1].cond_stmts.len = stk[sp - 1].cond_stmts.cap = 0;
                             stk[sp - 1].has_body_stmt = 1;
                         } else {
                             py_indent(oout, odepth);
@@ -3926,20 +3952,34 @@ static void astir_materialize_to_pycode(TCCState *s1)
                         obk = py_active_buf_owner(stk, sp);
                         oout = (obk >= 0) ? (stk[obk].in_cond ? &stk[obk].cond_stmts : &stk[obk].step) : &py;
                         odepth = (obk >= 0) ? (depth - stk[obk].saved_depth) : depth;
-                        if (stk[sp - 1].cond_stmts.len > 0) {
+                        unsigned long long mm = cur_mirror ? expr_addr_mask(stk[sp - 1].cond) : 0;
+                        if (stk[sp - 1].cond_stmts.len > 0 || mm) {
                             py_indent(oout, odepth);
                             asb_printf(oout, "while True:\n");
                             depth++;
-                            py_emit_buffered_lines(oout, odepth + 1, &stk[sp - 1].cond_stmts);
-                            py_indent(oout, odepth + 1);
-                            asb_append(oout, "if not (", 8);
-                            py_append_expr(oout, stk[sp - 1].cond);
-                            asb_append(oout, "):\n", 3);
+                            if (stk[sp - 1].cond_stmts.len > 0) {
+                                py_emit_buffered_lines(oout, odepth + 1, &stk[sp - 1].cond_stmts);
+                                tcc_free(stk[sp - 1].cond_stmts.data);
+                                stk[sp - 1].cond_stmts.data = NULL;
+                                stk[sp - 1].cond_stmts.len = stk[sp - 1].cond_stmts.cap = 0;
+                            }
+                            if (mm) {
+                                py_emit_mirror_sync(oout, odepth + 1, 0, mm, 0, -1);
+                                py_indent(oout, odepth + 1);
+                                asb_append(oout, "__air_mc = bool(", 16);
+                                py_append_expr(oout, stk[sp - 1].cond);
+                                asb_append(oout, ")\n", 2);
+                                py_emit_mirror_sync(oout, odepth + 1, 0, mm, 1, -1);
+                                py_indent(oout, odepth + 1);
+                                asb_append(oout, "if not __air_mc:\n", 17);
+                            } else {
+                                py_indent(oout, odepth + 1);
+                                asb_append(oout, "if not (", 8);
+                                py_append_expr(oout, stk[sp - 1].cond);
+                                asb_append(oout, "):\n", 3);
+                            }
                             py_indent(oout, odepth + 2);
                             asb_printf(oout, "break\n");
-                            tcc_free(stk[sp - 1].cond_stmts.data);
-                            stk[sp - 1].cond_stmts.data = NULL;
-                            stk[sp - 1].cond_stmts.len = stk[sp - 1].cond_stmts.cap = 0;
                             stk[sp - 1].has_body_stmt = 1;
                         } else {
                             py_indent(oout, odepth);
@@ -3969,10 +4009,22 @@ static void astir_materialize_to_pycode(TCCState *s1)
                     /* Condition statements emit directly at end of do-while body */
                 } else if (strcmp(mname, "DO_END") == 0) {
                     if (sp > 0) {
-                        py_indent(cur_out, cur_depth);
-                        asb_append(cur_out, "if not (", 8);
-                        py_append_expr(cur_out, stk[sp - 1].cond);
-                        asb_append(cur_out, "):\n", 3);
+                        unsigned long long mm = cur_mirror ? expr_addr_mask(stk[sp - 1].cond) : 0;
+                        if (mm) {
+                            py_emit_mirror_sync(cur_out, cur_depth, 0, mm, 0, -1);
+                            py_indent(cur_out, cur_depth);
+                            asb_append(cur_out, "__air_mc = bool(", 16);
+                            py_append_expr(cur_out, stk[sp - 1].cond);
+                            asb_append(cur_out, ")\n", 2);
+                            py_emit_mirror_sync(cur_out, cur_depth, 0, mm, 1, -1);
+                            py_indent(cur_out, cur_depth);
+                            asb_append(cur_out, "if not __air_mc:\n", 17);
+                        } else {
+                            py_indent(cur_out, cur_depth);
+                            asb_append(cur_out, "if not (", 8);
+                            py_append_expr(cur_out, stk[sp - 1].cond);
+                            asb_append(cur_out, "):\n", 3);
+                        }
                         py_indent(cur_out, cur_depth + 1);
                         asb_printf(cur_out, "break\n");
                         depth--;
