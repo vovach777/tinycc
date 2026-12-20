@@ -124,8 +124,8 @@ int main(void) { return f(); }
 
     elf_mirror = compile_astir(src, tmp, "keep_mirror", ["-fastir-stack-mirror"])
     rc_mirror = run_elf(elf_mirror)
-    assert rc_mirror == 1, f"ASTIR mirror keep.c expected documented divergence 1, got {rc_mirror}"
-    print(f"PASS Test 3 (keep.c): gcc={rc_gcc}, stack={rc_stack}, mirror={rc_mirror} (documented divergence)")
+    assert rc_mirror == 2, f"ASTIR mirror keep.c expected 2 (escaped callee param -> stack), got {rc_mirror}"
+    print(f"PASS Test 3 (keep.c): gcc={rc_gcc}, stack={rc_stack}, mirror={rc_mirror} (escaped callee param -> stack)")
 
 
 def test_4_same_func_ptr_write(tmp: Path) -> None:
@@ -536,6 +536,28 @@ def main() -> None:
         rc_c9_mir = run_elf(elf_c9)
         assert rc_c9_mir == rc_c9_gcc, f"Test 9 cond mirror mismatch: mirror={rc_c9_mir} != gcc={rc_c9_gcc}"
         print(f"PASS Test 9 (if/while/for/do-while &local in -fastir-stack-mirror): mirror={rc_c9_mir} == gcc={rc_c9_gcc}")
+        # Test 10: -fastir-stack-mirror with callee saving &local in global or returning it (m1, m2, m3)
+        m_cases = [
+            ("m1_keep_poke",
+             "static int *g;\n"
+             "static void keep(int *p){ g = p; }\n"
+             "static void poke(void){ *g = 7; }\n"
+             "int main(void){ int x = 1; keep(&x); poke(); return x == 7 ? 42 : 1; }\n"),
+            ("m2_id_ret",
+             "static int *id(int *p){ return p; }\n"
+             "int main(void){ int x = 1; int *q = id(&x); *q = 5; return x == 5 ? 42 : 1; }\n"),
+            ("m3_keep_loop",
+             "static int *g;\n"
+             "static void keep(int *p){ g = p; }\n"
+             "static void inc(void){ (*g)++; }\n"
+             "int main(void){ int x = 0, i; keep(&x); for (i = 0; i < 5; i++) inc(); return x == 5 ? 42 : 1; }\n"),
+        ]
+        for mname, msrc in m_cases:
+            rc_g = run_gcc(msrc, tmp, f"{mname}_gcc")
+            elf_m = compile_astir(msrc, tmp, f"{mname}_mirror", ["-fastir-stack-mirror"])
+            rc_m = run_elf(elf_m)
+            assert rc_g == 42 and rc_m == 42, f"Test 10 {mname}: gcc={rc_g}, mirror={rc_m}"
+        print("PASS Test 10 (callee-escaped &local m1/m2/m3 in -fastir-stack-mirror): all 3/3 == gcc (42)")
         print("ALL test_local_addr_stack_frame TESTS PASSED")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

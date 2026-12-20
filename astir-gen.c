@@ -360,6 +360,21 @@ static LocalSlot *find_enclosing_agg(long long off, long long *delta_out)
     return NULL;
 }
 
+static LocalSlot *find_enclosing_scalar(long long off, long long *delta_out)
+{
+    int i;
+    for (i = 0; i < nb_cur_locals; i++) {
+        LocalSlot *ls = &cur_locals[i];
+        if (!ls->is_agg && strncmp(ls->name, "_tmp", 4) != 0 &&
+            off >= ls->off && off < ls->off + ls->size) {
+            if (delta_out)
+                *delta_out = off - ls->off;
+            return ls;
+        }
+    }
+    return NULL;
+}
+
 static const char *lookup_slot(long long off, const char *fallback_ty)
 {
     int i;
@@ -387,7 +402,7 @@ ST_FUNC void astir_record_local(long long off, const char *name, CType *type)
     int is_agg = ((type->t & VT_BTYPE) == VT_STRUCT || (type->t & VT_ARRAY));
     if (al < 1) al = 1;
     if (sz < 1) sz = 1;
-    register_slot_ex(off, name, astir_ty(type), 0, is_agg ? sz : 8, is_agg ? al : 8, is_agg);
+    register_slot_ex(off, name, astir_ty(type), 0, sz, al, is_agg);
 }
 
 ST_FUNC void astir_record_agg(long long off, int size, int align)
@@ -570,13 +585,55 @@ static char *sv_to_expr(SValue *sv, char *ty_out, int ty_sz)
         int bit_pos = BIT_POS(sv->type.t);
         int bit_size = BIT_SIZE(sv->type.t);
         int is_uns = (sv->type.t & VT_UNSIGNED) || ((sv->type.t & VT_BTYPE) == VT_BOOL);
-        int is_64 = ((sv->type.t & VT_BTYPE) == VT_LLONG) || (bit_pos + bit_size > 32);
+        int aux = sv->type.ref ? sv->type.ref->auxtype : -1;
+        int res_64 = ((sv->type.t & VT_BTYPE) == VT_LLONG);
+        int is_64 = res_64 || (bit_pos + bit_size > 32);
         SValue tmp = *sv;
         char *raw, *res;
         tmp.type.t &= ~VT_STRUCT_MASK;
-        raw = sv_to_expr(&tmp, ty_out, ty_sz);
+        if (aux == VT_STRUCT) {
+            /* Packed/unaligned bitfield crossing storage unit: byte-by-byte load
+             * matching load_packed_bf() in tccgen.c. */
+            int first_b = bit_pos >> 3;
+            int last_b = (bit_pos + bit_size - 1) >> 3;
+            int rel_pos = bit_pos & 7;
+            SValue addr_sv = tmp;
+            char *base;
+            addr_sv.r = fr & ~VT_LVAL;
+            base = sv_to_expr(&addr_sv, NULL, 0);
+            if (first_b == last_b) {
+                if (first_b == 0)
+                    raw = astr_fmt("ld_u8(%s)", base);
+                else
+                    raw = astr_fmt("ld_u8((%s) + %d)", base, first_b);
+            } else {
+                AStrBuf b = {0};
+                int bi;
+                asb_printf(&b, "((__air_bf := (%s)), (", base);
+                for (bi = first_b; bi <= last_b; bi++) {
+                    int sh = (bi - first_b) * 8;
+                    if (bi > first_b)
+                        asb_append(&b, " | ", 3);
+                    if (bi == 0)
+                        asb_printf(&b, "ld_u8(__air_bf)");
+                    else if (sh == 0)
+                        asb_printf(&b, "ld_u8(__air_bf + %d)", bi);
+                    else
+                        asb_printf(&b, "(ld_u8(__air_bf + %d) << %d)", bi, sh);
+                }
+                asb_append(&b, "))[1]", 5);
+                raw = b.data ? b.data : astr_fmt("0");
+            }
+            tcc_free(base);
+            bit_pos = rel_pos;
+            is_64 = res_64 || (bit_pos + bit_size > 32);
+        } else {
+            if (aux != -1)
+                tmp.type.t = (tmp.type.t & ~(VT_BTYPE | VT_LONG)) | aux;
+            raw = sv_to_expr(&tmp, ty_out, ty_sz);
+        }
         if (is_64) {
-            if (ty_out) snprintf(ty_out, ty_sz, "%s", is_uns ? "u64" : "i64");
+            if (ty_out) snprintf(ty_out, ty_sz, "%s", res_64 ? (is_uns ? "u64" : "i64") : (is_uns ? "u32" : "i32"));
             if (is_uns) {
                 if (bit_size >= 64)
                     res = astir_wrap_expr("u64", raw);
@@ -683,8 +740,26 @@ static char *sv_to_expr(SValue *sv, char *ty_out, int ty_sz)
             return res;
         }
         if (fr & VT_LVAL) {
+            LocalSlot *sc = find_enclosing_scalar(sv->c.i, &delta);
+            if (sc && (delta != 0 || (strcmp(ty, sc->ty) != 0 && strcmp(ty, "struct") != 0))) {
+                char *base = delta
+                    ? astr_fmt("(addr(%s:%s) + %lld)", sc->name, sc->ty, delta)
+                    : astr_fmt("addr(%s:%s)", sc->name, sc->ty);
+                int nat = astir_ty_nat_align(ty);
+                int unal = astir_is_unaligned(sv, ty) || (nat > 1 && (sc->align < nat || (delta & (nat - 1)) != 0));
+                char *res;
+                if (is_fnptr_type(&sv->type) || is_func_type(&sv->type))
+                    res = astr_fmt("_addr_to_fn(%s(%s))", unal ? "ldu_u64" : "ld_u64", base);
+                else
+                    res = astr_fmt("%s_%s(%s)", unal ? "ldu" : "ld", ty, base);
+                tcc_free(base);
+                return res;
+            }
             return astr_fmt("%s", lookup_slot(sv->c.i, ty));
         } else {
+            LocalSlot *sc = find_enclosing_scalar(sv->c.i, &delta);
+            if (sc && delta != 0)
+                return astr_fmt("(addr(%s:%s) + %lld)", sc->name, sc->ty, delta);
             const char *sname = lookup_slot(sv->c.i, ty);
             const char *sty = lookup_slot_ty(sv->c.i, ty);
             int is_const = (sv->type.t & VT_CONSTANT) ||
@@ -1613,7 +1688,11 @@ ST_FUNC void store(int r, SValue *sv)
     int r_has_call = get_reg_has_call(r);
     clear_reg_has_call(r);
     flush_pending_calls_except(r);
-    if (v != VT_LOCAL || find_enclosing_agg(sv->c.i, NULL) != NULL) {
+    long long sc_delta = 0;
+    LocalSlot *sc_pun = (v == VT_LOCAL && find_enclosing_agg(sv->c.i, NULL) == NULL)
+        ? find_enclosing_scalar(sv->c.i, &sc_delta) : NULL;
+    int is_scalar_pun = (sc_pun && (sc_delta != 0 || (strcmp(ty, sc_pun->ty) != 0 && strcmp(ty, "struct") != 0)));
+    if (v != VT_LOCAL || find_enclosing_agg(sv->c.i, NULL) != NULL || is_scalar_pun) {
         if (r_has_call && r >= 0 && r < NB_REGS) {
             char tmp_name[32];
             const char *rty = reg_ty[r];
@@ -1635,6 +1714,18 @@ ST_FUNC void store(int r, SValue *sv)
             char *base = delta
                 ? astr_fmt("(addr(%s:agg%d_%d) + %lld)", agg->name, agg->size, agg->align, delta)
                 : astr_fmt("addr(%s:agg%d_%d)", agg->name, agg->size, agg->align);
+            if (is_fnptr_type(&sv->type))
+                asb_printf(&func_body, "  STORE %su64 [%s] = _fn_to_addr(%s)\n", pfx, base, val);
+            else
+                asb_printf(&func_body, "  STORE %s%s [%s] = %s\n", pfx, ty, base, val);
+            tcc_free(base);
+        } else if (is_scalar_pun) {
+            int nat = astir_ty_nat_align(ty);
+            int unal = astir_is_unaligned(sv, ty) || (nat > 1 && (sc_pun->align < nat || (sc_delta & (nat - 1)) != 0));
+            const char *pfx = unal ? "u:" : "";
+            char *base = sc_delta
+                ? astr_fmt("(addr(%s:%s) + %lld)", sc_pun->name, sc_pun->ty, sc_delta)
+                : astr_fmt("addr(%s:%s)", sc_pun->name, sc_pun->ty);
             if (is_fnptr_type(&sv->type))
                 asb_printf(&func_body, "  STORE %su64 [%s] = _fn_to_addr(%s)\n", pfx, base, val);
             else
@@ -2004,9 +2095,7 @@ ST_FUNC void gfunc_prolog(Sym *func_sym)
         if (pal < 1) pal = 1;
         if (psz < 1) psz = 1;
         const char *pname = register_slot_ex(off, raw, ty, 1,
-                                             pis_agg ? psz : 8,
-                                             pis_agg ? pal : 8,
-                                             pis_agg);
+                                             psz, pal, pis_agg);
         sym_push(sym->v & ~SYM_FIELD, type, VT_LOCAL | VT_LVAL, off);
         if (!first)
             asb_append(&mod_out, ", ", 2);
@@ -3246,10 +3335,155 @@ static int is_wrapper_callee(const char *cs, int clen)
     return 0;
 }
 
+typedef struct {
+    char *name;
+    unsigned long long noescape_mask;
+} FuncNoEscape;
+
+static FuncNoEscape *cur_fne = NULL;
+static int cur_nfne = 0;
+static int cur_fne_cap = 0;
+
+static int callee_param_noescape(const char *cs, int clen, int arg_idx)
+{
+    int i;
+    if (arg_idx < 0 || arg_idx >= 64)
+        return 0;
+    for (i = 0; i < cur_nfne; i++) {
+        if ((int)strlen(cur_fne[i].name) == clen && memcmp(cur_fne[i].name, cs, clen) == 0)
+            return (cur_fne[i].noescape_mask & (1ULL << arg_idx)) != 0;
+    }
+    /* Unknown / external / indirect callee: conservatively may escape. */
+    return 0;
+}
+
+static int is_load_callee(const char *cs, int clen)
+{
+    return (clen > 3 && memcmp(cs, "ld_", 3) == 0) ||
+           (clen > 4 && memcmp(cs, "ldu_", 4) == 0);
+}
+
+static int expr_mentions_ident(const char *e, const char *id, int idlen)
+{
+    int in_str = 0;
+    char qch = 0;
+    const char *p = e;
+    if (!e || idlen <= 0) return 0;
+    while (*p) {
+        if (in_str) {
+            if (*p == '\\' && p[1]) p += 2;
+            else { if (*p == qch) in_str = 0; p++; }
+            continue;
+        }
+        if (*p == '"' || *p == '\'') { in_str = 1; qch = *p++; continue; }
+        if (is_ident_ch(*p) && !(*p >= '0' && *p <= '9')) {
+            const char *s = p;
+            while (*p && is_ident_ch(*p)) p++;
+            if ((int)(p - s) == idlen && memcmp(s, id, idlen) == 0 &&
+                (s == e || s[-1] != '.'))
+                return 1;
+            continue;
+        }
+        p++;
+    }
+    return 0;
+}
+
+/* Soundness check: returns 1 if any occurrence of parameter `id` in expression `e`
+ * might allow the pointer value to escape (returned, stored to memory, assigned to
+ * another variable, passed to a function call, or address-taken).
+ * allow_top_addr=1: `e` is the destination address of AIR_STORE (dereferenced, not stored).
+ * allow_cond=1: `e` is AIR_COND (only tested/compared, never stored or returned). */
+static int expr_param_escapes(const char *e, const char *id, int idlen, int allow_top_addr, int allow_cond)
+{
+    int in_str = 0;
+    char qch = 0;
+    const char *p = e;
+    if (!e || idlen <= 0) return 0;
+    while (*p) {
+        if (in_str) {
+            if (*p == '\\' && p[1]) p += 2;
+            else { if (*p == qch) in_str = 0; p++; }
+            continue;
+        }
+        if (*p == '"' || *p == '\'') { in_str = 1; qch = *p++; continue; }
+        if (is_ident_ch(*p) && !(*p >= '0' && *p <= '9')) {
+            const char *s = p;
+            while (*p && is_ident_ch(*p)) p++;
+            if ((int)(p - s) == idlen && memcmp(s, id, idlen) == 0 &&
+                (s == e || s[-1] != '.')) {
+                /* Walk enclosing call parens backward from s. */
+                const char *q = s;
+                int depth = 0;
+                int inside_load = 0;
+                int inside_nonwrapper_call = 0;
+                int inside_addr = 0;
+                while (q > e) {
+                    q--;
+                    if (*q == ')') depth++;
+                    else if (*q == '(') {
+                        if (depth == 0) {
+                            const char *ce = q;
+                            const char *cs;
+                            while (ce > e && (ce[-1] == ' ' || ce[-1] == '\t')) ce--;
+                            cs = ce;
+                            while (cs > e && is_ident_ch(cs[-1])) cs--;
+                            if (cs < ce) {
+                                int clen = (int)(ce - cs);
+                                if (clen == 4 && memcmp(cs, "addr", 4) == 0) {
+                                    inside_addr = 1;
+                                    break;
+                                } else if (is_load_callee(cs, clen)) {
+                                    inside_load = 1;
+                                    break;
+                                } else if (!is_wrapper_callee(cs, clen)) {
+                                    inside_nonwrapper_call = 1;
+                                    break;
+                                }
+                            }
+                        } else {
+                            depth--;
+                        }
+                    }
+                }
+                if (inside_addr || inside_nonwrapper_call)
+                    return 1;
+                if (inside_load)
+                    continue;
+                if (allow_top_addr || allow_cond)
+                    continue;
+                return 1;
+            }
+            continue;
+        }
+        p++;
+    }
+    return 0;
+}
+
+static void record_func_noescape(const char *name, unsigned long long mask)
+{
+    int i;
+    for (i = 0; i < cur_nfne; i++) {
+        if (strcmp(cur_fne[i].name, name) == 0) {
+            cur_fne[i].noescape_mask = 0;
+            return;
+        }
+    }
+    if (cur_nfne >= cur_fne_cap) {
+        cur_fne_cap = cur_fne_cap ? cur_fne_cap * 2 : 64;
+        cur_fne = tcc_realloc(cur_fne, cur_fne_cap * sizeof(FuncNoEscape));
+    }
+    cur_fne[cur_nfne].name = tcc_strdup(name);
+    cur_fne[cur_nfne].noescape_mask = mask;
+    cur_nfne++;
+}
+
 static int addr_is_direct_call_arg(const char *e, const char *p, const char *endp)
 {
     const char *q = endp + 1;
     int depth = 0;
+    int arg_idx = 0;
     while (*q == ' ' || *q == '\t') q++;
     if (*q != ',' && *q != ')')
         return 0;
@@ -3260,7 +3494,9 @@ static int addr_is_direct_call_arg(const char *e, const char *p, const char *end
     while (q > e) {
         q--;
         if (*q == ')') depth++;
-        else if (*q == '(') {
+        else if (*q == ',' && depth == 0) {
+            arg_idx++;
+        } else if (*q == '(') {
             if (depth == 0) {
                 const char *ce = q;
                 const char *cs;
@@ -3268,7 +3504,8 @@ static int addr_is_direct_call_arg(const char *e, const char *p, const char *end
                 cs = ce;
                 while (cs > e && is_ident_ch(cs[-1])) cs--;
                 if (cs == ce) return 0;
-                return !is_wrapper_callee(cs, (int)(ce - cs));
+                if (is_wrapper_callee(cs, (int)(ce - cs))) return 0;
+                return callee_param_noescape(cs, (int)(ce - cs), arg_idx);
             }
             depth--;
         }
@@ -3622,10 +3859,206 @@ static void astir_materialize_to_pycode(TCCState *s1)
     asb_printf(&py, "SP = _STACK_BASE\n");
     asb_printf(&py, "HP = SP + _STACK_SZ\n");
 
+    /* Pass 0 (when -fastir-stack-mirror is active): analyze every defined function
+     * across all linked .astir units to prove which pointer parameters never escape. */
+    cur_fne = NULL;
+    cur_nfne = 0;
+    cur_fne_cap = 0;
+    total = (int)air_sec->data_offset;
+    if (cur_mirror) {
+        int pre_pos = 0, pre_u = 0;
+        while (pre_pos + 8 <= total) {
+            unsigned int plen;
+            int pp, pend, scount, i;
+            char **stab;
+            if (memcmp(air_sec->data + pre_pos, "AIR\x01", 4) != 0)
+                break;
+            plen = (unsigned int)air_sec->data[pre_pos + 4]
+                 | ((unsigned int)air_sec->data[pre_pos + 5] << 8)
+                 | ((unsigned int)air_sec->data[pre_pos + 6] << 16)
+                 | ((unsigned int)air_sec->data[pre_pos + 7] << 24);
+            pre_pos += 8;
+            if (pre_pos + (int)plen > total)
+                break;
+            pp = pre_pos;
+            pend = pre_pos + (int)plen;
+            pre_pos = pend;
+            scount = (int)air_rd_uleb(air_sec->data, &pp, pend);
+            stab = tcc_malloc((scount + 1) * sizeof(char *));
+            stab[0] = tcc_strdup("");
+            for (i = 1; i <= scount; i++) {
+                int slen = (int)air_rd_uleb(air_sec->data, &pp, pend);
+                const char *raw_s = (const char *)(air_sec->data + pp);
+                if (pp + slen > pend) slen = pend - pp;
+                if (slen > 0 && memchr(raw_s, '~', slen)) {
+                    stab[i] = astir_expand_tilde_str(raw_s, slen, pre_u);
+                } else {
+                    stab[i] = tcc_malloc(slen + 1);
+                    if (slen > 0) memcpy(stab[i], raw_s, slen);
+                    stab[i][slen] = 0;
+                }
+                pp += slen;
+            }
+            pre_u++;
+            while (pp < pend) {
+                unsigned char tag = air_sec->data[pp++];
+                if (tag == AIR_FUNC_BEGIN) {
+                    int nidx = (int)air_rd_uleb(air_sec->data, &pp, pend);
+                    int ridx = (int)air_rd_uleb(air_sec->data, &pp, pend);
+                    int nparams = (int)air_rd_uleb(air_sec->data, &pp, pend);
+                    const char *pnames[64];
+                    int plens[64], np = 0, k;
+                    unsigned long long mask = 0;
+                    (void)ridx;
+                    for (i = 0; i < nparams; i++) {
+                        int pn = (int)air_rd_uleb(air_sec->data, &pp, pend);
+                        int pt = (int)air_rd_uleb(air_sec->data, &pp, pend);
+                        (void)pt;
+                        if (np < 64) {
+                            pnames[np] = stab[pn];
+                            plens[np] = (int)strlen(stab[pn]);
+                            if (strcmp(stab[pn], "*_va") != 0)
+                                mask |= (1ULL << np);
+                            np++;
+                        }
+                    }
+                    int body_start = pp, body_end = pp;
+                    while (body_end < pend) {
+                        unsigned char ft = air_sec->data[body_end++];
+                        if (ft == AIR_FUNC_END) break;
+                        else if (ft == AIR_MARK) {
+                            int mid = air_sec->data[body_end++];
+                            if (mid == 0) (void)air_rd_uleb(air_sec->data, &body_end, pend);
+                        } else if (ft == AIR_COND || ft == AIR_CALL || ft == AIR_RETURN ||
+                                   ft == AIR_PY_STMT || ft == AIR_EXCEPT || ft == AIR_RAISE || ft == AIR_PY_TOP) {
+                            (void)air_rd_uleb(air_sec->data, &body_end, pend);
+                        } else if (ft == AIR_SET || ft == AIR_STORE) {
+                            (void)air_rd_uleb(air_sec->data, &body_end, pend);
+                            (void)air_rd_uleb(air_sec->data, &body_end, pend);
+                            (void)air_rd_uleb(air_sec->data, &body_end, pend);
+                        } else if (ft == AIR_LINE) {
+                            (void)air_rd_uleb(air_sec->data, &body_end, pend);
+                            (void)air_rd_uleb(air_sec->data, &body_end, pend);
+                        }
+                    }
+                    pp = body_end;
+                    for (k = 0; k < np; k++) {
+                        const char *aliases[32];
+                        int alens[32], naliases = 1, iter, changed = 1;
+                        if (!(mask & (1ULL << k))) continue;
+                        aliases[0] = pnames[k];
+                        alens[0] = plens[k];
+                        for (iter = 0; iter < 6 && changed && (mask & (1ULL << k)); iter++) {
+                            int fp = body_start;
+                            changed = 0;
+                            while (fp < body_end && (mask & (1ULL << k))) {
+                                unsigned char ft = air_sec->data[fp++];
+                                int ai;
+                                if (ft == AIR_FUNC_END) break;
+                                else if (ft == AIR_MARK) {
+                                    int mid = air_sec->data[fp++];
+                                    if (mid == 0) (void)air_rd_uleb(air_sec->data, &fp, body_end);
+                                } else if (ft == AIR_COND) {
+                                    int eidx = (int)air_rd_uleb(air_sec->data, &fp, body_end);
+                                    if (eidx) {
+                                        for (ai = 0; ai < naliases; ai++)
+                                            if (expr_param_escapes(stab[eidx], aliases[ai], alens[ai], 0, 1))
+                                                { mask &= ~(1ULL << k); break; }
+                                    }
+                                } else if (ft == AIR_CALL || ft == AIR_RETURN) {
+                                    int eidx = (int)air_rd_uleb(air_sec->data, &fp, body_end);
+                                    if (eidx) {
+                                        for (ai = 0; ai < naliases; ai++)
+                                            if (expr_param_escapes(stab[eidx], aliases[ai], alens[ai], 0, 0))
+                                                { mask &= ~(1ULL << k); break; }
+                                    }
+                                } else if (ft == AIR_PY_STMT) {
+                                    int eidx = (int)air_rd_uleb(air_sec->data, &fp, body_end);
+                                    if (eidx) {
+                                        for (ai = 0; ai < naliases; ai++)
+                                            if (expr_mentions_ident(stab[eidx], aliases[ai], alens[ai]))
+                                                { mask &= ~(1ULL << k); break; }
+                                    }
+                                } else if (ft == AIR_SET) {
+                                    int sn = (int)air_rd_uleb(air_sec->data, &fp, body_end);
+                                    int st = (int)air_rd_uleb(air_sec->data, &fp, body_end);
+                                    int se = (int)air_rd_uleb(air_sec->data, &fp, body_end);
+                                    (void)st;
+                                    if (se) {
+                                        int tainted = 0;
+                                        for (ai = 0; ai < naliases; ai++) {
+                                            if (expr_param_escapes(stab[se], aliases[ai], alens[ai], 1, 0)) {
+                                                mask &= ~(1ULL << k);
+                                                tainted = 0;
+                                                break;
+                                            }
+                                            if (expr_param_escapes(stab[se], aliases[ai], alens[ai], 0, 0))
+                                                tainted = 1;
+                                        }
+                                        if (tainted && (mask & (1ULL << k))) {
+                                            int found = 0;
+                                            for (ai = 0; ai < naliases; ai++) {
+                                                if (strcmp(aliases[ai], stab[sn]) == 0) { found = 1; break; }
+                                            }
+                                            if (!found) {
+                                                if (naliases < 32) {
+                                                    aliases[naliases] = stab[sn];
+                                                    alens[naliases] = (int)strlen(stab[sn]);
+                                                    naliases++;
+                                                    changed = 1;
+                                                } else {
+                                                    mask &= ~(1ULL << k);
+                                                }
+                                            }
+                                        }
+                                    }
+                                } else if (ft == AIR_STORE) {
+                                    int st = (int)air_rd_uleb(air_sec->data, &fp, body_end);
+                                    int sa = (int)air_rd_uleb(air_sec->data, &fp, body_end);
+                                    int sv = (int)air_rd_uleb(air_sec->data, &fp, body_end);
+                                    (void)st;
+                                    for (ai = 0; ai < naliases; ai++) {
+                                        if ((sa && expr_param_escapes(stab[sa], aliases[ai], alens[ai], 1, 0)) ||
+                                            (sv && expr_param_escapes(stab[sv], aliases[ai], alens[ai], 0, 0))) {
+                                            mask &= ~(1ULL << k);
+                                            break;
+                                        }
+                                    }
+                                } else if (ft == AIR_EXCEPT || ft == AIR_RAISE || ft == AIR_PY_TOP) {
+                                    (void)air_rd_uleb(air_sec->data, &fp, body_end);
+                                } else if (ft == AIR_LINE) {
+                                    (void)air_rd_uleb(air_sec->data, &fp, body_end);
+                                    (void)air_rd_uleb(air_sec->data, &fp, body_end);
+                                }
+                            }
+                        }
+                        if (changed)
+                            mask &= ~(1ULL << k);
+                    }
+                    record_func_noescape(stab[nidx], mask);
+                } else if (tag == AIR_MARK) {
+                    int mid = air_sec->data[pp++];
+                    if (mid == 0) (void)air_rd_uleb(air_sec->data, &pp, pend);
+                } else if (tag == AIR_COND || tag == AIR_CALL || tag == AIR_RETURN ||
+                           tag == AIR_PY_STMT || tag == AIR_EXCEPT || tag == AIR_RAISE || tag == AIR_PY_TOP) {
+                    (void)air_rd_uleb(air_sec->data, &pp, pend);
+                } else if (tag == AIR_SET || tag == AIR_STORE) {
+                    (void)air_rd_uleb(air_sec->data, &pp, pend);
+                    (void)air_rd_uleb(air_sec->data, &pp, pend);
+                    (void)air_rd_uleb(air_sec->data, &pp, pend);
+                } else if (tag == AIR_LINE) {
+                    (void)air_rd_uleb(air_sec->data, &pp, pend);
+                    (void)air_rd_uleb(air_sec->data, &pp, pend);
+                }
+            }
+            for (i = 0; i <= scount; i++) tcc_free(stab[i]);
+            tcc_free(stab);
+        }
+    }
+
     int u_idx = 0;
     int c_chunk_idx = s1->air_chunk_count;
     pos = 0;
-    total = (int)air_sec->data_offset;
     while (pos + 8 <= total) {
         unsigned int plen;
         int p, end, scount, i;
@@ -4392,6 +4825,12 @@ static void astir_materialize_to_pycode(TCCState *s1)
         }
     }
 
+        for (pos = 0; pos < cur_nfne; pos++)
+        tcc_free(cur_fne[pos].name);
+    tcc_free(cur_fne);
+    cur_fne = NULL;
+    cur_nfne = 0;
+    cur_fne_cap = 0;
     if (py.len > 0) {
         py_sec = find_section(s1, ".pycode");
         py_sec->sh_type = SHT_PROGBITS;

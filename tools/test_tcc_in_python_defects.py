@@ -290,7 +290,42 @@ int main(void) {
 }
 """, expected_rc=42)
 
-    print("ALL 11 TCC-IN-PYTHON & SELF-HOST DEFECT REGRESSION TESTS PASSED!")
+    # Test 12: Packed bitfield crossing 32-bit boundary in boolean/short-circuit condition (sv_to_expr VT_BITFIELD auxtype)
+    run_both("d12_packed_bitfield_over32", """
+struct __attribute__((packed)) S { unsigned a:4; unsigned b:30; };
+struct __attribute__((packed)) S2 { unsigned a:4; int b:30; };
+static int t1(struct S *p) { return (p && p->b) ? 42 : 1; }
+static int t2(struct S2 *p) { return (p && p->b < 0) ? 1 : 0; }
+int main(void) {
+    struct S s;
+    struct S2 s2;
+    s.a = 0; s.b = 1u << 29;
+    s2.a = 0; s2.b = -5;
+    if (t1(&s) != 42) return 1;
+    if (t2(&s2) != 1) return 2;
+    if ((&s && s.b) ? 0 : 1) return 3;
+    return 42;
+}
+""", expected_rc=42)
+
+    # Test 13: Reading/writing local scalar via its address under another type (*(T*)&local)
+    run_both("d13_local_type_pun", """
+static int p1(void) { volatile int k = 0; unsigned u = 0xFFFFFFFFu + k; long long r = *(int *)&u; return r == -1 ? 1 : 0; }
+static int p2(void) { volatile int k = 0; int i = -1 + k; unsigned long long r = *(unsigned *)&i; return r == 0xFFFFFFFFull ? 1 : 0; }
+static int p4(void) { volatile int k = 0; unsigned short u = 0xFFFFu + k; int r = *(short *)&u; return r == -1 ? 1 : 0; }
+static int p6(void) { volatile float k = 0; float f = 1.0f + k; unsigned u = *(unsigned *)&f; return u == 0x3f800000u ? 1 : 0; }
+static int p_wr(void) { float f = 0.0f; *(unsigned *)&f = 0x3f800000u; return f == 1.0f ? 1 : 0; }
+int main(void) {
+    if (!p1()) return 1;
+    if (!p2()) return 2;
+    if (!p4()) return 3;
+    if (!p6()) return 4;
+    if (!p_wr()) return 5;
+    return 42;
+}
+""", expected_rc=42)
+
+    print("ALL 13 TCC-IN-PYTHON & SELF-HOST DEFECT REGRESSION TESTS PASSED!")
 
 
 if __name__ == "__main__":
