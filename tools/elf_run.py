@@ -5,7 +5,10 @@ on-disk marshal bytecode caching for .pycode sections."""
 
 import hashlib
 import importlib.util
+import contextlib
+import errno
 import inspect
+import posixpath
 import marshal
 import math
 import os
@@ -426,7 +429,113 @@ class ElfLoader:
         return self.load_elf_bytes(raw, real)
 
 
-def run_elf_bytes(raw: bytes, name: str, argv: List[str], *, read_dep=None, search_dirs: Optional[List[str]] = None) -> int:
+@contextlib.contextmanager
+def _pyz_vfs(vfs: Optional[Dict[str, bytes]]):
+    """Install a read-only in-memory VFS overlay under /__pyz__/ on libpy libc/stdio."""
+    if not vfs:
+        yield
+        return
+    rt = getattr(crt0, "_lrt", None)
+    if rt is None:
+        yield
+        return
+    lc, io = rt.libc, rt.stdio
+    norm_vfs = {posixpath.normpath(k): v for k, v in vfs.items()}
+    v_fds: Dict[int, List[Any]] = {}
+    next_vfd = 100000
+
+    orig_raw_open = io.raw_open
+    orig_raw_read = io.raw_read
+    orig_raw_close = io.raw_close
+    orig_lseek = lc.lseek
+    orig_access = lc.access
+
+    def _is_vfs(path_s: str) -> bool:
+        return path_s == "/__pyz__" or path_s.startswith("/__pyz__/")
+
+    def vfs_raw_open(path_s, flags, mode):
+        if _is_vfs(path_s):
+            np = posixpath.normpath(path_s)
+            if flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC):
+                raise PermissionError(errno.EROFS, "Read-only file system", np)
+            data = norm_vfs.get(np)
+            if data is None:
+                raise FileNotFoundError(errno.ENOENT, "No such file or directory", np)
+            nonlocal next_vfd
+            fd = next_vfd
+            next_vfd += 1
+            v_fds[fd] = [data, 0]
+            return fd
+        return orig_raw_open(path_s, flags, mode)
+
+    def vfs_raw_read(fd, n):
+        ent = v_fds.get(fd)
+        if ent is not None:
+            data, pos = ent
+            chunk = data[pos:pos + n]
+            ent[1] = pos + len(chunk)
+            return chunk
+        return orig_raw_read(fd, n)
+
+    def vfs_raw_close(fd):
+        if fd in v_fds:
+            del v_fds[fd]
+            return 0
+        return orig_raw_close(fd)
+
+    def vfs_lseek(fd, off, whence):
+        fd_i = int(fd)
+        ent = v_fds.get(fd_i)
+        if ent is not None:
+            data, pos = ent
+            off_i, wh = int(off), int(whence)
+            if wh == 0:
+                npos = off_i
+            elif wh == 1:
+                npos = pos + off_i
+            elif wh == 2:
+                npos = len(data) + off_i
+            else:
+                return lc._err(OSError(errno.EINVAL, "Invalid whence"))
+            if npos < 0:
+                return lc._err(OSError(errno.EINVAL, "Negative seek"))
+            ent[1] = npos
+            return npos
+        return orig_lseek(fd, off, whence)
+
+    def vfs_access(path_p, mode):
+        path_s = lc._rc(path_p).decode("latin1")
+        if _is_vfs(path_s):
+            np = posixpath.normpath(path_s)
+            if int(mode) & os.W_OK:
+                return -1
+            return 0 if np in norm_vfs else -1
+        return orig_access(path_p, mode)
+
+    io.raw_open = vfs_raw_open
+    io.raw_read = vfs_raw_read
+    io.raw_close = vfs_raw_close
+    lc.lseek = vfs_lseek
+    lc.access = vfs_access
+    try:
+        yield
+    finally:
+        io.raw_open = orig_raw_open
+        io.raw_read = orig_raw_read
+        io.raw_close = orig_raw_close
+        lc.lseek = orig_lseek
+        lc.access = orig_access
+
+
+def run_elf_bytes(
+    raw: bytes,
+    name: str,
+    argv: List[str],
+    *,
+    read_dep=None,
+    search_dirs: Optional[List[str]] = None,
+    vfs: Optional[Dict[str, bytes]] = None,
+) -> int:
     loader = ElfLoader(search_dirs if search_dirs is not None else [os.getcwd()])
     loader.load_elf_bytes(raw, name, read_dep=read_dep)
     entry = loader.ns.get("main")
@@ -434,17 +543,18 @@ def run_elf_bytes(raw: bytes, name: str, argv: List[str], *, read_dep=None, sear
         sys.stderr.write(f"No main() symbol found in {name}\n")
         return 1
     try:
-        sig = inspect.signature(entry)
-        nparams = sum(
-            1 for p in sig.parameters.values()
-            if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
-        )
-        if nparams <= 0:
-            rc = entry()
-        else:
-            argc, argvp = crt0.mem_mkargv(argv)
-            call_args = [argc if i == 0 else (argvp if i == 1 else 0) for i in range(nparams)]
-            rc = entry(*call_args)
+        with _pyz_vfs(vfs):
+            sig = inspect.signature(entry)
+            nparams = sum(
+                1 for p in sig.parameters.values()
+                if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+            )
+            if nparams <= 0:
+                rc = entry()
+            else:
+                argc, argvp = crt0.mem_mkargv(argv)
+                call_args = [argc if i == 0 else (argvp if i == 1 else 0) for i in range(nparams)]
+                rc = entry(*call_args)
     finally:
         loader.finalize_all()
     return (rc or 0) & 0xFF

@@ -55,10 +55,10 @@ libpy_c.a: astir-tcc tools/gen_libpy_c.py
 	$(PYTHON) tools/gen_libpy_c.py $(LIBPY_DIR) $@ ./astir-tcc
 
 astir-tcc-static.elf: astir-tcc libpy_c.a $(CORE_DEPS) astir-gen.c astir-link.c
-	./astir-tcc -O1 -static -nostdinc -I$(LIBPY_DIR)/libpy/include -Iinclude $(COMMON_DEFS) -DTCC_TARGET_ASTIR tcc.c -o $@
+	./astir-tcc -O1 -static -nostdinc -I$(LIBPY_DIR)/libpy/include -Iinclude $(COMMON_DEFS) -DTCC_TARGET_ASTIR -DCONFIG_TCCDIR=\"/__pyz__\" tcc.c -o $@
 
-astir-tcc.pyz: astir-tcc-static.elf tools/pack_pyz.py tools/elf_run.py tools/elf_ir.py tools/crt0.py
-	$(PYTHON) tools/pack_pyz.py $< -o $@ --libpy $(LIBPY_DIR)
+astir-tcc.pyz: astir-tcc-static.elf libpy_c.a tools/pack_pyz.py tools/elf_run.py tools/elf_ir.py tools/crt0.py
+	$(PYTHON) tools/pack_pyz.py $< -o $@ --libpy $(LIBPY_DIR) --sysinc-tcc include --syslib libpy_c.a
 
 static: astir-tcc-static.elf
 

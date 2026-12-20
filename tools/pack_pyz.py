@@ -3,12 +3,14 @@
 
 Usage:
     python3 tools/pack_pyz.py <in.elf> -o <out.pyz> [--libpy <dir>] [--so <lib.so> ...]
+                               [--sysinc-tcc <dir>] [--with-sdk] [--syslib <lib.a> ...]
     python3 tools/pack_pyz.py <in.elf> <out.pyz>
 
 The resulting .pyz uses native Python zipapp + zipimport:
   - Python runtime modules (crt0.py, elf_ir.py, elf_run.py, libpy/*.py without headers)
     are stored with ZIP_DEFLATED so zipimport loads them natively.
-  - The ELF binary (and any optional --so DT_NEEDED libraries) are stored with ZIP_LZMA
+  - The ELF binary, optional --so DT_NEEDED libraries, and optional --sysinc-tcc / --syslib
+    in-memory VFS assets (mounted read-only under /__pyz__/) are stored with ZIP_LZMA
     and loaded directly into memory via zipfile (zero disk extraction).
   - Works under `python3 -I <out.pyz> ...` and direct `./<out.pyz> ...` shebang execution.
 """
@@ -20,6 +22,19 @@ import stat
 import sys
 import zipfile
 from pathlib import Path
+
+# Standard C headers from tinycc/include that complement libpy/include without duplicating it
+# (excludes tccdefs.h [compiled in], varargs.h [pre-ANSI], stdarg/stdbool/stddef [in libpy/include],
+# and stdatomic.h [replaced by an explicit unsupported-platform stub]).
+TCC_USER_HEADERS = ("float.h", "stdalign.h", "stdnoreturn.h", "tgmath.h")
+TCC_SDK_HEADERS = ("libpy_asm.h", "libpy_abi.h")
+
+STDATOMIC_STUB = (
+    "#ifndef _STDATOMIC_H\n"
+    "#define _STDATOMIC_H\n"
+    '#error "<stdatomic.h> is not supported yet on py313-cpython-libpy"\n'
+    "#endif\n"
+)
 
 MAIN_PY = """#!/usr/bin/env python3
 import os
@@ -41,15 +56,22 @@ def main() -> None:
     with zipfile.ZipFile(archive, "r") as zf:
         raw = zf.read("prog.elf")
         deps = {}
+        vfs = {}
         for info in zf.infolist():
-            if info.filename.startswith("deps/") and not info.is_dir():
+            if info.is_dir():
+                continue
+            if info.filename.startswith("deps/"):
                 deps[os.path.basename(info.filename)] = zf.read(info.filename)
+            elif info.filename.startswith("vfs/"):
+                rel = info.filename[4:]
+                vfs["/__pyz__/" + rel] = zf.read(info.filename)
     rc = elf_run.run_elf_bytes(
         raw,
         os.path.basename(archive),
         sys.argv,
         read_dep=deps.get if deps else None,
         search_dirs=[os.getcwd()],
+        vfs=vfs or None,
     )
     sys.exit(rc)
 
@@ -85,6 +107,9 @@ def pack_elf_to_pyz(
     *,
     libpy_dir: Path | None = None,
     so_paths: list[Path] | None = None,
+    sysinc_tcc_dir: Path | None = None,
+    with_sdk: bool = False,
+    syslib_paths: list[Path] | None = None,
 ) -> int:
     tools_dir = Path(__file__).resolve().parent
     libpy_pkg = _find_libpy_pkg(str(libpy_dir) if libpy_dir else None, tools_dir)
@@ -117,6 +142,29 @@ def pack_elf_to_pyz(
             for sp in so_paths or []:
                 zf.write(sp, f"deps/{sp.name}", compress_type=zipfile.ZIP_LZMA)
 
+            if sysinc_tcc_dir is not None:
+                added_inc: set[str] = set()
+                libpy_inc = libpy_pkg / "include"
+                if libpy_inc.is_dir():
+                    for hf in sorted(libpy_inc.rglob("*.h")):
+                        rel = hf.relative_to(libpy_inc).as_posix()
+                        zf.write(hf, f"vfs/include/{rel}", compress_type=zipfile.ZIP_LZMA)
+                        added_inc.add(rel)
+                names = list(TCC_USER_HEADERS) + (list(TCC_SDK_HEADERS) if with_sdk else [])
+                for name in names:
+                    hf = sysinc_tcc_dir / name
+                    if hf.is_file() and name not in added_inc:
+                        zf.write(hf, f"vfs/include/{name}", compress_type=zipfile.ZIP_LZMA)
+                        added_inc.add(name)
+                zf.writestr(
+                    "vfs/include/stdatomic.h",
+                    STDATOMIC_STUB,
+                    compress_type=zipfile.ZIP_LZMA,
+                )
+
+            for lp in syslib_paths or []:
+                zf.write(lp, f"vfs/{lp.name}", compress_type=zipfile.ZIP_LZMA)
+
     out_path.chmod(out_path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
     return out_path.stat().st_size
 
@@ -128,6 +176,22 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("-o", "--output", dest="out_opt", help="Output .pyz path")
     ap.add_argument("--libpy", default=None, help="Path to libpy package or repo root")
     ap.add_argument("--so", action="append", default=[], help="Optional DT_NEEDED .so file to bundle")
+    ap.add_argument(
+        "--sysinc-tcc",
+        default=None,
+        help="Bundle user system headers (libpy/include + selected tinycc/include + stdatomic.h stub) under /__pyz__/include",
+    )
+    ap.add_argument(
+        "--with-sdk",
+        action="store_true",
+        help="Also bundle libpy_asm.h and libpy_abi.h (requires --sysinc-tcc)",
+    )
+    ap.add_argument(
+        "--syslib",
+        action="append",
+        default=[],
+        help="Optional system archive/library (e.g. libpy_c.a) to mount under /__pyz__/<name>",
+    )
     args = ap.parse_args(argv)
 
     out = args.out_opt or args.out_pos
@@ -139,6 +203,9 @@ def main(argv: list[str] | None = None) -> int:
         Path(out).resolve(),
         libpy_dir=Path(args.libpy).resolve() if args.libpy else None,
         so_paths=[Path(s).resolve() for s in args.so],
+        sysinc_tcc_dir=Path(args.sysinc_tcc).resolve() if args.sysinc_tcc else None,
+        with_sdk=bool(args.with_sdk),
+        syslib_paths=[Path(s).resolve() for s in args.syslib],
     )
     print(f"Packed {out} ({size} B)")
     return 0

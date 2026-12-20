@@ -82,16 +82,21 @@ def main():
         assert out_dyn == ref_out, f"dynamic .pyz mismatch: {out_dyn!r} != {ref_out!r}"
         print(f"PASS Test 2: dynamic demo_dyn.pyz ({dyn_pyz.stat().st_size} B, --so libpy_c.so, python3 -I == gcc)")
 
-        # Test 3: Static self-hosted astir-tcc.pyz compiling hello.c under python3 -I
+        # Test 3: Static self-hosted astir-tcc.pyz with bundled /__pyz__/ VFS headers + libpy_c.a
         tcc_elf = tmp / "astir_static.elf"
         run([
             str(ASTIR), "-static", "-nostdinc",
             f"-I{LIBPY_INC}", f"-I{ROOT / 'include'}", f"-I{ROOT}",
-            "-O1", "-DTCC_TARGET_ASTIR",
+            "-O1", "-DTCC_TARGET_ASTIR", '-DCONFIG_TCCDIR="/__pyz__"',
             "-o", str(tcc_elf), str(ROOT / "tcc.c"),
         ], cwd=ROOT)
         tcc_pyz = tmp / "astir-tcc.pyz"
-        run([sys.executable, str(PACK_PYZ), str(tcc_elf), "-o", str(tcc_pyz), "--libpy", str(LIBPY_ROOT)])
+        run([
+            sys.executable, str(PACK_PYZ), str(tcc_elf), "-o", str(tcc_pyz),
+            "--libpy", str(LIBPY_ROOT),
+            "--sysinc-tcc", str(ROOT / "include"),
+            "--syslib", str(ROOT / "libpy_c.a"),
+        ])
         pyz_sz = tcc_pyz.stat().st_size
         assert pyz_sz < 450_000, f"astir-tcc.pyz unexpectedly large: {pyz_sz} B"
 
@@ -107,6 +112,82 @@ def main():
         r_run = subprocess.run([sys.executable, str(ELF_RUN), str(hello_elf)], env=RUN_ENV)
         assert r_run.returncode == 42, f"hello.elf rc={r_run.returncode}"
         print(f"PASS Test 3: static astir-tcc.pyz ({pyz_sz} B, python3 -I -v & compile hello.c -> rc=42 in {dt:.2f}s)")
+
+        # Test 4: Zero-flag isolated compilation using bundled /__pyz__/include & /__pyz__/libpy_c.a,
+        # stdatomic.h unsupported-platform #error stub, and --with-sdk header separation.
+        iso_dir = tmp / "iso"
+        iso_dir.mkdir()
+        std_c = iso_dir / "std_demo.c"
+        std_c.write_text(
+            '#include <stdio.h>\n'
+            '#include <stdlib.h>\n'
+            '#include <string.h>\n'
+            '#include <math.h>\n'
+            '#include <float.h>\n'
+            '#include <stdint.h>\n'
+            '#include <stdalign.h>\n'
+            '#include <sys/types.h>\n'
+            '#if !defined(__STDC_NO_ATOMICS__) || !defined(__STDC_NO_THREADS__)\n'
+            '#error "expected __STDC_NO_ATOMICS__ and __STDC_NO_THREADS__"\n'
+            '#endif\n'
+            'int main(void) {\n'
+            '    uint64_t x = (uint64_t)alignof(double);\n'
+            '    printf("ok:%lu:%.2f:%d:%zu\\n", (unsigned long)x, sqrt(9.0), LDBL_MANT_DIG, sizeof(long double));\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        std_elf = iso_dir / "std_demo.elf"
+        run([sys.executable, "-I", str(tcc_pyz), str(std_c), "-o", str(std_elf)], cwd=iso_dir, env=ISO_ENV)
+        std_out = run([sys.executable, str(ELF_RUN), str(std_elf)], cwd=iso_dir, env=RUN_ENV).stdout
+        assert std_out == "ok:8:3.00:53:8\n", f"unexpected std_demo output: {std_out!r}"
+
+        # stdatomic.h must fail cleanly with explicit platform-unsupported #error
+        atom_c = iso_dir / "atom.c"
+        atom_c.write_text("#include <stdatomic.h>\nint main(void) { return 0; }\n")
+        r_atom = subprocess.run(
+            [sys.executable, "-I", str(tcc_pyz), str(atom_c), "-o", str(iso_dir / "atom.elf")],
+            cwd=iso_dir, env=ISO_ENV, capture_output=True, text=True,
+        )
+        assert r_atom.returncode != 0, "expected stdatomic.h to fail"
+        assert "<stdatomic.h> is not supported yet on py313-cpython-libpy" in r_atom.stderr, r_atom.stderr
+        assert "Traceback" not in r_atom.stderr, r_atom.stderr
+
+        # Default .pyz excludes SDK headers (libpy_asm.h)
+        sdk_c = iso_dir / "sdk_demo.c"
+        sdk_c.write_text(
+            '#include <libpy_asm.h>\n'
+            'int main(void) {\n'
+            '    long p = py_malloc(8);\n'
+            '    py_store_i32(p, 77);\n'
+            '    int v = py_load_i32(p);\n'
+            '    py_free(p);\n'
+            '    return v;\n'
+            '}\n'
+        )
+        r_nosdk = subprocess.run(
+            [sys.executable, "-I", str(tcc_pyz), str(sdk_c), "-o", str(iso_dir / "sdk_no.elf")],
+            cwd=iso_dir, env=ISO_ENV, capture_output=True, text=True,
+        )
+        assert r_nosdk.returncode != 0, "expected libpy_asm.h to be absent without --with-sdk"
+        assert "libpy_asm.h" in r_nosdk.stderr, r_nosdk.stderr
+
+        # Repack with --with-sdk -> libpy_asm.h compiles & runs
+        tcc_sdk_pyz = tmp / "astir-tcc-sdk.pyz"
+        run([
+            sys.executable, str(PACK_PYZ), str(tcc_elf), "-o", str(tcc_sdk_pyz),
+            "--libpy", str(LIBPY_ROOT),
+            "--sysinc-tcc", str(ROOT / "include"),
+            "--with-sdk",
+            "--syslib", str(ROOT / "libpy_c.a"),
+        ])
+        sdk_elf = iso_dir / "sdk_demo.elf"
+        run([sys.executable, "-I", str(tcc_sdk_pyz), str(sdk_c), "-o", str(sdk_elf)], cwd=iso_dir, env=ISO_ENV)
+        r_sdk_run = subprocess.run([sys.executable, str(ELF_RUN), str(sdk_elf)], cwd=iso_dir, env=RUN_ENV)
+        assert r_sdk_run.returncode == 77, f"sdk_demo.elf rc={r_sdk_run.returncode}"
+        print(
+            f"PASS Test 4: zero-flag bundled /__pyz__/ headers + libpy_c.a, stdatomic.h stub, "
+            f"--with-sdk ({tcc_sdk_pyz.stat().st_size} B, rc=77)"
+        )
 
     print("ALL test_pack_pyz TESTS PASSED!")
 

@@ -3669,6 +3669,10 @@ static void tcc_predefs(TCCState *s1, CString *cs, int is_asm)
     cstr_printf(cs, "#define __SIZEOF_LONG_DOUBLE__ %d\n", LDOUBLE_SIZE);
 #endif
     cstr_printf(cs, "#define __FLT_EVAL_METHOD__ %d\n", TCC_FAST_FLOAT(s1) ? 1 : 0);
+#if defined(TCC_TARGET_ASTIR) || defined(TCC_TARGET_PCCIR)
+    cstr_printf(cs, "#define __STDC_NO_ATOMICS__ 1\n");
+    cstr_printf(cs, "#define __STDC_NO_THREADS__ 1\n");
+#endif
     if (!is_asm) {
       putdef(cs, "__STDC__");
       cstr_printf(cs, "#define __STDC_HOSTED__ %d\n", s1->nostdlib ? 0 : 1);

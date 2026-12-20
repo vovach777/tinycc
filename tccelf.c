@@ -3380,6 +3380,14 @@ LIBTCCAPI int tcc_output_file(TCCState *s, const char *filename)
             }
             if (!found && access(libname, R_OK) == 0) {
                 tcc_add_file_internal(s, libname, AFF_TYPE_BIN);
+                found = 1;
+            }
+            if (!found && !s->static_link && s->tcc_lib_path) {
+                snprintf(buf, sizeof(buf), "%s/libpy_c.a", s->tcc_lib_path);
+                if (access(buf, R_OK) == 0) {
+                    tcc_add_file_internal(s, buf, AFF_TYPE_BIN);
+                    found = 1;
+                }
             }
             s->filetype = saved_ft;
         }
