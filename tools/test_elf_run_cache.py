@@ -112,9 +112,7 @@ def main() -> None:
         run([
             str(ASTIR), "-static", "-nostdinc",
             f"-I{LIBPY_INC}", f"-I{ROOT / 'include'}", f"-I{ROOT}",
-            "-DTCC_TARGET_ASTIR", "-DONE_SOURCE=1",
-            "-DCONFIG_TCC_STATIC", "-DCONFIG_TCC_BACKTRACE=0",
-            "-DCONFIG_TCC_BCHECK=0", "-DCONFIG_TCC_SEMLOCK=0",
+            "-O1", "-DTCC_TARGET_ASTIR",
             "-o", str(tcc_elf), str(ROOT / "tcc.c"),
         ], cwd=ROOT)
         tcc_pyz = tmp / "astir-tcc.pyz"

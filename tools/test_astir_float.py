@@ -4,13 +4,14 @@
 import os
 import struct
 import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 TCC = str(ROOT / "astir-tcc")
-ELFRUN = ["python3", str(ROOT / "tools" / "elf_run.py")]
+ELFRUN = [sys.executable, str(ROOT / "tools" / "elf_run.py")]
 
 
 def run_case(td, name, src, flags=()):

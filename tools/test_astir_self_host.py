@@ -29,11 +29,7 @@ SELF_CFLAGS = [
     f"-I{ROOT}",
     f"-I{ROOT / 'include'}",
     f"-I{LIBPY_ROOT / 'libpy' / 'include'}",
-    "-DONE_SOURCE=1",
-    "-DCONFIG_TCC_STATIC",
-    "-DCONFIG_TCC_BACKTRACE=0",
-    "-DCONFIG_TCC_BCHECK=0",
-    "-DCONFIG_TCC_SEMLOCK=0",
+    "-O1",
     "-DTCC_TARGET_ASTIR",
 ]
 
@@ -62,7 +58,7 @@ def main():
         s1_o = tmp / "astir_s1.o"
         s1_elf = tmp / "astir_s1.elf"
         run_cmd([str(ASTIR), *SELF_CFLAGS, str(ROOT / "tcc.c"), "-o", str(s1_o)], cwd=ROOT)
-        run_cmd([str(ASTIR), str(s1_o), "-o", str(s1_elf)], cwd=ROOT)
+        run_cmd([str(ASTIR), "-O1", str(s1_o), "-o", str(s1_elf)], cwd=ROOT)
         t_s1 = time.monotonic() - t0
         print(
             f"Stage 1 built: s1.o={s1_o.stat().st_size} B ({md5_file(s1_o)}), "
@@ -100,7 +96,7 @@ def main():
             s2_o = tmp / "astir_s2.o"
             s2_elf = tmp / "astir_s2.elf"
             run_cmd([sys.executable, str(ELF_RUN), str(s1_elf), *SELF_CFLAGS, str(ROOT / "tcc.c"), "-o", str(s2_o)], cwd=ROOT)
-            run_cmd([sys.executable, str(ELF_RUN), str(s1_elf), str(s2_o), "-o", str(s2_elf)], cwd=ROOT)
+            run_cmd([sys.executable, str(ELF_RUN), str(s1_elf), "-O1", str(s2_o), "-o", str(s2_elf)], cwd=ROOT)
             t_s2 = time.monotonic() - t0
 
             assert s1_o.read_bytes() == s2_o.read_bytes(), (

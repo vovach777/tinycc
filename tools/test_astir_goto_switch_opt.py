@@ -63,7 +63,7 @@ def check_vs_gcc(name: str, src: str, forbid_exc: bool = True):
             capture_output=True, text=True,
         )
         assert ap.returncode == 0, f"astir compile failed for {name}:\n{ap.stderr}"
-        ar = subprocess.run(["python3", str(ELF_RUN), str(astir_elf)], capture_output=True, text=True)
+        ar = subprocess.run([sys.executable, str(ELF_RUN), str(astir_elf)], capture_output=True, text=True)
 
         assert ar.returncode == gr.returncode, (
             f"{name}: rc mismatch astir={ar.returncode} gcc={gr.returncode}\n"

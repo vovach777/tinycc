@@ -194,9 +194,11 @@ static const char version[] =
 #elif defined TCC_TARGET_PCCIR
         "pccir"
 #elif defined TCC_TARGET_ASTIR
-        "astir"
+        "astir py313-cpython-libpy"
 #endif
-#ifdef TCC_TARGET_PE
+#ifdef TCC_TARGET_ASTIR
+        ""
+#elif defined TCC_TARGET_PE
         " Windows"
 #elif defined(TCC_TARGET_MACHO)
         " Darwin"

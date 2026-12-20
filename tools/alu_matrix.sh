@@ -2,12 +2,13 @@
 # usage: alu_matrix.sh <tinycc dir>   (LIBPY_ROOT must be set)
 # ALU-матрица: gcc -fwrapv (эталон) против PCCIR и ASTIR, расхождения по операциям.
 set -e
+PY="${PYTHON:-python3}"
 T=$(cd "$1" && pwd); D=$(mktemp -d); H=$(cd "$(dirname "$0")" && pwd)
 LIBPY_ROOT="${LIBPY_ROOT:-$T/../libpy_repo}"
 export PYTHONPATH="$LIBPY_ROOT:$T/tools"
 trap 'rm -rf "$D"' EXIT
-python3 "$H/gen_alu.py" "$D/alu.c"
-python3 - "$D/alu.c" <<'PY'
+"$PY" "$H/gen_alu.py" "$D/alu.c"
+"$PY" - "$D/alu.c" <<'PY'
 import re,sys
 p=sys.argv[1]; src=open(p).read()
 src=src.replace('static void mix(unsigned long long x){ H = (H ^ x) * 1099511628211ULL; }',
@@ -19,9 +20,9 @@ open(p,'w').write('\n'.join(out))
 PY
 cd "$D"
 gcc -w -O0 -fwrapv alu.c -o g && ./g > gcc.txt
-"$T/pccir-tcc" -c alu.c -o alu.o && python3 -c "import pccir_to_py;open('p.py','w').write(pccir_to_py.materialize_file('alu.o'))" && python3 p.py > pccir.txt
-"$T/astir-tcc" -B"$T" alu.c -o a.elf && python3 "$T/tools/elf_run.py" a.elf > astir.txt
-python3 - <<'PY'
+"$T/pccir-tcc" -c alu.c -o alu.o && "$PY" -c "import pccir_to_py;open('p.py','w').write(pccir_to_py.materialize_file('alu.o'))" && "$PY" p.py > pccir.txt
+"$T/astir-tcc" -B"$T" alu.c -o a.elf && "$PY" "$T/tools/elf_run.py" a.elf > astir.txt
+"$PY" - <<'PY'
 import collections, sys
 fail = 0
 g=open('gcc.txt').read().split('\n')

@@ -785,9 +785,9 @@ struct TCCState {
     unsigned char reverse_funcargs; /* if true, evaluate last function arg first */
     unsigned char gnu89_inline; /* treat 'extern inline' like 'static inline' */
     unsigned char unwind_tables; /* create eh_frame section */
-    unsigned char astir_stack_mirror; /* -fastir-stack-mirror: keep &local in Py local + mirror to stack */
-    unsigned char fast_float;   /* -ffast-float: evaluate float in double, narrow at observation points */
-    unsigned char strict_float; /* -fstrict-float: IEEE-754 runtime /+-0.0 via _fdiv */
+    signed char astir_stack_mirror; /* -1=unset (on at -O1+), 0=off, 1=on */
+    signed char fast_float;   /* -1=unset (on at -O1+), 0=off, 1=on */
+    unsigned char strict_float; /* -fstrict-float: IEEE-754 runtime /+-0.0 via _fdiv; overrides fast_float */
     int air_chunk_count; /* number of AIR\x01 chunks loaded from .o/.a */
     int *air_sym_u_idx;  /* per-symtab-index chunk u_idx (-1 if code-less .o) */
     int *air_sym_orig_idx; /* per-symtab-index original .o sym_idx (>0 if from .o) */
@@ -1059,6 +1059,11 @@ struct filespec {
     char type;
     char name[1];
 };
+
+#define TCC_ASTIR_STACK_MIRROR(s) \
+    ((s) && ((s)->astir_stack_mirror >= 0 ? (int)(s)->astir_stack_mirror : ((s)->optimize > 0 ? 1 : 0)))
+#define TCC_FAST_FLOAT(s) \
+    ((s) && !(s)->strict_float && ((s)->fast_float >= 0 ? (int)(s)->fast_float : ((s)->optimize > 0 ? 1 : 0)))
 
 /* The current value can be: */
 #define VT_VALMASK   0x003f  /* mask for value location, register or: */

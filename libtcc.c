@@ -866,6 +866,8 @@ LIBTCCAPI TCCState *tcc_new(void)
     s->warn_discarded_qualifiers = 1;
     s->ms_extensions = 1;
     s->unwind_tables = 1;
+    s->astir_stack_mirror = -1;
+    s->fast_float = -1;
 
 #ifdef CHAR_IS_UNSIGNED
     s->char_is_unsigned = 1;
@@ -1761,6 +1763,9 @@ static int set_flag(TCCState *s, const FlagDef *flags, const char *name)
 }
 
 static const char dumpmachine_str[] =
+#ifdef TCC_TARGET_ASTIR
+    "py313-cpython-libpy"
+#else
 /* this is a best guess, please refine as necessary */
 #ifdef TCC_TARGET_I386
     "i386-pc"
@@ -1795,6 +1800,7 @@ static const char dumpmachine_str[] =
 #else
     "linux-gnu"
 #endif
+#endif /* TCC_TARGET_ASTIR */
 ;
 
 #if defined TCC_TARGET_MACHO

@@ -196,12 +196,8 @@ def format_disassembly(
 
         cur_ln: Optional[int] = None
         for ins in dis.get_instructions(c):
-            # Python 3.13+: starts_line is bool, the number is in line_number;
-            # Python <= 3.12: starts_line is the line number or None.
-            if isinstance(ins.starts_line, bool):
-                ln = ins.line_number if ins.starts_line else None
-            else:
-                ln = ins.starts_line
+            # Python 3.13+: starts_line is bool, the line number is in line_number.
+            ln = ins.line_number if ins.starts_line else None
             if ln is not None and ln != cur_ln:
                 cur_ln = ln
                 if show_source:

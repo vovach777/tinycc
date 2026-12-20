@@ -1628,7 +1628,7 @@ static const char *astir_expr_known_ty(const char *e)
             for (i = 0; i < nb_cur_locals; i++) {
                 if (!cur_locals[i].is_param && !cur_locals[i].is_agg &&
                     strcmp(cur_locals[i].name, e) == 0) {
-                    if (strcmp(cur_locals[i].ty, "f32") == 0 && (tcc_state && tcc_state->fast_float && !tcc_state->strict_float))
+                    if (strcmp(cur_locals[i].ty, "f32") == 0 && TCC_FAST_FLOAT(tcc_state))
                         return "f64";
                     return cur_locals[i].ty;
                 }
@@ -1777,7 +1777,7 @@ ST_FUNC void store(int r, SValue *sv)
             snapshot_dependent_regs(name, r);
             if (strcmp(ty, "bool") == 0)
                 asb_printf(&func_body, "  SET %s:%s = (1 if ((%s) != 0) else 0)\n", name, ty, val);
-            else if (strcmp(ty, "f32") == 0 && (tcc_state && tcc_state->fast_float && !tcc_state->strict_float))
+            else if (strcmp(ty, "f32") == 0 && TCC_FAST_FLOAT(tcc_state))
                 asb_printf(&func_body, "  SET %s:%s = %s\n", name, ty, val);
             else if ((strcmp(ty, "i8") == 0 || strcmp(ty, "u8") == 0 ||
                       strcmp(ty, "i16") == 0 || strcmp(ty, "u16") == 0 ||
@@ -1886,7 +1886,7 @@ static void gen_binop_common(int op, int is_fp)
     char *res;
     if (is_fp) {
         int strict_fp = (tcc_state && tcc_state->strict_float);
-        int fast_fp = (tcc_state && tcc_state->fast_float && !strict_fp);
+        int fast_fp = TCC_FAST_FLOAT(tcc_state);
         int div_zero_lit = (op == '/') &&
             (strcmp(e2, "0.0") == 0 || strcmp(e2, "(-0.0)") == 0 || strcmp(e2, "0") == 0);
         if (op == '/' && (strict_fp || div_zero_lit)) {
@@ -1968,7 +1968,7 @@ ST_FUNC void gen_cvt_itof(int t)
     int r_dst = get_reg(RC_FLOAT);
     CType ct = { t, NULL };
     const char *ty = astir_ty(&ct);
-    const char *cast_fn = (strcmp(ty, "f32") == 0 && (tcc_state && tcc_state->fast_float && !tcc_state->strict_float)) ? "f64" : ty;
+    const char *cast_fn = (strcmp(ty, "f32") == 0 && TCC_FAST_FLOAT(tcc_state)) ? "f64" : ty;
     set_reg(r_dst, astr_fmt("%s(%s)", cast_fn, src), ty, hc);
     tcc_free(src);
     vtop->r = r_dst;
@@ -3263,7 +3263,7 @@ static void astir_encode_line(BinBuf *recs, BinStrTab *st, const char *line, int
     } else if (len > 4 && memcmp(p, "SET ", 4) == 0) {
         /* SET <name>:<ty> = <expr> */
         const char *ns = p + 4;
-        const char *cl = memchr(ns, ':', (size_t)(end - ns));
+        const char *cl = NULL; { const char *q; for (q = ns; q < end; q++) if (*q == ':') { cl = q; break; } }
         const char *eq = cl ? strstr(cl, " = ") : NULL;
         if (cl && eq && eq < end) {
             bb_u8(recs, AIR_SET);
@@ -3286,7 +3286,7 @@ static void astir_encode_line(BinBuf *recs, BinStrTab *st, const char *line, int
     } else if (len > 6 && memcmp(p, "STORE ", 6) == 0) {
         /* STORE <ty> [<addr>] = <val> */
         const char *ts = p + 6;
-        const char *lb = memchr(ts, '[', (size_t)(end - ts));
+        const char *lb = NULL; { const char *q; for (q = ts; q < end; q++) if (*q == '[') { lb = q; break; } }
         const char *rb = lb ? strstr(lb, "] = ") : NULL;
         if (lb && rb && rb < end) {
             const char *te = lb;
@@ -3950,6 +3950,107 @@ static int astir_format_final_sym(TCCState *s1, int sym_idx, const ElfW(Sym) *es
     return 1;
 }
 
+
+typedef struct {
+    int sj_id;
+    int owner_sp;
+} PySjFrame;
+
+static int is_setjmp_name(const char *s, int len)
+{
+    return (len == 6 && memcmp(s, "setjmp", 6) == 0) ||
+           (len == 7 && memcmp(s, "_setjmp", 7) == 0) ||
+           (len == 8 && memcmp(s, "__setjmp", 8) == 0) ||
+           (len == 9 && memcmp(s, "sigsetjmp", 9) == 0) ||
+           (len == 10 && memcmp(s, "_sigsetjmp", 10) == 0) ||
+           (len == 11 && memcmp(s, "__sigsetjmp", 11) == 0);
+}
+
+/* Find a setjmp/_setjmp/sigsetjmp(buf[, mask]) call in expr.
+ * Extracts first argument into buf_out, and rewrites the call to _sj_v<sj_id> in rew_out.
+ * Returns 1 if found, 0 otherwise. */
+static int extract_setjmp_call(const char *expr, char *buf_out, size_t buf_sz,
+                               char *rew_out, size_t rew_sz, int sj_id)
+{
+    const char *p = expr;
+    int in_sq = 0, in_dq = 0;
+    if (!expr) return 0;
+    while (*p) {
+        if (*p == '\\' && (in_sq || in_dq) && p[1]) { p += 2; continue; }
+        if (*p == '\'' && !in_dq) { in_sq = !in_sq; p++; continue; }
+        if (*p == '"' && !in_sq) { in_dq = !in_dq; p++; continue; }
+        if (!in_sq && !in_dq && isid((unsigned char)*p)) {
+            const char *id_start = p;
+            while (isid((unsigned char)*p) || isnum((unsigned char)*p)) p++;
+            int id_len = (int)(p - id_start);
+            if (*p == '(' && is_setjmp_name(id_start, id_len)) {
+                const char *arg_start = p + 1;
+                const char *q = arg_start;
+                const char *arg1_end = NULL;
+                int par = 1, sq2 = 0, dq2 = 0;
+                while (*q && par > 0) {
+                    if (*q == '\\' && (sq2 || dq2) && q[1]) { q += 2; continue; }
+                    if (*q == '\'' && !dq2) { sq2 = !sq2; q++; continue; }
+                    if (*q == '"' && !sq2) { dq2 = !dq2; q++; continue; }
+                    if (!sq2 && !dq2) {
+                        if (*q == '(') par++;
+                        else if (*q == ')') {
+                            par--;
+                            if (par == 0) {
+                                if (!arg1_end) arg1_end = q;
+                                break;
+                            }
+                        } else if (*q == ',' && par == 1 && !arg1_end) {
+                            arg1_end = q;
+                        }
+                    }
+                    q++;
+                }
+                if (par == 0 && arg1_end) {
+                    const char *call_end = q + 1;
+                    size_t blen = (size_t)(arg1_end - arg_start);
+                    if (buf_out && buf_sz > 0) {
+                        if (blen >= buf_sz) blen = buf_sz - 1;
+                        memcpy(buf_out, arg_start, blen);
+                        buf_out[blen] = 0;
+                    }
+                    if (rew_out && rew_sz > 0) {
+                        size_t pre = (size_t)(id_start - expr);
+                        int n = snprintf(rew_out, rew_sz, "%.*s_sj_v%d%s",
+                                         (int)pre, expr, sj_id, call_end);
+                        if (n < 0) rew_out[0] = 0;
+                    }
+                    return 1;
+                }
+            }
+            continue;
+        }
+        p++;
+    }
+    return 0;
+}
+
+static void py_close_sj_frames(AStrBuf *out, int *depth, PySjFrame *sj_stk, int *sj_sp, int target_sp)
+{
+    while (*sj_sp > 0 && sj_stk[*sj_sp - 1].owner_sp >= target_sp) {
+        int id = sj_stk[--(*sj_sp)].sj_id;
+        py_indent(out, *depth);
+        asb_printf(out, "break\n");
+        (*depth)--;
+        py_indent(out, *depth);
+        asb_printf(out, "except _LongJmp as _lj:\n");
+        py_indent(out, *depth + 1);
+        asb_printf(out, "if _lj.buf != _sj_b%d:\n", id);
+        py_indent(out, *depth + 2);
+        asb_printf(out, "raise\n");
+        py_indent(out, *depth + 1);
+        asb_printf(out, "SP = _sj_sp%d\n", id);
+        py_indent(out, *depth + 1);
+        asb_printf(out, "_sj_v%d = _lj.val\n", id);
+        (*depth)--;
+    }
+}
+
 static void astir_materialize_to_pycode(TCCState *s1)
 {
     Section *air_sec = find_section(s1, ".astir");
@@ -3962,7 +4063,7 @@ static void astir_materialize_to_pycode(TCCState *s1)
         return;
 
     memset(&py, 0, sizeof(py));
-    cur_mirror = s1->astir_stack_mirror ? 1 : 0;
+    cur_mirror = TCC_ASTIR_STACK_MIRROR(s1);
     asb_printf(&py, "# materialized by astir-tcc (.pycode)\n");
     asb_printf(&py, "_STACK_SZ = globals().get('_STACK_SIZE', 16384) or 16384\n");
     asb_printf(&py, "_STACK_BASE = builtin_malloc(_STACK_SZ)\n");
@@ -4000,7 +4101,8 @@ static void astir_materialize_to_pycode(TCCState *s1)
                 int slen = (int)air_rd_uleb(air_sec->data, &pp, pend);
                 const char *raw_s = (const char *)(air_sec->data + pp);
                 if (pp + slen > pend) slen = pend - pp;
-                if (slen > 0 && memchr(raw_s, '~', slen)) {
+                int has_tilde = 0; { int k; for (k = 0; k < slen; k++) if (raw_s[k] == '~') { has_tilde = 1; break; } }
+                if (has_tilde) {
                     stab[i] = astir_expand_tilde_str(raw_s, slen, pre_u);
                 } else {
                     stab[i] = tcc_malloc(slen + 1);
@@ -4177,7 +4279,10 @@ static void astir_materialize_to_pycode(TCCState *s1)
         PyBlockFrame stk[256];
         int sp = 0;
         int in_for_step = 0;
-        int in_func = 0, func_uses_va_buf = 0;
+        int in_func = 0, func_uses_va_buf = 0, func_has_sj = 0;
+        int func_saved_mirror = 0, func_next_sj = 0;
+        PySjFrame sj_stk[32];
+        int sj_sp = 0;
         int func_has_stmt = 0;
         AddrVar func_av[256];
         int func_nav = 0;
@@ -4245,6 +4350,9 @@ static void astir_materialize_to_pycode(TCCState *s1)
                 /* Pass 1: whole-function scan for addr(local) (D13) */
                 func_nav = 0;
                 func_uses_va_buf = 0;
+                func_has_sj = 0;
+                func_next_sj = 0;
+                sj_sp = 0;
                 int func_has_va_param = (np_rec > 0 && strcmp(strtab[p_names[np_rec - 1]], "*_va") == 0);
                 {
                     int sp_scan = p;
@@ -4260,6 +4368,8 @@ static void astir_materialize_to_pycode(TCCState *s1)
                             if (eidx) {
                                 scan_expr_for_addr(strtab[eidx], func_av, &func_nav, 256);
                                 if (strstr(strtab[eidx], "_va_buf")) func_uses_va_buf = 1;
+                                if (stag == AIR_COND && extract_setjmp_call(strtab[eidx], NULL, 0, NULL, 0, 0))
+                                    func_has_sj = 1;
                             }
                         } else if (stag == AIR_SET) {
                             int sn = (int)air_rd_uleb(air_sec->data, &sp_scan, end);
@@ -4269,6 +4379,8 @@ static void astir_materialize_to_pycode(TCCState *s1)
                             if (se) {
                                 scan_expr_for_addr(strtab[se], func_av, &func_nav, 256);
                                 if (strstr(strtab[se], "_va_buf")) func_uses_va_buf = 1;
+                                if (extract_setjmp_call(strtab[se], NULL, 0, NULL, 0, 0))
+                                    func_has_sj = 1;
                             }
                         } else if (stag == AIR_STORE) {
                             int st = (int)air_rd_uleb(air_sec->data, &sp_scan, end);
@@ -4292,6 +4404,8 @@ static void astir_materialize_to_pycode(TCCState *s1)
                     }
                     if (!func_has_va_param) func_uses_va_buf = 0;
                 }
+                func_saved_mirror = cur_mirror;
+                if (func_has_sj) cur_mirror = 0;
                 cur_av = func_av;
                 cur_nav = func_nav;
                 if (func_nav > 0) {
@@ -4356,11 +4470,13 @@ static void astir_materialize_to_pycode(TCCState *s1)
                         }
                     }
                 } else if (func_uses_va_buf) {
+                    if (func_has_sj) { py_indent(&py, 1); asb_printf(&py, "global SP\n"); }
                     py_indent(&py, 1); asb_printf(&py, "_va_buf = _crt0.va_pack(_va)\n");
                     py_indent(&py, 1); asb_printf(&py, "try:\n");
                     depth = 2;
                     func_has_stmt = 0;
                 } else {
+                    if (func_has_sj) { py_indent(&py, 1); asb_printf(&py, "global SP\n"); }
                     depth = 1;
                     func_has_stmt = 0;
                 }
@@ -4369,6 +4485,8 @@ static void astir_materialize_to_pycode(TCCState *s1)
                 in_for_step = 0;
             } else if (tag == AIR_FUNC_END) {
                 if (in_func) {
+                    if (sj_sp > 0)
+                        py_close_sj_frames(&py, &depth, sj_stk, &sj_sp, 0);
                     if (!func_has_stmt) {
                         py_indent(&py, depth);
                         asb_printf(&py, "pass\n");
@@ -4387,10 +4505,13 @@ static void astir_materialize_to_pycode(TCCState *s1)
                         }
                     }
                     asb_printf(&py, "\n");
+                    cur_mirror = func_saved_mirror;
                     in_func = 0;
                     depth = 0;
                     func_nav = 0;
                     cur_nav = 0;
+                    func_has_sj = 0;
+                    sj_sp = 0;
                 }
             } else if (tag == AIR_MARK) {
                 int mid = air_sec->data[p++];
@@ -4413,21 +4534,49 @@ static void astir_materialize_to_pycode(TCCState *s1)
                     }
                 } else if (strcmp(mname, "IF_THEN") == 0) {
                     if (sp > 0) {
-                        unsigned long long mm = cur_mirror ? expr_addr_mask(stk[sp - 1].cond) : 0;
-                        if (mm) {
-                            py_emit_mirror_sync(cur_out, cur_depth, 0, mm, 0, -1);
+                        char sj_buf[512], sj_rew[1024];
+                        if (buf_k < 0 && sj_sp < 32 &&
+                            extract_setjmp_call(stk[sp - 1].cond, sj_buf, sizeof(sj_buf),
+                                                sj_rew, sizeof(sj_rew), func_next_sj)) {
+                            int sid = func_next_sj++;
                             py_indent(cur_out, cur_depth);
-                            asb_append(cur_out, "__air_mc = bool(", 16);
-                            py_append_expr(cur_out, stk[sp - 1].cond);
+                            asb_printf(cur_out, "_sj_b%d = int(", sid);
+                            py_append_expr(cur_out, sj_buf);
                             asb_append(cur_out, ")\n", 2);
-                            py_emit_mirror_sync(cur_out, cur_depth, 0, mm, 1, -1);
                             py_indent(cur_out, cur_depth);
-                            asb_append(cur_out, "if __air_mc:\n", 13);
-                        } else {
+                            asb_printf(cur_out, "_sj_v%d = 0\n", sid);
+                            py_indent(cur_out, cur_depth);
+                            asb_printf(cur_out, "_sj_sp%d = SP\n", sid);
+                            py_indent(cur_out, cur_depth);
+                            asb_printf(cur_out, "while True:\n");
+                            py_indent(cur_out, cur_depth + 1);
+                            asb_printf(cur_out, "try:\n");
+                            depth += 2;
+                            cur_depth += 2;
+                            sj_stk[sj_sp].sj_id = sid;
+                            sj_stk[sj_sp].owner_sp = sp - 1;
+                            sj_sp++;
                             py_indent(cur_out, cur_depth);
                             asb_append(cur_out, "if ", 3);
-                            py_append_expr(cur_out, stk[sp - 1].cond);
+                            py_append_expr(cur_out, sj_rew);
                             asb_append(cur_out, ":\n", 2);
+                        } else {
+                            unsigned long long mm = cur_mirror ? expr_addr_mask(stk[sp - 1].cond) : 0;
+                            if (mm) {
+                                py_emit_mirror_sync(cur_out, cur_depth, 0, mm, 0, -1);
+                                py_indent(cur_out, cur_depth);
+                                asb_append(cur_out, "__air_mc = bool(", 16);
+                                py_append_expr(cur_out, stk[sp - 1].cond);
+                                asb_append(cur_out, ")\n", 2);
+                                py_emit_mirror_sync(cur_out, cur_depth, 0, mm, 1, -1);
+                                py_indent(cur_out, cur_depth);
+                                asb_append(cur_out, "if __air_mc:\n", 13);
+                            } else {
+                                py_indent(cur_out, cur_depth);
+                                asb_append(cur_out, "if ", 3);
+                                py_append_expr(cur_out, stk[sp - 1].cond);
+                                asb_append(cur_out, ":\n", 2);
+                            }
                         }
                         depth++;
                         stk[sp - 1].has_body_stmt = 0;
@@ -4436,6 +4585,10 @@ static void astir_materialize_to_pycode(TCCState *s1)
                     }
                 } else if (strcmp(mname, "IF_ELSE") == 0) {
                     if (sp > 0) {
+                        if (buf_k < 0 && sj_sp > 0) {
+                            py_close_sj_frames(&py, &depth, sj_stk, &sj_sp, sp);
+                            cur_depth = depth;
+                        }
                         if (!stk[sp - 1].has_body_stmt) {
                             py_indent(cur_out, cur_depth);
                             asb_printf(cur_out, "pass\n");
@@ -4449,6 +4602,10 @@ static void astir_materialize_to_pycode(TCCState *s1)
                     }
                 } else if (strcmp(mname, "IF_END") == 0) {
                     if (sp > 0) {
+                        if (buf_k < 0 && sj_sp > 0) {
+                            py_close_sj_frames(&py, &depth, sj_stk, &sj_sp, sp);
+                            cur_depth = depth;
+                        }
                         if (!stk[sp - 1].has_body_stmt) {
                             py_indent(cur_out, cur_depth);
                             asb_printf(cur_out, "pass\n");
@@ -4516,6 +4673,10 @@ static void astir_materialize_to_pycode(TCCState *s1)
                     }
                 } else if (strcmp(mname, "WHILE_END") == 0) {
                     if (sp > 0) {
+                        if (buf_k < 0 && sj_sp > 0) {
+                            py_close_sj_frames(&py, &depth, sj_stk, &sj_sp, sp);
+                            cur_depth = depth;
+                        }
                         if (!stk[sp - 1].has_body_stmt) {
                             py_indent(cur_out, cur_depth);
                             asb_printf(cur_out, "pass\n");
@@ -4606,6 +4767,10 @@ static void astir_materialize_to_pycode(TCCState *s1)
                     /* Condition statements emit directly at end of do-while body */
                 } else if (strcmp(mname, "DO_END") == 0) {
                     if (sp > 0) {
+                        if (buf_k < 0 && sj_sp > 0) {
+                            py_close_sj_frames(&py, &depth, sj_stk, &sj_sp, sp);
+                            cur_depth = depth;
+                        }
                         unsigned long long mm = cur_mirror ? expr_addr_mask(stk[sp - 1].cond) : 0;
                         if (mm) {
                             py_emit_mirror_sync(cur_out, cur_depth, 0, mm, 0, -1);
@@ -4630,6 +4795,10 @@ static void astir_materialize_to_pycode(TCCState *s1)
                 } else if (strcmp(mname, "FOR_END") == 0) {
                     in_for_step = 0;
                     if (sp > 0) {
+                        if (buf_k < 0 && sj_sp > 0) {
+                            py_close_sj_frames(&py, &depth, sj_stk, &sj_sp, sp);
+                            cur_depth = depth;
+                        }
                         if (stk[sp - 1].step.data && stk[sp - 1].step.len > 0) {
                             /* Emit step lines at current loop body indent */
                             const char *sp_p = stk[sp - 1].step.data;
@@ -4695,15 +4864,40 @@ static void astir_materialize_to_pycode(TCCState *s1)
                 int avi = (cur_nav > 0) ? find_addr_var(cur_av, cur_nav, strtab[nidx], (int)strlen(strtab[nidx])) : -1;
                 unsigned long long mm = cur_mirror ? expr_addr_mask(strtab[eidx]) : 0;
                 (void)tidx;
+                char sj_buf[512], sj_rew[1024];
+                const char *rhs_expr = strtab[eidx];
+                if (buf_k < 0 && sj_sp < 32 &&
+                    extract_setjmp_call(strtab[eidx], sj_buf, sizeof(sj_buf),
+                                        sj_rew, sizeof(sj_rew), func_next_sj)) {
+                    int sid = func_next_sj++;
+                    py_indent(cur_out, cur_depth);
+                    asb_printf(cur_out, "_sj_b%d = int(", sid);
+                    py_append_expr(cur_out, sj_buf);
+                    asb_append(cur_out, ")\n", 2);
+                    py_indent(cur_out, cur_depth);
+                    asb_printf(cur_out, "_sj_v%d = 0\n", sid);
+                    py_indent(cur_out, cur_depth);
+                    asb_printf(cur_out, "_sj_sp%d = SP\n", sid);
+                    py_indent(cur_out, cur_depth);
+                    asb_printf(cur_out, "while True:\n");
+                    py_indent(cur_out, cur_depth + 1);
+                    asb_printf(cur_out, "try:\n");
+                    depth += 2;
+                    cur_depth += 2;
+                    sj_stk[sj_sp].sj_id = sid;
+                    sj_stk[sj_sp].owner_sp = sp;
+                    sj_sp++;
+                    rhs_expr = sj_rew;
+                }
                 if (mm) py_emit_mirror_sync(cur_out, cur_depth, 0, mm, 0, -1);
                 py_indent(cur_out, cur_depth);
                 if (avi >= 0 && astir_is_scalar_ty(cur_av[avi].ty) && !av_is_mirrored(cur_av, cur_nav, avi)) {
                     asb_printf(cur_out, "st_%s(_af + %d, ", cur_av[avi].ty, cur_av[avi].off);
-                    py_append_expr(cur_out, strtab[eidx]);
+                    py_append_expr(cur_out, rhs_expr);
                     asb_append(cur_out, ")\n", 2);
                 } else {
                     asb_printf(cur_out, "%s = ", strtab[nidx]);
-                    py_append_expr(cur_out, strtab[eidx]);
+                    py_append_expr(cur_out, rhs_expr);
                     asb_append(cur_out, "\n", 1);
                 }
                 if (mm) py_emit_mirror_sync(cur_out, cur_depth, 0, mm, 1, avi);
@@ -4764,6 +4958,8 @@ static void astir_materialize_to_pycode(TCCState *s1)
                 func_has_stmt = 1;
             } else if (tag == AIR_EXCEPT) {
                 int eidx = (int)air_rd_uleb(air_sec->data, &p, end);
+                if (buf_k < 0 && sj_sp > 0)
+                    py_close_sj_frames(&py, &depth, sj_stk, &sj_sp, sp);
                 if (sp > 0 && !stk[sp - 1].has_body_stmt) {
                     py_indent(&py, depth);
                     asb_printf(&py, "pass\n");
@@ -4775,6 +4971,8 @@ static void astir_materialize_to_pycode(TCCState *s1)
                 if (sp > 0) stk[sp - 1].has_body_stmt = 0;
             } else if (tag == AIR_TRY_END) {
                 if (sp > 0) {
+                    if (buf_k < 0 && sj_sp > 0)
+                        py_close_sj_frames(&py, &depth, sj_stk, &sj_sp, sp);
                     if (!stk[sp - 1].has_body_stmt) {
                         py_indent(&py, depth);
                         asb_printf(&py, "pass\n");

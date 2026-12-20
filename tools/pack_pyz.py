@@ -24,6 +24,14 @@ from pathlib import Path
 MAIN_PY = """#!/usr/bin/env python3
 import os
 import sys
+
+if sys.version_info < (3, 13):
+    sys.stderr.write(
+        f"error: this .pyz bundle requires Python 3.13+ (py313-cpython-libpy), "
+        f"got {sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}\\n"
+    )
+    sys.exit(1)
+
 import zipfile
 import elf_run
 

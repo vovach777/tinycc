@@ -11,6 +11,13 @@ import math
 import os
 import struct
 import sys
+
+if sys.version_info < (3, 13):
+    sys.stderr.write(
+        f"error: elf_run requires Python 3.13+ (py313-cpython-libpy), "
+        f"got {sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}\n"
+    )
+    sys.exit(1)
 import tempfile
 import time
 import types
@@ -196,6 +203,7 @@ class ElfLoader:
             "dlerror": self.dlerror,
             # crt0 process-wide function-pointer registry & memory intrinsics
             "_crt0": crt0,
+            "_LongJmp": crt0.LongJmp,
             "_FN": crt0._FN,
             "CInvalidFnPtrError": crt0.CInvalidFnPtrError,
             "CAlignError": crt0.CAlignError,
