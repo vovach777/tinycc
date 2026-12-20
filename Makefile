@@ -4,7 +4,8 @@
 #   make pccir-tcc         -> builds TCC_TARGET_PCCIR (PIR\x01 in .pccir)
 #   make astir-tcc         -> builds TCC_TARGET_ASTIR (AIR\x01 in .astir)
 #   make static            -> builds static self-hosted astir-tcc-static.elf (with libpy_c.a)
-#   make pyz               -> builds standalone pure-Python astir-tcc.pyz bundle (from static ELF)
+#   make static-packed     -> builds standalone astir-tcc.pyz with py313-cpython-libpy headers & libpy_c.a
+#   make pyz               -> alias for static-packed
 #   make test              -> runs full test suite (ELF IR, ABI, self-host, pyz, cache, matrices)
 #   make clean             -> removes built binaries, bundles, and generated headers
 
@@ -17,7 +18,7 @@ COMMON_DEFS = -I.
 
 CORE_DEPS = tcc.c libtcc.c tccpp.c tccgen.c tccelf.c tcc.h libtcc.h tcctok.h elf.h ir_bin.h config.h tccdefs_.h
 
-.PHONY: all clean test prep static pyz
+.PHONY: all clean test prep static static-packed pyz
 
 all: pccir-tcc astir-tcc
 
@@ -57,12 +58,23 @@ libpy_c.a: astir-tcc tools/gen_libpy_c.py
 astir-tcc-static.elf: astir-tcc libpy_c.a $(CORE_DEPS) astir-gen.c astir-link.c
 	./astir-tcc -O1 -Werror=implicit-function-declaration -static -nostdinc -I$(LIBPY_DIR)/libpy/include -Iinclude $(COMMON_DEFS) -DTCC_TARGET_ASTIR -DCONFIG_TCCDIR=\"/__pyz__\" tcc.c -o $@
 
-astir-tcc.pyz: astir-tcc-static.elf libpy_c.a tools/pack_pyz.py tools/elf_run.py tools/elf_ir.py tools/crt0.py
-	$(PYTHON) tools/pack_pyz.py $< -o $@ --libpy $(LIBPY_DIR) --sysinc-tcc include --syslib libpy_c.a
+PYZ_COMPILER_ASSETS = \
+	--add $(LIBPY_DIR)/libpy/include=include \
+	--add include/float.h=include/float.h \
+	--add include/stdalign.h=include/stdalign.h \
+	--add include/stdnoreturn.h=include/stdnoreturn.h \
+	--add include/tgmath.h=include/tgmath.h \
+	--add tools/py313_stdatomic.h=include/stdatomic.h \
+	--add libpy_c.a=libpy_c.a
+
+astir-tcc.pyz: astir-tcc-static.elf libpy_c.a tools/pack_pyz.py tools/elf_run.py tools/elf_ir.py tools/crt0.py tools/py313_stdatomic.h
+	$(PYTHON) tools/pack_pyz.py $< -o $@ --libpy $(LIBPY_DIR) $(PYZ_COMPILER_ASSETS)
 
 static: astir-tcc-static.elf
 
-pyz: astir-tcc.pyz
+static-packed: astir-tcc.pyz
+
+pyz: static-packed
 
 test: pccir-tcc astir-tcc libpy_c.so libpy_c.a
 	$(PYTHON) tools/test_elf_ir.py

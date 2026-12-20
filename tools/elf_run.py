@@ -8,6 +8,7 @@ import importlib.util
 import contextlib
 import errno
 import inspect
+import io as pyio
 import posixpath
 import marshal
 import math
@@ -449,6 +450,8 @@ def _pyz_vfs(vfs: Optional[Dict[str, bytes]]):
     orig_raw_close = io.raw_close
     orig_lseek = lc.lseek
     orig_access = lc.access
+    orig_fopen = io.fopen
+    _FileObj = type(io._files[1])
 
     def _is_vfs(path_s: str) -> bool:
         return path_s == "/__pyz__" or path_s.startswith("/__pyz__/")
@@ -512,9 +515,28 @@ def _pyz_vfs(vfs: Optional[Dict[str, bytes]]):
             return 0 if np in norm_vfs else -1
         return orig_access(path_p, mode)
 
+    def vfs_fopen(path_p, mode_p):
+        path_s = lc._rc(path_p).decode("latin1")
+        if _is_vfs(path_s):
+            mode_s = lc._rc(mode_p).decode("latin1")
+            if any(ch in mode_s for ch in ("w", "a", "+", "x")):
+                io._set_errno(errno.EROFS)
+                return 0
+            np = posixpath.normpath(path_s)
+            data = norm_vfs.get(np)
+            if data is None:
+                io._set_errno(errno.ENOENT)
+                return 0
+            fid = io._next_fid
+            io._next_fid += 1
+            io._files[fid] = _FileObj("file", pyio.BytesIO(data))
+            return fid
+        return orig_fopen(path_p, mode_p)
+
     io.raw_open = vfs_raw_open
     io.raw_read = vfs_raw_read
     io.raw_close = vfs_raw_close
+    io.fopen = vfs_fopen
     lc.lseek = vfs_lseek
     lc.access = vfs_access
     try:
@@ -523,6 +545,7 @@ def _pyz_vfs(vfs: Optional[Dict[str, bytes]]):
         io.raw_open = orig_raw_open
         io.raw_read = orig_raw_read
         io.raw_close = orig_raw_close
+        io.fopen = orig_fopen
         lc.lseek = orig_lseek
         lc.access = orig_access
 
