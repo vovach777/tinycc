@@ -223,33 +223,35 @@ class ElfLoader:
                 entry[2]()
         self.load_order.clear()
 
-    def load_elf(self, path: str) -> int:
-        real = os.path.realpath(path)
-        if real in self.loaded:
-            h = self.loaded[real]
+    def load_elf_bytes(self, raw: bytes, name: str = "<memory>", *, read_dep=None) -> int:
+        if name in self.loaded:
+            h = self.loaded[name]
             r, mex, fini, cnt, mns = self.handles[h]
             self.handles[h] = (r, mex, fini, cnt + 1, mns)
             return h
 
-        raw = open(real, "rb").read()
         secs = read_elf64_sections(raw)
 
         # 1. Recursively load DT_NEEDED dependencies first
         for dep in read_dt_needed(secs):
-            dep_path = find_so(dep, self.search_dirs)
-            self.load_elf(dep_path)
+            dep_raw = read_dep(dep) if read_dep is not None else None
+            if dep_raw is not None:
+                self.load_elf_bytes(dep_raw, dep, read_dep=read_dep)
+            else:
+                dep_path = find_so(dep, self.search_dirs)
+                self.load_elf(dep_path)
 
         # 2. Execute materialized .pycode section in its own module namespace
         #    seeded with the current global dynamic symbol table (self.ns).
         pycode = secs.get(".pycode")
         if not pycode:
-            raise ValueError(f"ELF file {path} has no materialized .pycode section")
+            raise ValueError(f"ELF file {name} has no materialized .pycode section")
 
         stack_sz = read_elf64_stack_size(raw) or FAST_STACK_BYTES
         mod_ns: Dict[str, Any] = dict(self.ns)
         mod_ns["_STACK_SIZE"] = stack_sz
         before_keys = set(mod_ns.keys())
-        code_obj = crt0.compile_c_py(pycode.decode("utf-8"), real)
+        code_obj = crt0.compile_c_py(pycode.decode("utf-8"), name)
         exec(code_obj, mod_ns)
 
         # Run optional module constructor
@@ -277,10 +279,44 @@ class ElfLoader:
 
         h = self.next_handle
         self.next_handle += 1
-        self.loaded[real] = h
-        self.handles[h] = (real, mod_exports, fini_fn, 1, mod_ns)
+        self.loaded[name] = h
+        self.handles[h] = (name, mod_exports, fini_fn, 1, mod_ns)
         self.load_order.append(h)
         return h
+
+    def load_elf(self, path: str) -> int:
+        real = os.path.realpath(path)
+        if real in self.loaded:
+            h = self.loaded[real]
+            r, mex, fini, cnt, mns = self.handles[h]
+            self.handles[h] = (r, mex, fini, cnt + 1, mns)
+            return h
+        raw = open(real, "rb").read()
+        return self.load_elf_bytes(raw, real)
+
+
+def run_elf_bytes(raw: bytes, name: str, argv: List[str], *, read_dep=None, search_dirs: Optional[List[str]] = None) -> int:
+    loader = ElfLoader(search_dirs if search_dirs is not None else [os.getcwd()])
+    loader.load_elf_bytes(raw, name, read_dep=read_dep)
+    entry = loader.ns.get("main")
+    if entry is None:
+        sys.stderr.write(f"No main() symbol found in {name}\n")
+        return 1
+    try:
+        sig = inspect.signature(entry)
+        nparams = sum(
+            1 for p in sig.parameters.values()
+            if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        )
+        if nparams <= 0:
+            rc = entry()
+        else:
+            argc, argvp = crt0.mem_mkargv(argv)
+            call_args = [argc if i == 0 else (argvp if i == 1 else 0) for i in range(nparams)]
+            rc = entry(*call_args)
+    finally:
+        loader.finalize_all()
+    return (rc or 0) & 0xFF
 
 
 def main() -> None:

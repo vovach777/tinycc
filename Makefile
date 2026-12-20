@@ -76,6 +76,7 @@ test: pccir-tcc astir-tcc libpy_c.so libpy_c.a
 	$(PYTHON) tools/test_tcc_in_python_defects.py
 	$(PYTHON) tools/test_tcc_in_python.py
 	$(PYTHON) tools/test_astir_self_host.py
+	$(PYTHON) tools/test_pack_pyz.py
 	$(PYTHON) tools/align_matrix.py .
 	./tools/alu_matrix.sh .
 
