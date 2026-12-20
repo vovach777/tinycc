@@ -141,8 +141,8 @@ int main(void) { int x = 1; int *p = &x; *p = 3; return x; }
 
     elf_mirror = compile_astir(src, tmp, "ptrwr_mirror", ["-fastir-stack-mirror"])
     rc_mirror = run_elf(elf_mirror)
-    assert rc_mirror == 1, f"ASTIR mirror ptrwr expected documented divergence 1, got {rc_mirror}"
-    print(f"PASS Test 4 (*p = 3 same func): gcc={rc_gcc}, stack={rc_stack}, mirror={rc_mirror} (documented divergence)")
+    assert rc_mirror == 3, f"ASTIR mirror ptrwr expected 3 (escaped &x falls back to stack), got {rc_mirror}"
+    print(f"PASS Test 4 (*p = 3 same func): gcc={rc_gcc}, stack={rc_stack}, mirror={rc_mirror} (escaped &x -> stack)")
 
 
 def test_5_setjmp_longjmp(tmp: Path) -> None:

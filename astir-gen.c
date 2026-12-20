@@ -3186,6 +3186,7 @@ typedef struct {
     int size;
     int align;
     int is_const;
+    int escaped;
 } AddrVar;
 
 static int astir_is_scalar_ty(const char *ty)
@@ -3229,7 +3230,53 @@ static void parse_agg_ty(const char *tb, int *sz_out, int *al_out)
     *al_out = al;
 }
 
-static void add_addr_var(AddrVar *av, int *nav, int max_av, const char *name, int nlen, const char *ty, int tlen)
+static int is_wrapper_callee(const char *cs, int clen)
+{
+    if (clen <= 0) return 1;
+    if ((clen == 3 && memcmp(cs, "ptr", 3) == 0) ||
+        (clen == 4 && memcmp(cs, "bool", 4) == 0) ||
+        (clen == 2 && (cs[0] == 'i' || cs[0] == 'u') && cs[1] == '8') ||
+        (clen == 3 && (cs[0] == 'i' || cs[0] == 'u' || cs[0] == 'f') &&
+         ((cs[1] == '1' && cs[2] == '6') || (cs[1] == '3' && cs[2] == '2') || (cs[1] == '6' && cs[2] == '4'))))
+        return 1;
+    if ((clen > 3 && (memcmp(cs, "ld_", 3) == 0 || memcmp(cs, "st_", 3) == 0)) ||
+        (clen > 4 && (memcmp(cs, "ldu_", 4) == 0 || memcmp(cs, "stu_", 4) == 0)) ||
+        (clen >= 15 && memcmp(cs, "__tcc_align_", 12) == 0))
+        return 1;
+    return 0;
+}
+
+static int addr_is_direct_call_arg(const char *e, const char *p, const char *endp)
+{
+    const char *q = endp + 1;
+    int depth = 0;
+    while (*q == ' ' || *q == '\t') q++;
+    if (*q != ',' && *q != ')')
+        return 0;
+    q = p;
+    while (q > e && (q[-1] == ' ' || q[-1] == '\t')) q--;
+    if (q == e || (q[-1] != '(' && q[-1] != ','))
+        return 0;
+    while (q > e) {
+        q--;
+        if (*q == ')') depth++;
+        else if (*q == '(') {
+            if (depth == 0) {
+                const char *ce = q;
+                const char *cs;
+                while (ce > e && (ce[-1] == ' ' || ce[-1] == '\t')) ce--;
+                cs = ce;
+                while (cs > e && is_ident_ch(cs[-1])) cs--;
+                if (cs == ce) return 0;
+                return !is_wrapper_callee(cs, (int)(ce - cs));
+            }
+            depth--;
+        }
+    }
+    return 0;
+}
+
+static void add_addr_var(AddrVar *av, int *nav, int max_av, const char *name, int nlen, const char *ty, int tlen, int escaped)
 {
     char tb[24];
     const char *tstr = NULL;
@@ -3247,6 +3294,7 @@ static void add_addr_var(AddrVar *av, int *nav, int max_av, const char *name, in
     }
     if (idx >= 0) {
         if (!ic) av[idx].is_const = 0;
+        if (escaped) av[idx].escaped = 1;
         if (tstr) {
             if (memcmp(tstr, "agg", 3) == 0 && memcmp(av[idx].ty, "agg", 3) != 0) {
                 snprintf(av[idx].ty, sizeof(av[idx].ty), "%s", tstr);
@@ -3263,6 +3311,7 @@ static void add_addr_var(AddrVar *av, int *nav, int max_av, const char *name, in
     memcpy(av[idx].name, name, nlen);
     av[idx].name[nlen] = 0;
     av[idx].is_const = ic;
+    av[idx].escaped = escaped ? 1 : 0;
     if (tstr && tstr[0]) {
         snprintf(av[idx].ty, sizeof(av[idx].ty), "%s", tstr);
     } else {
@@ -3300,7 +3349,8 @@ static void scan_expr_for_addr(const char *e, AddrVar *av, int *nav, int max_av)
                 endp = te;
             }
             if (*endp == ')' && ne > ns) {
-                add_addr_var(av, nav, max_av, ns, (int)(ne - ns), ts, ts ? (int)(te - ts) : 0);
+                int esc = !addr_is_direct_call_arg(e, p, endp);
+                add_addr_var(av, nav, max_av, ns, (int)(ne - ns), ts, ts ? (int)(te - ts) : 0, esc);
                 p = endp + 1;
                 continue;
             }
@@ -3312,6 +3362,11 @@ static void scan_expr_for_addr(const char *e, AddrVar *av, int *nav, int max_av)
 static AddrVar *cur_av = NULL;
 static int cur_nav = 0;
 static int cur_mirror = 0;
+
+static int av_is_mirrored(const AddrVar *av, int nav, int idx)
+{
+    return cur_mirror && idx >= 0 && idx < nav && !av[idx].escaped && astir_is_scalar_ty(av[idx].ty);
+}
 
 static unsigned long long expr_addr_mask(const char *e)
 {
@@ -3339,7 +3394,7 @@ static unsigned long long expr_addr_mask(const char *e)
             }
             if (*endp == ')' && ne > ns) {
                 int idx = find_addr_var(cur_av, cur_nav, ns, (int)(ne - ns));
-                if (idx >= 0 && idx < 64 && astir_is_scalar_ty(cur_av[idx].ty))
+                if (idx >= 0 && idx < 64 && av_is_mirrored(cur_av, cur_nav, idx))
                     mask |= (1ULL << idx);
                 p = endp + 1;
                 continue;
@@ -3426,7 +3481,7 @@ static void py_append_expr(AStrBuf *out, const char *e)
             const char *ne = p;
             while (*ne && is_ident_ch(*ne)) ne++;
             int idx = (*ne != '(') ? find_addr_var(cur_av, cur_nav, p, (int)(ne - p)) : -1;
-            if (!cur_mirror && idx >= 0 && astir_is_scalar_ty(cur_av[idx].ty)) {
+            if (idx >= 0 && astir_is_scalar_ty(cur_av[idx].ty) && !av_is_mirrored(cur_av, cur_nav, idx)) {
                 asb_printf(out, "ld_%s(_af + %d)", cur_av[idx].ty, cur_av[idx].off);
             } else {
                 asb_append(out, p, (int)(ne - p));
@@ -3735,19 +3790,18 @@ static void astir_materialize_to_pycode(TCCState *s1)
                             func_has_stmt = 1;
                         }
                     }
-                    if (!cur_mirror) {
-                        for (i = 0; i < np_rec; i++) {
-                            int ai = find_addr_var(func_av, func_nav, strtab[p_names[i]], (int)strlen(strtab[p_names[i]]));
-                            if (ai >= 0 && astir_is_scalar_ty(func_av[ai].ty)) {
-                                py_indent(&py, 2);
-                                asb_printf(&py, "st_%s(_af + %d, %s)\n", func_av[ai].ty, func_av[ai].off, strtab[p_names[i]]);
-                                func_has_stmt = 1;
-                            }
+                    for (i = 0; i < np_rec; i++) {
+                        int ai = find_addr_var(func_av, func_nav, strtab[p_names[i]], (int)strlen(strtab[p_names[i]]));
+                        if (ai >= 0 && astir_is_scalar_ty(func_av[ai].ty) && !av_is_mirrored(func_av, func_nav, ai)) {
+                            py_indent(&py, 2);
+                            asb_printf(&py, "st_%s(_af + %d, %s)\n", func_av[ai].ty, func_av[ai].off, strtab[p_names[i]]);
+                            func_has_stmt = 1;
                         }
-                    } else {
+                    }
+                    if (cur_mirror) {
                         for (i = 0; i < func_nav; i++) {
                             int is_p = 0, j;
-                            if (!astir_is_scalar_ty(func_av[i].ty)) continue;
+                            if (!av_is_mirrored(func_av, func_nav, i)) continue;
                             for (j = 0; j < np_rec; j++) {
                                 if (strcmp(func_av[i].name, strtab[p_names[j]]) == 0) { is_p = 1; break; }
                             }
@@ -4100,7 +4154,7 @@ static void astir_materialize_to_pycode(TCCState *s1)
                 (void)tidx;
                 if (mm) py_emit_mirror_sync(cur_out, cur_depth, 0, mm, 0, -1);
                 py_indent(cur_out, cur_depth);
-                if (!cur_mirror && avi >= 0 && astir_is_scalar_ty(cur_av[avi].ty)) {
+                if (avi >= 0 && astir_is_scalar_ty(cur_av[avi].ty) && !av_is_mirrored(cur_av, cur_nav, avi)) {
                     asb_printf(cur_out, "st_%s(_af + %d, ", cur_av[avi].ty, cur_av[avi].off);
                     py_append_expr(cur_out, strtab[eidx]);
                     asb_append(cur_out, ")\n", 2);
