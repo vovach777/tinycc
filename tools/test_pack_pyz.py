@@ -24,7 +24,7 @@ COMPILER_ADD_ARGS = [
     "--add", f"{ROOT / 'include' / 'stdnoreturn.h'}=include/stdnoreturn.h",
     "--add", f"{ROOT / 'include' / 'tgmath.h'}=include/tgmath.h",
     "--add", f"{ROOT / 'tools' / 'py313_stdatomic.h'}=include/stdatomic.h",
-    "--add", f"{ROOT / 'libpy_c.a'}=libpy_c.a",
+    "--add", f"{ROOT / 'libpy.a'}=libpy.a",
 ]
 
 
@@ -76,7 +76,7 @@ def main():
         assert out_sh == ref_out, f"static .pyz shebang mismatch: {out_sh!r} != {ref_out!r}"
         print(f"PASS Test 1: static demo.pyz ({demo_pyz.stat().st_size} B, python3 -I & ./shebang == gcc)")
 
-        # Test 2: Dynamic C program with bundled --so libpy_c.so -> python3 -I
+        # Test 2: Dynamic C program with bundled --so libpy.so -> python3 -I
         dyn_elf = tmp / "demo_dyn.elf"
         run([
             str(ASTIR), "-nostdinc",
@@ -86,11 +86,11 @@ def main():
         dyn_pyz = tmp / "demo_dyn.pyz"
         run([
             sys.executable, str(PACK_PYZ), str(dyn_elf), "-o", str(dyn_pyz),
-            "--libpy", str(LIBPY_ROOT), "--so", str(ROOT / "libpy_c.so"),
+            "--libpy", str(LIBPY_ROOT), "--so", str(ROOT / "libpy.so"),
         ])
         out_dyn = run([sys.executable, "-I", str(dyn_pyz), "hello"], cwd=tmp, env=ISO_ENV).stdout
         assert out_dyn == ref_out, f"dynamic .pyz mismatch: {out_dyn!r} != {ref_out!r}"
-        print(f"PASS Test 2: dynamic demo_dyn.pyz ({dyn_pyz.stat().st_size} B, --so libpy_c.so, python3 -I == gcc)")
+        print(f"PASS Test 2: dynamic demo_dyn.pyz ({dyn_pyz.stat().st_size} B, --so libpy.so, python3 -I == gcc)")
 
         # Test 3: Static self-hosted astir-tcc.pyz packed via generic --add (same recipe as static-packed)
         tcc_elf = tmp / "astir_static.elf"
@@ -122,7 +122,7 @@ def main():
         assert r_run.returncode == 42, f"hello.elf rc={r_run.returncode}"
         print(f"PASS Test 3: static-packed astir-tcc.pyz ({pyz_sz} B, python3 -I -v & compile hello.c -> rc=42 in {dt:.2f}s)")
 
-        # Test 4: Zero-flag isolated compilation using bundled /__pyz__/include & /__pyz__/libpy_c.a,
+        # Test 4: Zero-flag isolated compilation using bundled /__pyz__/include & /__pyz__/libpy.a,
         # stdatomic.h unsupported-platform #error stub, and extra --add header composition.
         iso_dir = tmp / "iso"
         iso_dir.mkdir()
@@ -192,7 +192,7 @@ def main():
         r_sdk_run = subprocess.run([sys.executable, str(ELF_RUN), str(sdk_elf)], cwd=iso_dir, env=RUN_ENV)
         assert r_sdk_run.returncode == 77, f"sdk_demo.elf rc={r_sdk_run.returncode}"
         print(
-            f"PASS Test 4: zero-flag bundled /__pyz__/ headers + libpy_c.a, stdatomic.h stub, "
+            f"PASS Test 4: zero-flag bundled /__pyz__/ headers + libpy.a, stdatomic.h stub, "
             f"extra --add ({tcc_sdk_pyz.stat().st_size} B, rc=77)"
         )
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Regression tests for §1 (static symbol collisions in PCCIR & ASTIR) and §5 (implicit libpy_c without -B)."""
+"""Regression tests for §1 (static symbol collisions in PCCIR & ASTIR) and §5 (implicit libpy without -B)."""
 import os
 import subprocess
 import sys
@@ -162,8 +162,8 @@ int main(void) {
     print(f"PASS test_two_translation_units ({grc})")
 
 
-def test_astir_implicit_libpy_c_from_other_cwd():
-    """§5: astir-tcc invoked from another directory without -B must locate libpy_c.so relative to exe."""
+def test_astir_implicit_libpy_from_other_cwd():
+    """§5: astir-tcc invoked from another directory without -B must locate libpy.so relative to exe."""
     code = """
 int printf(const char *fmt, ...);
 int main(void) {
@@ -178,12 +178,12 @@ int main(void) {
         rc, out = run_astir([s], tmp, cwd=tmp)
         assert rc == 0, f"rc={rc}"
         assert out.strip() == "hello 42", f"unexpected stdout: {out!r}"
-    print("PASS test_astir_implicit_libpy_c_from_other_cwd")
+    print("PASS test_astir_implicit_libpy_from_other_cwd")
 
 
 if __name__ == "__main__":
     test_different_functions()
     test_different_blocks_and_file_scope()
     test_two_translation_units()
-    test_astir_implicit_libpy_c_from_other_cwd()
-    print("ALL STATIC COLLISION & IMPLICIT LIBPY_C TESTS PASSED")
+    test_astir_implicit_libpy_from_other_cwd()
+    print("ALL STATIC COLLISION & IMPLICIT LIBPY TESTS PASSED")

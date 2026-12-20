@@ -313,7 +313,7 @@
 #pragma pyabi sym _isfinite  "_lm.isfinite"
 #pragma pyabi sym _signbit   "_lm.signbit"
 
-/* Compiler-rt / POSIX shims shared with libpy_c */
+/* Compiler-rt / POSIX shims shared with libpy */
 #pragma pyabi sym ___fixunsdfdi         "_crt0.fixunsdfdi"
 #pragma pyabi sym ___fixunssfdi         "_crt0.fixunsdfdi"
 #pragma pyabi sym ___cpyast_assert_fail "_crt0.cpyast_assert_fail"

@@ -284,7 +284,7 @@ int main(void) {
     exe_path = tmp / "mix_exe.elf"
     so_c.write_text(so_src, encoding="utf-8")
     exe_c.write_text(exe_src, encoding="utf-8")
-    subprocess.check_call([str(ASTIR_TCC), "-shared", str(so_c), str(ROOT / "libpy_c.so"), "-o", str(so_path)])
+    subprocess.check_call([str(ASTIR_TCC), "-shared", str(so_c), str(ROOT / "libpy.so"), "-o", str(so_path)])
     subprocess.check_call([str(ASTIR_TCC), str(exe_c), str(so_path), "-o", str(exe_path)])
 
     loader = elf_run.ElfLoader([str(tmp)])

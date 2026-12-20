@@ -3334,7 +3334,7 @@ LIBTCCAPI int tcc_output_file(TCCState *s, const char *filename)
         s->static_link = 1;
 #elif defined(TCC_TARGET_ASTIR)
     if (s->output_type == TCC_OUTPUT_EXE && !s->nostdlib) {
-        const char *libname = s->static_link ? "libpy_c.a" : "libpy_c.so";
+        const char *libname = s->static_link ? "libpy.a" : "libpy.so";
         char buf[1024];
         int i, already = 0, found = 0;
         for (i = 0; i < s->nb_loaded_dlls; i++) {
@@ -3383,7 +3383,7 @@ LIBTCCAPI int tcc_output_file(TCCState *s, const char *filename)
                 found = 1;
             }
             if (!found && !s->static_link && s->tcc_lib_path) {
-                snprintf(buf, sizeof(buf), "%s/libpy_c.a", s->tcc_lib_path);
+                snprintf(buf, sizeof(buf), "%s/libpy.a", s->tcc_lib_path);
                 if (access(buf, R_OK) == 0) {
                     tcc_add_file_internal(s, buf, AFF_TYPE_BIN);
                     found = 1;

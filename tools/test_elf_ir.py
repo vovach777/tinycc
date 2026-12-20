@@ -162,7 +162,7 @@ def main() -> None:
         libpy_repo = find_libpy_root()
         if libpy_repo and os.path.exists(os.path.join(libpy_repo, "libpy", "process.py")):
             libpy_so = os.path.join(d, "libpy.so")
-            subprocess.check_call([sys.executable, "tools/build_libpy_so.py", libpy_repo, libpy_so, "./astir-tcc"])
+            subprocess.check_call([sys.executable, "tools/gen_libpy.py", libpy_repo, libpy_so, "./astir-tcc"])
             lp_c = os.path.join(d, "app_libpy.c")
             lp_o = os.path.join(d, "app_libpy.o")
             lp_elf = os.path.join(d, "app_libpy.elf")
@@ -187,12 +187,10 @@ def main() -> None:
             assert p_lp.stdout == "OK\n", f"LIBPY expected stdout='OK\\n', got {p_lp.stdout!r}"
             print(f"PASS ELF64 libpy.so + libmath.so (DT_NEEDED): rc={p_lp.returncode} stdout={p_lp.stdout.strip()!r}")
 
-            # 1e. Pure-C port of LibPy via __asm__(python) -> astir-tcc -shared -> libpy_c.so (no py2o.py!)
-            libpy_c_so = os.path.join(d, "libpy_c.so")
-            subprocess.check_call([sys.executable, "tools/gen_libpy_c.py", libpy_repo, libpy_c_so, "./astir-tcc"])
-            lpc_c = os.path.join(d, "app_libpy_c.c")
-            lpc_o = os.path.join(d, "app_libpy_c.o")
-            lpc_elf = os.path.join(d, "app_libpy_c.elf")
+            # 1e. Pure-C port of LibPy via __asm__(python) + libpy_asm.h -> libpy.so
+            lpc_c = os.path.join(d, "app_libpy_asm.c")
+            lpc_o = os.path.join(d, "app_libpy_asm.o")
+            lpc_elf = os.path.join(d, "app_libpy_asm.elf")
             open(lpc_c, "w").write(
                 '#include "libpy_asm.h"\n'
                 'long malloc(long); void free(long); long memset(long, int, long);\n'
@@ -210,11 +208,11 @@ def main() -> None:
                 '}\n'
             )
             subprocess.check_call(["./astir-tcc", "-Iinclude", "-c", lpc_c, "-o", lpc_o])
-            subprocess.check_call(["./astir-tcc", lpc_o, libpy_c_so, "-o", lpc_elf])
+            subprocess.check_call(["./astir-tcc", lpc_o, libpy_so, "-o", lpc_elf])
             p_lpc = subprocess.run([sys.executable, "tools/elf_run.py", lpc_elf], capture_output=True, text=True)
             assert p_lpc.returncode == 60, f"LIBPY_C expected rc=60, got {p_lpc.returncode} stderr={p_lpc.stderr!r}"
             assert p_lpc.stdout == "OK\n", f"LIBPY_C expected stdout='OK\\n', got {p_lpc.stdout!r}"
-            print(f"PASS ELF64 libpy_c.so (pure C __asm__ port, no py2o.py): rc={p_lpc.returncode} stdout={p_lpc.stdout.strip()!r}")
+            print(f"PASS ELF64 libpy.so (pure C __asm__ port + libpy_asm.h): rc={p_lpc.returncode} stdout={p_lpc.stdout.strip()!r}")
 
         # 2. PCCIR separate compile + link -> ELF -> decode -> optional cc2.python.exe -> EXIT=120
         m_p = os.path.join(d, "m_p.o")

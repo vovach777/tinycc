@@ -87,9 +87,9 @@ def test_d13_local_addr(tmp: Path):
 
 
 def test_d14_implicit_libc(tmp: Path):
-    # Ensure libpy_c.so and libpy_c.a exist
-    assert (ROOT / "libpy_c.so").is_file(), "libpy_c.so not built"
-    assert (ROOT / "libpy_c.a").is_file(), "libpy_c.a not built"
+    # Ensure libpy.so and libpy.a exist
+    assert (ROOT / "libpy.so").is_file(), "libpy.so not built"
+    assert (ROOT / "libpy.a").is_file(), "libpy.a not built"
 
     code = r"""
     void *malloc(unsigned long n);
@@ -107,17 +107,17 @@ def test_d14_implicit_libc(tmp: Path):
     src = tmp / "d14.c"
     src.write_text(code, encoding="utf-8")
 
-    # 1. Default dynamic link: implicit libpy_c.so (no -l flag!)
+    # 1. Default dynamic link: implicit libpy.so (no -l flag!)
     elf_dyn = tmp / "d14_dyn.elf"
     r1 = subprocess.run([str(ASTIR_TCC), str(src), "-o", str(elf_dyn)],
                         capture_output=True, text=True)
     assert r1.returncode == 0, f"D14 dyn compile failed:\n{r1.stderr}"
     needed_dyn = elf_run_mod.read_dt_needed(elf_ir.read_elf64_sections(elf_dyn.read_bytes()))
-    assert any("libpy_c.so" in n for n in needed_dyn), f"Expected libpy_c.so in DT_NEEDED, got {needed_dyn}"
+    assert any("libpy.so" in n for n in needed_dyn), f"Expected libpy.so in DT_NEEDED, got {needed_dyn}"
     rr1 = run_elf(elf_dyn)
     assert rr1.returncode == 42, f"D14 dyn run failed: rc={rr1.returncode}\n{rr1.stderr}"
 
-    # 2. -static: implicit libpy_c.a (no DT_NEEDED!)
+    # 2. -static: implicit libpy.a (no DT_NEEDED!)
     elf_st = tmp / "d14_static.elf"
     r2 = subprocess.run([str(ASTIR_TCC), "-static", str(src), "-o", str(elf_st)],
                         capture_output=True, text=True)
@@ -149,7 +149,7 @@ def test_d14_implicit_libc(tmp: Path):
     rr4 = run_elf(elf_pure)
     assert rr4.returncode == 42
 
-    print("PASS D14: implicit libpy_c.so (default), libpy_c.a (-static), disabled (-nostdlib), crt0 always up")
+    print("PASS D14: implicit libpy.so (default), libpy.a (-static), disabled (-nostdlib), crt0 always up")
 
 
 def main():

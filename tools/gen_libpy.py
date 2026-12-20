@@ -13,8 +13,8 @@ How it works:
      `puts`, `memcpy`, `memset`, `strlen`, `strcmp`, `sqrt`, `sin`, `cos`, `pow`,
      `floor`, `ceil`, `fabs`, `round`, `open`, `close`, ...) whose bodies are
      1-line GCC extended `__asm__(...)` calls into `_libpy_rt`.
-  4. Compiles `libpy_c.c` via `./astir-tcc -c` -> `libpy_c.o` (pure `.astir` IR)
-     and `./astir-tcc -shared` -> `libpy_c.so` (standard ELF64 ET_DYN).
+  4. Compiles `libpy.c` via `./astir-tcc -c` -> `libpy.o` (pure `.astir` IR)
+     and `./astir-tcc -shared` -> `libpy.so` (or `libpy.a` via `tcc_ar.py`).
 """
 
 import base64
@@ -498,7 +498,7 @@ unsigned long long __fixunsdfdi(double x) {
 """
 
 
-def generate_libpy_c(libpy_root: Path) -> str:
+def generate_libpy(libpy_root: Path) -> str:
     pkg_dir = libpy_root / "libpy"
     if not (pkg_dir / "process.py").exists():
         raise FileNotFoundError(f"Cannot find libpy package at {pkg_dir}")
@@ -508,15 +508,15 @@ def generate_libpy_c(libpy_root: Path) -> str:
         strip_package_imports((pkg_dir / f"{m}.py").read_text(encoding="utf-8"))
         for m in mod_order
     )
-    # Compress Python runtime bundle with zlib+base64 so libpy_c.c stays compact (~25 KB)
+    # Compress Python runtime bundle with zlib+base64 so libpy.c stays compact (~25 KB)
     # and runs in an isolated _libpy_ns dict (zero builtin shadowing with C open/pow/round/format).
     z_b64 = base64.b64encode(zlib.compress(combined_py.encode("utf-8"), 9)).decode("ascii")
     chunks = [z_b64[i : i + 100] for i in range(0, len(z_b64), 100)]
     b64_lines = "\n".join(f'    "    \\"{c}\\"\\n"' for c in chunks)
 
     c_src = f"""/* Auto-generated C port of LibPy using astir-tcc __asm__(python).
- * Compiles directly with `./astir-tcc -c libpy_c.c -o libpy_c.o` and
- * `./astir-tcc -shared libpy_c.o -o libpy_c.so` (zero py2o.py needed).
+ * Compiles directly with `./astir-tcc -c libpy.c -o libpy.o` and
+ * `./astir-tcc -shared libpy.o -o libpy.so` (zero py2o.py needed).
  */
 
 __asm__(
@@ -545,12 +545,12 @@ __asm__(
     return c_src
 
 
-def build_libpy_c_so(libpy_root: Path, out_so: Path, tcc_bin: Path) -> None:
-    tmp = Path(tempfile.mkdtemp(prefix="libpy_c_"))
+def build_libpy(libpy_root: Path, out_so: Path, tcc_bin: Path) -> None:
+    tmp = Path(tempfile.mkdtemp(prefix="libpy_"))
     try:
-        c_path = tmp / "libpy_c.c"
-        o_path = tmp / "libpy_c.o"
-        c_path.write_text(generate_libpy_c(libpy_root), encoding="utf-8")
+        c_path = tmp / "libpy.c"
+        o_path = tmp / "libpy.o"
+        c_path.write_text(generate_libpy(libpy_root), encoding="utf-8")
         subprocess.check_call([str(tcc_bin), "-c", str(c_path), "-o", str(o_path)])
         if out_so.suffix == ".a":
             ar_py = TINYCC_DIR / "tools" / "tcc_ar.py"
@@ -563,9 +563,9 @@ def build_libpy_c_so(libpy_root: Path, out_so: Path, tcc_bin: Path) -> None:
 
 def main() -> None:
     libpy_root = Path(sys.argv[1]) if len(sys.argv) > 1 else (TINYCC_DIR.parent / "libpy_repo")
-    out_so = Path(sys.argv[2]) if len(sys.argv) > 2 else (TINYCC_DIR / "libpy_c.so")
+    out_so = Path(sys.argv[2]) if len(sys.argv) > 2 else (TINYCC_DIR / "libpy.so")
     tcc_bin = Path(sys.argv[3]).resolve() if len(sys.argv) > 3 else (TINYCC_DIR / "astir-tcc")
-    build_libpy_c_so(libpy_root, out_so, tcc_bin)
+    build_libpy(libpy_root, out_so, tcc_bin)
     print(f"Built {out_so} ({out_so.stat().st_size} B) via pure C + __asm__(python) + astir-tcc")
 
 

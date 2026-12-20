@@ -23,8 +23,8 @@ make all test
 
 Опциональные цели (если рядом лежит `../libpy_repo`):
 ```bash
-make libpy.so    # сборка ELF64 libpy.so из Python-модулей (py2o.py + astir-tcc -shared, 167 C-символов)
-make libpy_c.so  # сборка ELF64 libpy_c.so как чистого C-модуля через __asm__(python) (без py2o.py!)
+make libpy.so    # сборка ELF64 libpy.so как чистого C-модуля через __asm__(python)
+make libpy.a     # сборка статического архива libpy.a
 ```
 
 ---
@@ -131,16 +131,16 @@ python3 tools/elf_run.py app.elf
 
 ---
 
-## 5. Использование `libpy.so` и `libpy_c.so`
+## 5. Использование `libpy.so` и `libpy.a`
 
 Есть два способа собрать и подключить `libpy` (аллокатор `TLSFHeap`, `Stdio`, `Libc`, `Libm` поверх единой `FlatMemoryFabric`):
 
 | Вариант | Команда сборки | Как устроен | Экспорты в `.dynsym` | Размер |
 |---|---|---|---|---|
-| `libpy.so` | `make libpy.so` | `py2o.py` для 5 модулей `libpy/*.py` + `astir-tcc -shared` | 167 C-символов (`__elf_exports__`) | ~98 КБ |
-| `libpy_c.so` | `make libpy_c.so` | Чистый C-файл (`tools/gen_libpy_c.py`) + `__asm__(python)` + `astir-tcc -c/-shared` (без `py2o.py`) | 39 типизированных C-обёрток | ~66 КБ |
+| `libpy.so` | `make libpy.so` | Чистый C-файл (`tools/gen_libpy.py`) + `__asm__(python)` + `astir-tcc -c/-shared` | Динамическая C-библиотека (ET_DYN) | ~90 КБ |
+| `libpy.a` | `make libpy.a` | То же + `tools/tcc_ar.py rcs` | Статический архив (`-static`) | ~46 КБ |
 
-Пример C-программы с `libpy_c.so` и `include/libpy_asm.h`:
+Пример C-программы с `libpy.so` и `include/libpy_asm.h`:
 ```c
 #include "libpy_asm.h"
 
@@ -159,9 +159,9 @@ int main(void) {
 }
 ```
 ```bash
-make libpy_c.so
+make libpy.so
 ./astir-tcc -Iinclude -c demo.c -o demo.o
-./astir-tcc demo.o libpy_c.so -o demo.elf
+./astir-tcc demo.o libpy.so -o demo.elf
 LD_LIBRARY_PATH=. python3 tools/elf_run.py demo.elf
 ```
 
@@ -198,7 +198,6 @@ make test
 - `include/libpy_asm.h` — header-only Python-биндинги через `__asm__(python)`.
 - `tools/elf_run.py` — ELF64-загрузчик с `FlatMemoryFabric`, `DT_NEEDED`, `dlopen`/`dlsym`/`dlclose`, изоляцией `mod_ns` и `__elf_init__`/`__elf_fini__`.
 - `tools/py2o.py` — упаковщик `.py` → ELF64 `ET_REL` `.o` (`.pycode` + `.symtab`).
-- `tools/build_libpy_so.py` — сборщик `libpy.so` из Python-модулей `libpy`.
-- `tools/gen_libpy_c.py` — генератор и сборщик чистого C-порта `libpy_c.so` через `__asm__(python)`.
+- `tools/gen_libpy.py` — генератор и сборщик C-рантайма `libpy.so` и `libpy.a` через `__asm__(python)`.
 - `tools/elf_ir.py` — ридер ELF64-секций и декодер `AIR\x01`/`PIR\x01`.
 - `tools/test_elf_ir.py` — сквозной тест-сьют (`make test`).

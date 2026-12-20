@@ -12,7 +12,7 @@
    - **Объектный файл Python (`.o`, `ET_REL` от `tools/py2o.py`)**: содержит `.pycode` + стандартную `.symtab` с экспортируемыми `STT_FUNC`/`STB_GLOBAL` символами.
    - **Разделяемая библиотека (`.so`, `ET_DYN`) и исполняемый файл (`exe`, `ET_EXEC`)**: при линковке `tccelf.c` конкатенирует все входные `.astir`-чанки (и `.pycode` из Python-`.o`), после чего `astir_materialize_to_pycode()` в `astir-gen.c` дописывает материализованный Python-код в ELF-секцию `.pycode` (`SHT_PROGBITS | SHF_ALLOC | SHF_EXECINSTR`).
 3. **Zero materialized registers в `ASTIR`**: бэкенд `astir-gen.c` не аллоцирует регистры в выходном IR; локальные переменные и параметры C сохраняют исходные имена, выражения строятся символически (`sv_to_expr`), а временные снимки `_sN` создаются только при конфликте порядка побочных эффектов (`snapshot_dependent_regs`).
-4. **Единый источник плоской памяти**: процесс имеет один общий `bytearray` (`FlatMemoryFabric` в загрузчике `elf_run.py`: `builtin_mem`, `builtin_malloc`, `builtin_free`, `builtin_realloc`). Локальные аллокаторы (например `TLSFHeap` в `libpy.so` / `libpy_c.so`) берут арену через `builtin_malloc(...)` и работают внутри того же линейного буфера.
+4. **Единый источник плоской памяти**: процесс имеет один общий `bytearray` (`FlatMemoryFabric` в загрузчике `elf_run.py`: `builtin_mem`, `builtin_malloc`, `builtin_free`, `builtin_realloc`). Локальные аллокаторы (например `TLSFHeap` в `libpy.so` / `libpy.a`) берут арену через `builtin_malloc(...)` и работают внутри того же линейного буфера.
 
 ---
 

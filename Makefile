@@ -3,8 +3,8 @@
 #   make                   -> builds pccir-tcc and astir-tcc (binary IR in ELF .pccir / .astir)
 #   make pccir-tcc         -> builds TCC_TARGET_PCCIR (PIR\x01 in .pccir)
 #   make astir-tcc         -> builds TCC_TARGET_ASTIR (AIR\x01 in .astir)
-#   make static            -> builds static self-hosted astir-tcc-static.elf (with libpy_c.a)
-#   make static-packed     -> builds standalone astir-tcc.pyz with py313-cpython-libpy headers & libpy_c.a
+#   make static            -> builds static self-hosted astir-tcc-static.elf (with libpy.a)
+#   make static-packed     -> builds standalone astir-tcc.pyz with py313-cpython-libpy headers & libpy.a
 #   make pyz               -> alias for static-packed
 #   make test              -> runs full test suite (ELF IR, ABI, self-host, pyz, cache, matrices)
 #   make clean             -> removes built binaries, bundles, and generated headers
@@ -46,16 +46,13 @@ astir-tcc: $(CORE_DEPS) astir-gen.c astir-link.c
 
 LIBPY_DIR ?= ../libpy_repo
 
-libpy.so: astir-tcc tools/build_libpy_so.py tools/py2o.py
-	$(PYTHON) tools/build_libpy_so.py $(LIBPY_DIR) $@ ./astir-tcc
+libpy.so: astir-tcc tools/gen_libpy.py
+	$(PYTHON) tools/gen_libpy.py $(LIBPY_DIR) $@ ./astir-tcc
 
-libpy_c.so: astir-tcc tools/gen_libpy_c.py
-	$(PYTHON) tools/gen_libpy_c.py $(LIBPY_DIR) $@ ./astir-tcc
+libpy.a: astir-tcc tools/gen_libpy.py
+	$(PYTHON) tools/gen_libpy.py $(LIBPY_DIR) $@ ./astir-tcc
 
-libpy_c.a: astir-tcc tools/gen_libpy_c.py
-	$(PYTHON) tools/gen_libpy_c.py $(LIBPY_DIR) $@ ./astir-tcc
-
-astir-tcc-static.elf: astir-tcc libpy_c.a $(CORE_DEPS) astir-gen.c astir-link.c
+astir-tcc-static.elf: astir-tcc libpy.a $(CORE_DEPS) astir-gen.c astir-link.c
 	./astir-tcc -O1 -Werror=implicit-function-declaration -static -nostdinc -I$(LIBPY_DIR)/libpy/include -Iinclude $(COMMON_DEFS) -DTCC_TARGET_ASTIR -DCONFIG_TCCDIR=\"/__pyz__\" tcc.c -o $@
 
 PYZ_COMPILER_ASSETS = \
@@ -65,9 +62,9 @@ PYZ_COMPILER_ASSETS = \
 	--add include/stdnoreturn.h=include/stdnoreturn.h \
 	--add include/tgmath.h=include/tgmath.h \
 	--add tools/py313_stdatomic.h=include/stdatomic.h \
-	--add libpy_c.a=libpy_c.a
+	--add libpy.a=libpy.a
 
-astir-tcc.pyz: astir-tcc-static.elf libpy_c.a tools/pack_pyz.py tools/elf_run.py tools/elf_ir.py tools/crt0.py tools/py313_stdatomic.h
+astir-tcc.pyz: astir-tcc-static.elf libpy.a tools/pack_pyz.py tools/elf_run.py tools/elf_ir.py tools/crt0.py tools/py313_stdatomic.h
 	$(PYTHON) tools/pack_pyz.py $< -o $@ --libpy $(LIBPY_DIR) $(PYZ_COMPILER_ASSETS)
 
 static: astir-tcc-static.elf
@@ -76,7 +73,7 @@ static-packed: astir-tcc.pyz
 
 pyz: static-packed
 
-test: pccir-tcc astir-tcc libpy_c.so libpy_c.a
+test: pccir-tcc astir-tcc libpy.so libpy.a
 	$(PYTHON) tools/test_elf_ir.py
 	$(PYTHON) tools/test_vt_unaligned.py
 	$(PYTHON) tools/test_abi_link.py
@@ -114,11 +111,11 @@ test: pccir-tcc astir-tcc libpy_c.so libpy_c.a
 test-tests2: pccir-tcc
 	$(PYTHON) tools/test_tests2.py
 
-test-tests2-astir: astir-tcc pccir-tcc libpy_c.so
+test-tests2-astir: astir-tcc pccir-tcc libpy.so
 	$(PYTHON) tools/test_tests2_astir.py
 
-test-self-host: astir-tcc libpy_c.so libpy_c.a
+test-self-host: astir-tcc libpy.so libpy.a
 	$(PYTHON) tools/test_astir_self_host.py --full
 
 clean:
-	rm -f pccir-tcc astir-tcc libpy.so libpy_c.so libpy_c.a astir-tcc-static.elf astir-tcc.pyz config.h tccdefs_.h
+	rm -f pccir-tcc astir-tcc libpy.so libpy.a astir-tcc-static.elf astir-tcc.pyz config.h tccdefs_.h
