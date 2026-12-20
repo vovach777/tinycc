@@ -338,7 +338,26 @@ int main(void) {
 }
 """, expected_rc=42)
 
-    print("ALL 14 TCC-IN-PYTHON & SELF-HOST DEFECT REGRESSION TESTS PASSED!")
+    # Test 15: Special IEEE-754 float/double literals (+inf, -inf, -0.0, f32 overflow)
+    run_both("d15_float_special_literals", """
+int main(void) {
+    double a = 1e309;
+    double b = -1e309;
+    float fa = 1e40f;
+    float fb = -1e40f;
+    double nz = -0.0;
+    float fnz = -0.0f;
+    unsigned long long dbits = *(unsigned long long *)&nz;
+    unsigned int fbits = *(unsigned int *)&fnz;
+    if (!(a > 1e300 && b < -1e300)) return 1;
+    if (!(fa > 1e30f && fb < -1e30f)) return 2;
+    if (!((dbits >> 63) == 1 && (dbits << 1) == 0)) return 3;
+    if (!((fbits >> 31) == 1 && (fbits << 1) == 0)) return 4;
+    return 42;
+}
+""", expected_rc=42)
+
+    print("ALL 15 TCC-IN-PYTHON & SELF-HOST DEFECT REGRESSION TESTS PASSED!")
 
 
 if __name__ == "__main__":

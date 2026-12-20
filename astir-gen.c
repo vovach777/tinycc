@@ -585,6 +585,29 @@ static void snapshot_memory_regs(int skip_r)
     }
 }
 
+static char *astir_fmt_float(double d)
+{
+    uint64_t bits = 0;
+    uint64_t exp, frac;
+    int sign;
+    char buf[64];
+    memcpy(&bits, &d, 8);
+    sign = (int)(bits >> 63);
+    exp = (bits >> 52) & 0x7ffULL;
+    frac = bits & 0xfffffffffffffULL;
+    if (exp == 0x7ffULL) {
+        if (frac != 0)
+            return astr_fmt("float('nan')");
+        return astr_fmt(sign ? "(-1e309)" : "1e309");
+    }
+    if (exp == 0 && frac == 0)
+        return astr_fmt(sign ? "(-0.0)" : "0.0");
+    snprintf(buf, sizeof(buf), "%.17g", d);
+    if (!strchr(buf, '.') && !strchr(buf, 'e') && !strchr(buf, 'E'))
+        snprintf(buf + strlen(buf), sizeof(buf) - strlen(buf), ".0");
+    return astr_fmt("%s", buf);
+}
+
 /* Format a TCC SValue directly as a symbolic expression (no register needed!) */
 static char *astir_wrap_expr(const char *ty, const char *e);
 
@@ -709,11 +732,11 @@ static char *sv_to_expr(SValue *sv, char *ty_out, int ty_sz)
             return astr_fmt("%s", sname);
         }
         if ((sv->type.t & VT_BTYPE) == VT_FLOAT)
-            return astr_fmt("f32(%.9g)", (double)sv->c.f);
+            return astir_fmt_float((double)sv->c.f);
         if ((sv->type.t & VT_BTYPE) == VT_LDOUBLE)
-            return astr_fmt("%.17g", (double)sv->c.ld);
+            return astir_fmt_float((double)sv->c.ld);
         if (astir_is_float_ty(ty))
-            return astr_fmt("%.17g", (double)sv->c.d);
+            return astir_fmt_float((double)sv->c.d);
         if (sv->type.t & VT_UNSIGNED) {
             int bt = sv->type.t & VT_BTYPE;
             if (bt == VT_BYTE)
@@ -805,12 +828,12 @@ static char *sv_to_expr(SValue *sv, char *ty_out, int ty_sz)
                         if (strcmp(ty, "f64") == 0 && off + 8 <= sec->data_offset) {
                             double d;
                             memcpy(&d, sec->data + off, 8);
-                            return astr_fmt("%.17g", d);
+                            return astir_fmt_float(d);
                         }
                         if (strcmp(ty, "f32") == 0 && off + 4 <= sec->data_offset) {
                             float f;
                             memcpy(&f, sec->data + off, 4);
-                            return astr_fmt("%.9g", (double)f);
+                            return astir_fmt_float((double)f);
                         }
                     }
                 }
