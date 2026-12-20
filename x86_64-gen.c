@@ -99,8 +99,13 @@ enum {
 #define PTR_SIZE 8
 
 /* long double size and alignment, in bytes */
+#ifdef TCC_USING_DOUBLE_FOR_LDOUBLE
+#define LDOUBLE_SIZE  8
+#define LDOUBLE_ALIGN 8
+#else
 #define LDOUBLE_SIZE  16
 #define LDOUBLE_ALIGN 16
+#endif
 /* maximum alignment (for aligned attribute support) */
 #define MAX_ALIGN     16
 

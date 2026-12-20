@@ -3660,6 +3660,21 @@ static void tcc_predefs(TCCState *s1, CString *cs, int is_asm)
       putdef(cs, "__leading_underscore");
     cstr_printf(cs, "#define __SIZEOF_POINTER__ %d\n", PTR_SIZE);
     cstr_printf(cs, "#define __SIZEOF_LONG__ %d\n", LONG_SIZE);
+#if defined(TCC_USING_DOUBLE_FOR_LDOUBLE) || LDOUBLE_SIZE == 8
+    cstr_printf(cs, "#define __SIZEOF_LONG_DOUBLE__ 8\n");
+    cstr_printf(cs, "#define __LDBL_MANT_DIG__ 53\n");
+    cstr_printf(cs, "#define __LDBL_DIG__ 15\n");
+    cstr_printf(cs, "#define __LDBL_EPSILON__ 2.2204460492503131e-16L\n");
+    cstr_printf(cs, "#define __LDBL_MIN_EXP__ (-1021)\n");
+    cstr_printf(cs, "#define __LDBL_MIN__ 2.2250738585072014e-308L\n");
+    cstr_printf(cs, "#define __LDBL_MIN_10_EXP__ (-307)\n");
+    cstr_printf(cs, "#define __LDBL_MAX_EXP__ 1024\n");
+    cstr_printf(cs, "#define __LDBL_MAX__ 1.7976931348623157e+308L\n");
+    cstr_printf(cs, "#define __LDBL_MAX_10_EXP__ 308\n");
+    cstr_printf(cs, "#define __LDBL_DECIMAL_DIG__ 17\n");
+#else
+    cstr_printf(cs, "#define __SIZEOF_LONG_DOUBLE__ %d\n", LDOUBLE_SIZE);
+#endif
     if (!is_asm) {
       putdef(cs, "__STDC__");
       cstr_printf(cs, "#define __STDC_HOSTED__ %d\n", s1->nostdlib ? 0 : 1);
