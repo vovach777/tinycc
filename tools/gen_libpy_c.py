@@ -470,6 +470,33 @@ void __cpyast_assert_fail(long file, int line, long expr) {
         : : "r"(file), "r"(line), "r"(expr)
     );
 }
+int access(long path, int mode) {
+    int r;
+    __asm__("%0 = _libpy_rt.libc.access(%1, %2)" : "=r"(r) : "r"(path), "r"(mode));
+    return r;
+}
+long readlink(long path, long buf, long bufsiz) {
+    long r;
+    __asm__(
+        "import os as _os\n"
+        "_ep = builtin_mem.find(b'\\x00', %1)\n"
+        "_ps = bytes(builtin_mem[%1:_ep]).decode('latin1')\n"
+        "try:\n"
+        "    _tgt = _os.readlink(_ps).encode('latin1')\n"
+        "    _n = min(len(_tgt), int(%3))\n"
+        "    builtin_mem[%2:%2+_n] = _tgt[:_n]\n"
+        "    %0 = _n\n"
+        "except OSError:\n"
+        "    %0 = -1"
+        : "=r"(r) : "r"(path), "r"(buf), "r"(bufsiz)
+    );
+    return r;
+}
+int sscanf(long src, long fmt, ...) {
+    int r;
+    __asm__("%0 = _libpy_rt.libc.sscanf(%1, %2, *_va)" : "=r"(r) : "r"(src), "r"(fmt));
+    return r;
+}
 int execvp(long file, long argv) {
     int r;
     __asm__(

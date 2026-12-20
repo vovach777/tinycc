@@ -269,7 +269,7 @@ static int astir_local_sym_ord(Section *stsec, int sym_idx)
     nsyms = (int)(stsec->data_offset / sizeof(ElfW(Sym)));
     if (sym_idx >= nsyms)
         return sym_idx;
-    syms = (ElfW(Sym) *)stsec->data;
+    syms = stsec->data_sym;
     for (i = 1; i <= sym_idx; i++) {
         if (ELFW(ST_BIND)(syms[i].st_info) == STB_LOCAL)
             ord++;
@@ -287,7 +287,7 @@ static const char *astir_sym_ident(Sym *sym, char *buf, int bufsz)
     if (sym->c > 0 && symtab_section && symtab_section->data &&
         symtab_section->link && symtab_section->link->data &&
         sym->c < (int)(symtab_section->data_offset / sizeof(ElfW(Sym)))) {
-        ElfW(Sym) *esym = &((ElfW(Sym) *)symtab_section->data)[sym->c];
+        ElfW(Sym) *esym = &symtab_section->data_sym[sym->c];
         raw = (const char *)symtab_section->link->data + esym->st_name;
         if (ELFW(ST_BIND)(esym->st_info) == STB_LOCAL) {
             char tmp[220];
@@ -564,6 +564,46 @@ static char *sv_to_expr(SValue *sv, char *ty_out, int ty_sz)
     if (ty_out)
         snprintf(ty_out, ty_sz, "%s", ty);
 
+    if ((sv->type.t & VT_BITFIELD) && (fr & VT_LVAL)) {
+        int bit_pos = BIT_POS(sv->type.t);
+        int bit_size = BIT_SIZE(sv->type.t);
+        int is_uns = (sv->type.t & VT_UNSIGNED) || ((sv->type.t & VT_BTYPE) == VT_BOOL);
+        int is_64 = ((sv->type.t & VT_BTYPE) == VT_LLONG) || (bit_pos + bit_size > 32);
+        SValue tmp = *sv;
+        char *raw, *res;
+        tmp.type.t &= ~VT_STRUCT_MASK;
+        raw = sv_to_expr(&tmp, ty_out, ty_sz);
+        if (is_64) {
+            if (ty_out) snprintf(ty_out, ty_sz, "%s", is_uns ? "u64" : "i64");
+            if (is_uns) {
+                if (bit_size >= 64)
+                    res = astr_fmt("u64(%s)", raw);
+                else
+                    res = astr_fmt("u64((u64(%s) >> %d) & %llu)", raw, bit_pos,
+                                   (unsigned long long)((1ULL << bit_size) - 1));
+            } else {
+                int shl = 64 - bit_pos - bit_size;
+                int shr = 64 - bit_size;
+                res = astr_fmt("i64(i64(u64(%s) << %d) >> %d)", raw, shl, shr);
+            }
+        } else {
+            if (ty_out) snprintf(ty_out, ty_sz, "%s", is_uns ? "u32" : "i32");
+            if (is_uns) {
+                if (bit_size >= 32)
+                    res = astr_fmt("u32(%s)", raw);
+                else
+                    res = astr_fmt("u32((u32(%s) >> %d) & %u)", raw, bit_pos,
+                                   (unsigned int)((1U << bit_size) - 1));
+            } else {
+                int shl = 32 - bit_pos - bit_size;
+                int shr = 32 - bit_size;
+                res = astr_fmt("i32(i32(u32(%s) << %d) >> %d)", raw, shl, shr);
+            }
+        }
+        tcc_free(raw);
+        return res;
+    }
+
     if (v < VT_CONST && !(fr & VT_LVAL)) {
         clear_reg_has_call(v);
         return astr_fmt("%s", get_reg_expr(v));
@@ -644,7 +684,7 @@ static char *sv_to_expr(SValue *sv, char *ty_out, int ty_sz)
         if (astir_is_float_ty(ty) && sv->sym->v >= SYM_FIRST_ANOM &&
             sv->sym->c > 0 && sv->sym->c < (int)(symtab_section->data_offset / sizeof(ElfW(Sym)))) {
             if (sv->sym->type.t & VT_STATIC) {
-                ElfW(Sym) *esym = &((ElfW(Sym) *)symtab_section->data)[sv->sym->c];
+                ElfW(Sym) *esym = &symtab_section->data_sym[sv->sym->c];
                 if (esym->st_shndx > 0 && esym->st_shndx < tcc_state->nb_sections) {
                     Section *sec = tcc_state->sections[esym->st_shndx];
                     unsigned long off = (unsigned long)(esym->st_value + sv->c.i);
@@ -3416,6 +3456,7 @@ static void astir_materialize_to_pycode(TCCState *s1)
                 /* Pass 1: whole-function scan for addr(local) (D13) */
                 func_nav = 0;
                 func_uses_va_buf = 0;
+                int func_has_va_param = (np_rec > 0 && strcmp(strtab[p_names[np_rec - 1]], "*_va") == 0);
                 {
                     int sp_scan = p;
                     while (sp_scan < end) {
@@ -3460,6 +3501,7 @@ static void astir_materialize_to_pycode(TCCState *s1)
                             (void)air_rd_uleb(air_sec->data, &sp_scan, end);
                         }
                     }
+                    if (!func_has_va_param) func_uses_va_buf = 0;
                 }
                 cur_av = func_av;
                 cur_nav = func_nav;
@@ -3987,7 +4029,7 @@ static void astir_materialize_to_pycode(TCCState *s1)
                 asb_printf(&py, "_astir_bss = builtin_malloc(%lu)\n", (unsigned long)bsec->data_offset);
             }
             if (stsec && stsec->data && stsec->link && stsec->link->data) {
-                ElfW(Sym) *syms = (ElfW(Sym) *)stsec->data;
+                ElfW(Sym) *syms = stsec->data_sym;
                 int nsyms = (int)(stsec->data_offset / sizeof(ElfW(Sym)));
                 const char *strs = (const char *)stsec->link->data;
                 int si;
@@ -4018,8 +4060,8 @@ static void astir_materialize_to_pycode(TCCState *s1)
                             continue;
                         Section *rsec = src_sec->reloc;
                         ElfW_Rel *rel, *rel_end;
-                        rel_end = (ElfW_Rel *)(rsec->data + rsec->data_offset);
-                        for (rel = (ElfW_Rel *)rsec->data; rel < rel_end; rel++) {
+                        rel_end = rsec->data_rel + sec_nrec(rsec, ElfW_Rel);
+                        for (rel = rsec->data_rel; rel < rel_end; rel++) {
                             int sym_idx = ELFW(R_SYM)(rel->r_info);
                             if (sym_idx <= 0 || sym_idx >= nsyms)
                                 continue;

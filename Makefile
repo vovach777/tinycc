@@ -75,6 +75,7 @@ test: pccir-tcc astir-tcc libpy_c.so libpy_c.a
 	$(PYTHON) tools/test_static_local_collision.py
 	$(PYTHON) tools/test_tcc_in_python_defects.py
 	$(PYTHON) tools/test_tcc_in_python.py
+	$(PYTHON) tools/test_astir_self_host.py
 	$(PYTHON) tools/align_matrix.py .
 	./tools/alu_matrix.sh .
 
@@ -83,6 +84,9 @@ test-tests2: pccir-tcc
 
 test-tests2-astir: astir-tcc pccir-tcc libpy_c.so
 	$(PYTHON) tools/test_tests2_astir.py
+
+test-self-host: astir-tcc libpy_c.so libpy_c.a
+	$(PYTHON) tools/test_astir_self_host.py --full
 
 clean:
 	rm -f pccir-tcc astir-tcc libpy.so libpy_c.so libpy_c.a config.h tccdefs_.h

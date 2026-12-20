@@ -181,7 +181,45 @@ int main(void) {
 }
 """, expected_rc=42)
 
-    print("ALL 7 TCC-IN-PYTHON DEFECT REGRESSION TESTS PASSED!")
+    # Defect 8: Non-variadic function with local variable containing "_va_buf"
+    run_both("d8_va_buf_false_positive", """
+static int helper(int x) {
+    int func_uses_va_buf = x + 10;
+    return func_uses_va_buf;
+}
+int main(void) {
+    return helper(32);
+}
+""", expected_rc=42)
+
+    # Defect 9: Bitfield in boolean condition / logical && (sv_to_expr VT_BITFIELD)
+    run_both("d9_bitfield_in_cond", """
+struct Attr {
+    unsigned short aligned : 5;
+    unsigned short packed : 1;
+    unsigned short addrtaken : 1;
+};
+struct Node {
+    int id;
+    struct Attr a;
+};
+static int check(struct Node *n) {
+    int r = 0;
+    if (n && n->a.aligned) {
+        r = 1 << (n->a.aligned - 1);
+    } else {
+        r = 42;
+    }
+    return r;
+}
+int main(void) {
+    struct Node n1 = { 1, { 0, 0, 1 } }; /* aligned==0, addrtaken==1 */
+    struct Node n2 = { 2, { 4, 0, 1 } }; /* aligned==4 -> 1<<3 == 8 */
+    return (check(&n1) == 42 && check(&n2) == 8) ? 42 : 1;
+}
+""", expected_rc=42)
+
+    print("ALL 9 TCC-IN-PYTHON & SELF-HOST DEFECT REGRESSION TESTS PASSED!")
 
 
 if __name__ == "__main__":
