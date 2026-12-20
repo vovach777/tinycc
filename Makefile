@@ -1,10 +1,12 @@
 # Self-contained Makefile for TinyCC ast2ast branch (no ./configure required)
 # Targets:
-#   make              -> builds pccir-tcc and astir-tcc (binary IR in ELF .pccir / .astir)
-#   make pccir-tcc    -> builds TCC_TARGET_PCCIR (PIR\x01 in .pccir)
-#   make astir-tcc    -> builds TCC_TARGET_ASTIR (AIR\x01 in .astir)
-#   make test         -> runs separate-compilation (-c + link) ELF tests
-#   make clean        -> removes built binaries and generated headers
+#   make                   -> builds pccir-tcc and astir-tcc (binary IR in ELF .pccir / .astir)
+#   make pccir-tcc         -> builds TCC_TARGET_PCCIR (PIR\x01 in .pccir)
+#   make astir-tcc         -> builds TCC_TARGET_ASTIR (AIR\x01 in .astir)
+#   make static            -> builds static self-hosted astir-tcc-static.elf (with libpy_c.a)
+#   make pyz               -> builds standalone pure-Python astir-tcc.pyz bundle (from static ELF)
+#   make test              -> runs full test suite (ELF IR, ABI, self-host, pyz, cache, matrices)
+#   make clean             -> removes built binaries, bundles, and generated headers
 
 CC      ?= gcc
 PYTHON  ?= python3
@@ -16,7 +18,7 @@ COMMON_DEFS = -I. -DONE_SOURCE=1 -DCONFIG_TCC_STATIC \
 
 CORE_DEPS = tcc.c libtcc.c tccpp.c tccgen.c tccelf.c tcc.h libtcc.h tcctok.h elf.h ir_bin.h config.h tccdefs_.h
 
-.PHONY: all clean test prep
+.PHONY: all clean test prep static pyz
 
 all: pccir-tcc astir-tcc
 
@@ -48,6 +50,16 @@ libpy_c.so: astir-tcc tools/gen_libpy_c.py
 libpy_c.a: astir-tcc tools/gen_libpy_c.py
 	$(PYTHON) tools/gen_libpy_c.py $(LIBPY_DIR) $@ ./astir-tcc
 
+astir-tcc-static.elf: astir-tcc libpy_c.a $(CORE_DEPS) astir-gen.c astir-link.c
+	./astir-tcc -static -nostdinc -I$(LIBPY_DIR)/libpy/include -Iinclude -I. $(COMMON_DEFS) -DTCC_TARGET_ASTIR tcc.c -o $@
+
+astir-tcc.pyz: astir-tcc-static.elf tools/pack_pyz.py tools/elf_run.py tools/elf_ir.py tools/crt0.py
+	$(PYTHON) tools/pack_pyz.py $< -o $@ --libpy $(LIBPY_DIR)
+
+static: astir-tcc-static.elf
+
+pyz: astir-tcc.pyz
+
 test: pccir-tcc astir-tcc libpy_c.so libpy_c.a
 	$(PYTHON) tools/test_elf_ir.py
 	$(PYTHON) tools/test_vt_unaligned.py
@@ -77,6 +89,7 @@ test: pccir-tcc astir-tcc libpy_c.so libpy_c.a
 	$(PYTHON) tools/test_tcc_in_python.py
 	$(PYTHON) tools/test_astir_self_host.py
 	$(PYTHON) tools/test_pack_pyz.py
+	$(PYTHON) tools/test_elf_run_cache.py
 	$(PYTHON) tools/align_matrix.py .
 	./tools/alu_matrix.sh .
 
@@ -90,4 +103,4 @@ test-self-host: astir-tcc libpy_c.so libpy_c.a
 	$(PYTHON) tools/test_astir_self_host.py --full
 
 clean:
-	rm -f pccir-tcc astir-tcc libpy.so libpy_c.so libpy_c.a config.h tccdefs_.h
+	rm -f pccir-tcc astir-tcc libpy.so libpy_c.so libpy_c.a astir-tcc-static.elf astir-tcc.pyz config.h tccdefs_.h

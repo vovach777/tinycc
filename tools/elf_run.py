@@ -1,12 +1,19 @@
-import math
 #!/usr/bin/env python3
 """Pure-Python ELF64 dynamic loader & runner backed by the single process-wide
-LibPy FlatMemory and crt0.py intrinsics, with dlopen/dlsym/dlclose."""
+LibPy FlatMemory and crt0.py intrinsics, with dlopen/dlsym/dlclose and
+on-disk marshal bytecode caching for .pycode sections."""
 
+import hashlib
+import importlib.util
 import inspect
+import marshal
+import math
 import os
 import struct
 import sys
+import tempfile
+import time
+import types
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 sys.setrecursionlimit(max(sys.getrecursionlimit(), 100000))
@@ -17,6 +24,89 @@ from elf_ir import read_elf64_sections, read_elf64_stack_size
 DT_NULL = 0
 DT_NEEDED = 1
 FAST_STACK_BYTES = 16384
+
+_PYC_CACHE_MAGIC = b"ELFPYC01"
+_TRUTHY = ("1", "true", "yes", "on")
+
+
+def _env_truthy(var: str) -> bool:
+    return os.environ.get(var, "").strip().lower() in _TRUTHY
+
+
+def _get_cache_dir() -> str:
+    custom = os.environ.get("ELF_RUN_CACHE_DIR", "").strip()
+    if custom:
+        return custom
+    xdg = os.environ.get("XDG_CACHE_HOME", "").strip()
+    if xdg:
+        return os.path.join(xdg, "tcc_elf_run")
+    home = os.environ.get("HOME", "").strip()
+    if home:
+        return os.path.join(home, ".cache", "tcc_elf_run")
+    uid = str(os.getuid()) if hasattr(os, "getuid") else "user"
+    return os.path.join(tempfile.gettempdir(), f"tcc_elf_run_{uid}")
+
+
+def load_or_compile_pycode(pycode: bytes, name: str) -> Tuple[types.CodeType, str, float]:
+    """Load compiled CodeType for a .pycode section from marshal cache or compile it.
+
+    Cache key includes CPython bytecode MAGIC_NUMBER, sys.flags.optimize, module
+    filename (for traceback/co_filename fidelity), and raw .pycode bytes.
+    Respects ELF_RUN_NO_CACHE=1 (bypass read/write) and sys.dont_write_bytecode
+    / PYTHONDONTWRITEBYTECODE (skip write).
+    """
+    t0 = time.perf_counter()
+    if _env_truthy("ELF_RUN_NO_CACHE"):
+        code_obj = crt0.compile_c_py(pycode.decode("utf-8"), name)
+        return code_obj, "OFF", (time.perf_counter() - t0) * 1000.0
+
+    py_magic = importlib.util.MAGIC_NUMBER
+    name_bytes = name.encode("utf-8", "surrogatepass")
+    h = hashlib.sha256()
+    h.update(_PYC_CACHE_MAGIC)
+    h.update(py_magic)
+    h.update(struct.pack("<II", sys.flags.optimize, len(name_bytes)))
+    h.update(name_bytes)
+    h.update(pycode)
+    digest = h.digest()
+    header = _PYC_CACHE_MAGIC + py_magic + struct.pack("<I", len(pycode)) + digest
+    hdr_len = len(header)
+
+    cache_dir = _get_cache_dir()
+    cache_path = os.path.join(cache_dir, f"{digest.hex()[:32]}.pyc")
+
+    try:
+        with open(cache_path, "rb") as f:
+            blob = f.read()
+        if len(blob) > hdr_len and blob[:hdr_len] == header:
+            code_obj = marshal.loads(blob[hdr_len:])
+            if isinstance(code_obj, types.CodeType):
+                return code_obj, "HIT", (time.perf_counter() - t0) * 1000.0
+    except (OSError, ValueError, EOFError, TypeError):
+        pass
+
+    code_obj = crt0.compile_c_py(pycode.decode("utf-8"), name)
+    status = "MISS"
+
+    if sys.dont_write_bytecode:
+        status = "MISS(nowrite)"
+    else:
+        tmp_path = f"{cache_path}.{os.getpid()}.tmp"
+        try:
+            os.makedirs(cache_dir, exist_ok=True)
+            payload = header + marshal.dumps(code_obj)
+            with open(tmp_path, "wb") as f:
+                f.write(payload)
+            os.replace(tmp_path, cache_path)
+        except (OSError, ValueError, TypeError):
+            status = "MISS(nowrite)"
+            try:
+                if os.path.exists(tmp_path):
+                    os.unlink(tmp_path)
+            except OSError:
+                pass
+
+    return code_obj, status, (time.perf_counter() - t0) * 1000.0
 
 
 def read_dt_needed(secs: Dict[str, bytes]) -> List[str]:
@@ -56,6 +146,7 @@ class ElfLoader:
         # handle -> (realpath, mod_exports, fini_fn, refcnt, mod_ns)
         self.handles: Dict[int, Tuple[str, Dict[str, Any], Optional[Callable[[], Any]], int, Dict[str, Any]]] = {}
         self.load_order: List[int] = []
+        self.load_stats: List[Dict[str, Any]] = []
         self.next_handle = 1
         self.last_error: Optional[str] = None
 
@@ -230,6 +321,7 @@ class ElfLoader:
             self.handles[h] = (r, mex, fini, cnt + 1, mns)
             return h
 
+        t_total0 = time.perf_counter()
         secs = read_elf64_sections(raw)
 
         # 1. Recursively load DT_NEEDED dependencies first
@@ -251,8 +343,27 @@ class ElfLoader:
         mod_ns: Dict[str, Any] = dict(self.ns)
         mod_ns["_STACK_SIZE"] = stack_sz
         before_keys = set(mod_ns.keys())
-        code_obj = crt0.compile_c_py(pycode.decode("utf-8"), name)
+        code_obj, cache_status, load_ms = load_or_compile_pycode(pycode, name)
+        t_exec0 = time.perf_counter()
         exec(code_obj, mod_ns)
+        exec_ms = (time.perf_counter() - t_exec0) * 1000.0
+        total_ms = (time.perf_counter() - t_total0) * 1000.0
+
+        stat_rec = {
+            "name": name,
+            "cache": cache_status,
+            "pycode_bytes": len(pycode),
+            "load_ms": load_ms,
+            "exec_ms": exec_ms,
+            "total_ms": total_ms,
+        }
+        self.load_stats.append(stat_rec)
+        if _env_truthy("ELF_RUN_STATS"):
+            sys.stderr.write(
+                f"[elf_run] {os.path.basename(name)}: cache={cache_status} "
+                f"pycode={len(pycode)}B load={load_ms:.2f}ms "
+                f"exec={exec_ms:.2f}ms total={total_ms:.2f}ms\n"
+            )
 
         # Run optional module constructor
         init_fn = mod_ns.get("__elf_init__")
