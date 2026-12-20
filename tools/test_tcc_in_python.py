@@ -130,7 +130,7 @@ def main():
         tcc_py_o = tmp / "tcc_py.o"
         tcc_py_elf = tmp / "tcc_py.elf"
         run_cmd([
-            str(ASTIR), "-O1", "-c", "-nostdinc",
+            str(ASTIR), "-O1", "-Werror=implicit-function-declaration", "-c", "-nostdinc",
             f"-I{cfg_dir}", f"-I{port_dir}",
             f"-I{ROOT / 'include'}", f"-I{LIBPY_ROOT / 'libpy' / 'include'}",
             str(port_dir / "tcc.c"), "-o", str(tcc_py_o),

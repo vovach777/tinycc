@@ -25,6 +25,7 @@ ENV = dict(os.environ, LIBPY_ROOT=str(LIBPY_ROOT), PYTHONPATH=f"{LIBPY_ROOT}:{RO
 
 SELF_CFLAGS = [
     "-c",
+    "-Werror=implicit-function-declaration",
     "-nostdinc",
     f"-I{ROOT}",
     f"-I{ROOT / 'include'}",

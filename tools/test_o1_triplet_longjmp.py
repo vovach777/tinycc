@@ -101,7 +101,7 @@ def check_ldouble_headers(tmp: Path):
         "int main(void) { return sizeof(long double) == 8 ? 0 : 1; }\n"
     )
     elf = tmp / "ldbl_astir.elf"
-    run([str(ASTIR), "-O1", "-nostdinc", f"-I{ROOT / 'include'}", f"-I{LIBPY_INC}", str(src), "-o", str(elf)], cwd=ROOT)
+    run([str(ASTIR), "-O1", "-Werror=implicit-function-declaration", "-nostdinc", f"-I{ROOT / 'include'}", f"-I{LIBPY_INC}", str(src), "-o", str(elf)], cwd=ROOT)
     rr = run([sys.executable, str(ELF_RUN), str(elf)], cwd=ROOT)
     assert rr.returncode == 0
     # Verify pccir-tcc host also defines __SIZEOF_LONG_DOUBLE__ == 8 and <float.h> LDBL_* == double
@@ -114,7 +114,7 @@ def check_longjmp_compile_errors(tmp: Path):
     # Build a self-hosted astir-tcc (-O1) and verify all error paths return cleanly without Traceback
     s1_elf = tmp / "astir_self.elf"
     run([
-        str(ASTIR), "-O1", "-static", "-nostdinc",
+        str(ASTIR), "-O1", "-Werror=implicit-function-declaration", "-static", "-nostdinc",
         f"-I{LIBPY_INC}", f"-I{ROOT / 'include'}", f"-I{ROOT}",
         "-DTCC_TARGET_ASTIR", str(ROOT / "tcc.c"), "-o", str(s1_elf),
     ], cwd=ROOT)
@@ -187,6 +187,24 @@ def main():
         check_flag_matrix(tmp)
         check_ldouble_headers(tmp)
         check_longjmp_compile_errors(tmp)
+        # Test 5: pccir-tcc compiles tcc.c with -Werror=implicit-function-declaration;
+        # default astir-tcc still warns (does not error) on user code implicit declarations.
+        r_pcc = run([
+            str(ROOT / "pccir-tcc"), "-Werror=implicit-function-declaration", "-nostdinc",
+            f"-I{LIBPY_INC}", f"-I{ROOT / 'include'}", f"-I{ROOT}",
+            "-DTCC_TARGET_ASTIR", "-c", str(ROOT / "tcc.c"), "-o", str(tmp / "pcc_tcc.o"),
+        ], cwd=ROOT)
+        assert "implicit declaration" not in r_pcc.stderr, r_pcc.stderr
+        imp_c = tmp / "imp_user.c"
+        imp_c.write_text("int main(void) { return undeclared_fn(); }\n")
+        r_warn = run([str(ASTIR), "-c", str(imp_c), "-o", str(tmp / "imp_user.o")], cwd=tmp)
+        assert "implicit declaration of function 'undeclared_fn'" in r_warn.stderr, r_warn.stderr
+        r_err = run(
+            [str(ASTIR), "-Werror=implicit-function-declaration", "-c", str(imp_c), "-o", str(tmp / "imp_err.o")],
+            cwd=tmp, check=False,
+        )
+        assert r_err.returncode != 0 and "error: implicit declaration" in r_err.stderr, r_err.stderr
+        print("PASS Test 5: zero implicit declarations (astir-tcc & pccir-tcc), default user warn preserved")
 
 
 if __name__ == "__main__":

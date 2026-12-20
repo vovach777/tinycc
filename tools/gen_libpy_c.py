@@ -477,19 +477,7 @@ int access(long path, int mode) {
 }
 long readlink(long path, long buf, long bufsiz) {
     long r;
-    __asm__(
-        "import os as _os\n"
-        "_ep = builtin_mem.find(b'\\x00', %1)\n"
-        "_ps = bytes(builtin_mem[%1:_ep]).decode('latin1')\n"
-        "try:\n"
-        "    _tgt = _os.readlink(_ps).encode('latin1')\n"
-        "    _n = min(len(_tgt), int(%3))\n"
-        "    builtin_mem[%2:%2+_n] = _tgt[:_n]\n"
-        "    %0 = _n\n"
-        "except OSError:\n"
-        "    %0 = -1"
-        : "=r"(r) : "r"(path), "r"(buf), "r"(bufsiz)
-    );
+    __asm__("%0 = _libpy_rt.libc.readlink(%1, %2, %3)" : "=r"(r) : "r"(path), "r"(buf), "r"(bufsiz));
     return r;
 }
 int sscanf(long src, long fmt, ...) {
@@ -499,21 +487,7 @@ int sscanf(long src, long fmt, ...) {
 }
 int execvp(long file, long argv) {
     int r;
-    __asm__(
-        "import os as _os\n"
-        "_ef = builtin_mem.find(b'\\x00', %1)\n"
-        "_fn = bytes(builtin_mem[%1:_ef]).decode('latin1')\n"
-        "_args = []; _p = %2\n"
-        "while True:\n"
-        "    _ap = ld_ptr(_p)\n"
-        "    if not _ap: break\n"
-        "    _ea = builtin_mem.find(b'\\x00', _ap)\n"
-        "    _args.append(bytes(builtin_mem[_ap:_ea]).decode('latin1'))\n"
-        "    _p += 8\n"
-        "_os.execvp(_fn, _args)\n"
-        "%0 = -1"
-        : "=r"(r) : "r"(file), "r"(argv)
-    );
+    __asm__("%0 = _libpy_rt.libc.execvp(%1, %2)" : "=r"(r) : "r"(file), "r"(argv));
     return r;
 }
 unsigned long long __fixunsdfdi(double x) {

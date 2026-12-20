@@ -87,7 +87,7 @@ def main():
         run([
             str(ASTIR), "-static", "-nostdinc",
             f"-I{LIBPY_INC}", f"-I{ROOT / 'include'}", f"-I{ROOT}",
-            "-O1", "-DTCC_TARGET_ASTIR", '-DCONFIG_TCCDIR="/__pyz__"',
+            "-O1", "-Werror=implicit-function-declaration", "-DTCC_TARGET_ASTIR", '-DCONFIG_TCCDIR="/__pyz__"',
             "-o", str(tcc_elf), str(ROOT / "tcc.c"),
         ], cwd=ROOT)
         tcc_pyz = tmp / "astir-tcc.pyz"
