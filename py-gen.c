@@ -26,6 +26,7 @@
  *        $<hex16> is a symbol address (+ addend) put by relocation R_PY_HEX64
  *    st.<T> [<base>], <src>
  *    <op>.<W> rD, a, b             W = 32|64 (int) or f32|f64; a, b: rN | #imm
+ *    neg.<F> rD, rS                F = f32|f64: IEEE negate (a sign flip)
  *    cvt.<S>.<T> rD, rS
  *    ret[.<T> rS]
  *    jmp @<rel>                    rel: signed 32-bit hex distance from the field to the target
@@ -36,6 +37,9 @@
  *    copy rD, rS, #size            struct copy (memmove)
  *    ld/st through a register end with `, a<N>` (aligned by type) or `, u<N>`
  *    (poisoned, known alignment N)
+ *
+ *  A call of LibPy's setjmp is setjmp itself (pymat: a resume point of the
+ *  function's state machine); longjmp is a C function of LibPy.
  *
  *  <T> = i8 u8 i16 u16 i32 u32 i64 u64 f32 f64.  Register values are not
  *  normalized to their width: pymat normalizes where the width is observed
@@ -275,6 +279,11 @@ ST_FUNC void load(int r, SValue *sv)
             py_emit_ref(head, fr, fc, sv->sym, "");
         } else if ((ft & VT_BTYPE) == VT_FLOAT) {
             py_emit("mov.f32 r%d, #f:%08x", r, (unsigned)sv->c.i);
+        } else if ((ft & VT_BTYPE) == VT_LDOUBLE) {
+            /* long double == double here, but tccgen keeps the constant in c.ld */
+            union { double d; unsigned long long u; } x;
+            x.d = (double)sv->c.ld;
+            py_emit("mov.f64 r%d, #f:%016llx", r, x.u);
         } else if (is_float(ft)) {
             py_emit("mov.f64 r%d, #f:%016llx", r, (unsigned long long)sv->c.i);
         } else {
@@ -417,6 +426,17 @@ ST_FUNC void gen_opf(int op)
     const char *w = (ft & VT_BTYPE) == VT_FLOAT ? "f32" : "f64";
     const char *name;
 
+    if (op == TOK_NEG) {        /* IEEE negate: a sign flip, not 0 - x */
+        ft = vtop->type.t;
+        w = (ft & VT_BTYPE) == VT_FLOAT ? "f32" : "f64";
+        a = gv(RC_FLOAT);
+        vtop--;
+        d = get_reg(RC_FLOAT);
+        vtop++;
+        py_emit("neg.%s r%d, r%d", w, d, a);
+        vtop->r = d;
+        return;
+    }
     switch (op) {
     case '+': name = "add"; break;
     case '-': name = "sub"; break;

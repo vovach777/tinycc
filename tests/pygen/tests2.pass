@@ -1,4 +1,4 @@
-# tests2 that pass through pygen (stage 5 gate, tests/pygen/tests2.py --gate)
+# tests2 that pass through pygen (stages 5-6 gate, tests/pygen/tests2.py --gate)
 00_assignment
 01_comment
 02_printf
@@ -21,6 +21,9 @@
 19_pointer_arithmetic
 20_pointer_comparison
 21_char_array
+22_floating_point
+23_type_coercion
+24_math_library
 25_quicksort
 26_character_constants
 27_sizeof
@@ -44,6 +47,7 @@
 46_grep
 47_switch_return
 48_nested_break
+49_bracket_evaluation
 50_logical_second_arg
 51_static
 52_unnamed_enum
@@ -52,8 +56,10 @@
 61_integers
 64_macro_nesting
 67_macro_concat
+70_floating_point_literals
 71_macro_empty_arg
 72_long_long_constant
+73_arm64
 75_array_in_struct_init
 76_dollars_in_identifiers
 77_push_pop_macro
@@ -73,14 +79,23 @@
 95_bitfields
 97_utf8_string_literal
 100_c99array-decls
+101_cleanup
 102_alignas
 103_implicit_memmove
 105_local_extern
+107_stack_safe
+109_float_struct_calling
+110_average
+111_conversion
 118_switch
+121_struct_return
 129_scopes
 130_large_argument
 131_return_struct_in_reg
+133_old_func
+134_double_to_signed
 135_func_arg_struct_compare
+137_funcall_struct_args
 142_int_conversion
 143_void_expr
 149_parameter_qualifier_errors
@@ -89,6 +104,7 @@
 152_designator_chain
 153_large_struct_args
 161_typedef_align
+162_vt_unaligned
 162_packed_scalar_typedef
 163_packed_scalar_typedef_gcc
 164_escape_hex

@@ -13,6 +13,7 @@ in later stages; unsupported IR is rejected with the stage number.
 """
 
 import ast
+import bisect
 import copy
 import os
 import struct
@@ -223,6 +224,26 @@ def const(v):
     return ast.Constant(v)
 
 
+def f32(x):
+    """x rounded to binary32 (round to nearest even; out of range gives inf)."""
+    return struct.unpack("<f", struct.pack("<f", x))[0] if abs(x) < 3.4e38 or x != x \
+        else __import__("array").array("f", [x])[0]
+
+
+def float_node(f):
+    if f != f:                          # a NaN keeps its sign and payload
+        return ast.Call(name("_fbits"), [const(struct.unpack("<Q", struct.pack("<d", f))[0])], [])
+    return const(f)
+
+
+def float_const(bits):
+    """#f:<hex> of the IR: 8 digits binary32, 16 digits binary64 (exact values)."""
+    b = int(bits, 16)
+    f = struct.unpack("<f", b.to_bytes(4, "little"))[0] if len(bits) == 8 else \
+        struct.unpack("<d", b.to_bytes(8, "little"))[0]
+    return Val(float_node(f), None, frozenset())
+
+
 def name(n, store=False):
     return ast.Name(n, ast.Store() if store else ast.Load())
 
@@ -252,6 +273,8 @@ def norm_node(node, ty):
 def as_type(v, ty):
     """Use value v where a normalized ty is needed."""
     if ty in FLOAT_TYPES:
+        if v.norm == "f32r":            # an f32 operation computed in double: round it
+            return ast.Call(name("_f32"), [v.node], [])
         return v.node
     if v.norm == ty or v.norm == "bool":     # compare results are 0/1
         return v.node
@@ -377,7 +400,7 @@ class FuncGen(Align):
                 return Val(name(v), self.var_norm.get(v), frozenset([v]))
             return v
         if a.startswith("#f:"):
-            unsupported("float constants", 6)
+            return float_const(a[3:])
         if a.startswith("#"):
             n = int(a[1:])
             return Val(const(n), None, frozenset())
@@ -397,6 +420,8 @@ class FuncGen(Align):
         if isinstance(self.regs.get(r), Val):
             del self.regs[r]            # overwritten: its old value is dead or being emitted
         self.flush_reads(var)
+        if v.norm == "f32r" and not self.opts.fast_float:
+            v = Val(as_type(v, "f32"), "f32", v.reads)
         self.stmts.append(ast.Assign([name(var, True)], v.node))
         self.var_norm[var] = v.norm
         self.regs[r] = var
@@ -435,11 +460,12 @@ class FuncGen(Align):
                 ins.target = by_addr.get(t, bisect.bisect_left(addrs, t))
                 leaders.add(ins.target)
                 leaders.add(i + 1)
-            elif ins.op == "ret":
-                leaders.add(i + 1)
+            elif ins.op == "ret" or i in self.sj_sites:
+                leaders.add(i + 1)          # a setjmp call: its return is a resume point
             elif ins.op in (".switch", ".swdisp", ".endswitch"):
                 leaders.add(i)
         starts = sorted(x for x in leaders if x < len(body))
+        self.leader_set = set(starts)
         self.blocks = []
         self.block_of = {}
         for k, st in enumerate(starts):
@@ -814,6 +840,7 @@ class FuncGen(Align):
             work += self.blocks[k].succ
         states = sorted(reach)
         index = {k: i for i, k in enumerate(states)}
+        self.sj_index = index
         go = lambda k: [ast.Assign([name("_st", True)], const(index[k])), ast.Continue()]
         bodies = []
         for k in states:
@@ -838,8 +865,116 @@ class FuncGen(Align):
             mid = (lo + hi) // 2
             return [ast.If(ast.Compare(name("_st"), [ast.Lt()], [const(mid)]),
                            tree(lo, mid), tree(mid, hi))]
-        return [ast.Assign([name("_st", True)], const(0)),
-                ast.While(const(True), tree(0, len(bodies)), [])]
+        if not self.sj_sites:
+            return [ast.Assign([name("_st", True)], const(0)),
+                    ast.While(const(True), tree(0, len(bodies)), [])]
+        return self.setjmp_frame(tree(0, len(bodies)), index)
+
+    # ------------------------------------------------------------ setjmp / longjmp
+
+    def setjmp_frame(self, disp, index):
+        """A function with setjmp (ISO C 7.13): the state machine runs in a try; a
+        longjmp to one of this activation's setjmp is a LongJmp exception that sets the
+        state to the block after that setjmp, the stack pointer to the one saved there and
+        the setjmp's value to the longjmp's.  Locals keep their values at the longjmp (the
+        Python frame is the same), registers do not need to: none but the setjmp's value is
+        live there (check_setjmp).  The activation stays registered while the function
+        runs, so a longjmp into a function that has returned traps (LibPy cabi.longjmp)."""
+        h = ast.parse(
+            "_sja = _c.sj_enter()\n"
+            "try:\n"
+            "    _st = 0\n"
+            "    while True:\n"
+            "        try:\n"
+            "            pass\n"
+            "        except _c.LongJmp as _lj:\n"
+            "            _st, _sp, _sjv = _c.sj_catch(_lj, _sja)\n"
+            "finally:\n"
+            "    _c.sj_leave(_sja)\n").body
+        inner = h[1].body[1].body[0]
+        inner.body = disp
+        regs = {}
+        for i in sorted(self.sj_sites):
+            regs.setdefault(self.f.body[i].args[0], []).append(index[self.block_of[i + 1]])
+        handler = inner.handlers[0].body
+        if len(regs) == 1:
+            handler.append(ast.Assign([name(f"_{next(iter(regs))}", True)], name("_sjv")))
+        else:
+            for r, sts in regs.items():
+                handler.append(ast.If(ast.Compare(name("_st"), [ast.In()],
+                                                  [ast.Tuple([const(x) for x in sts], ast.Load())]),
+                                      [ast.Assign([name(f"_{r}", True)], name("_sjv"))], []))
+        self.sj_index = index
+        self.prog.need_cabi = True
+        return h
+
+    def gen_setjmp(self, i, ins):
+        """setjmp(env) itself: save (activation, resume state, stack pointer) in env; 0."""
+        env = self.call_args.pop(0)
+        self.call_args = {}
+        st = self.sj_index[self.block_of[i + 1]]
+        self.flush_reads("mem")
+        self.stmts.append(ast.Expr(ast.Call(ast.Attribute(name("_c"), "sj_save", ast.Load()),
+                                            [env, name("_sja"), const(st), name("_sp")], [])))
+        r = ins.args[0]
+        self.stmts.append(ast.Assign([name(f"_{r}", True)], const(0)))
+        self.var_norm[f"_{r}"] = "i32"
+        self.regs[r] = f"_{r}"
+
+    def check_setjmp(self, i):
+        """ISO C 7.13.1.1: setjmp may only be a whole expression statement, or the
+        controlling expression of if/switch/while/do/for, alone, under `!`, or compared
+        with an integer constant.  Anything else is UB and a compile error here: values
+        computed before the setjmp would be live across it, or its value would be stored,
+        computed with or passed on."""
+        body = self.f.body
+        ins = body[i]
+        where = f"{self.where(ins.line)}: setjmp"
+        k = self.block_of.get(i + 1)
+        live = (self.blocks[k].live_in if k is not None else set()) - {ins.args[0]}
+        if live:
+            raise PymatError(f"{where} inside an expression ({self.f.name}): ISO C 7.13.1.1 "
+                             f"allows it only as a whole controlling expression or statement "
+                             f"(UB)")
+        # follow the value: copies, compares with a constant, branches
+        work, seen = [(i + 1, frozenset([ins.args[0]]), frozenset())], set()
+        while work:
+            j, val, flag = work.pop()
+            if (j, val, flag) in seen or j >= len(body):
+                continue
+            seen.add((j, val, flag))
+            while val or flag:
+                x = body[j]
+                srcs = self.src_operands(x)
+                d = self.dst(x)
+                used = [r for r in srcs if r in val or r in flag]
+                nval, nflag = set(val), set(flag)
+                if d:
+                    nval.discard(d)
+                    nflag.discard(d)
+                if used:
+                    other = [a for a in x.args[1:] if a not in used]
+                    if x.op == "mov" and len(srcs) == 1 and srcs[0] in val:
+                        nval.add(d)
+                    elif x.op in CMP_OPS and x.ty not in FLOAT_TYPES and len(used) == 1 \
+                            and other and other[0].startswith("#") and not other[0].startswith("#f"):
+                        nflag.add(d)
+                    elif x.op in ("bz", "bnz"):
+                        pass
+                    else:
+                        raise PymatError(
+                            f"{where} whose value is used by `{x.text.strip()}` "
+                            f"({self.f.name}): ISO C 7.13.1.1 allows its value only as a "
+                            f"controlling expression, alone, under `!` or compared with an "
+                            f"integer constant (UB)")
+                val, flag = frozenset(nval), frozenset(nflag)
+                if x.op in ("jmp", "bz", "bnz", "ret") or j + 1 in self.leader_set:
+                    blk = self.blocks[self.block_of[j]]
+                    for t in blk.succ:
+                        if t is not None:
+                            work.append((self.blocks[t].start, val, flag))
+                    break
+                j += 1
 
     def emit_loop(self, h, outer):
         if h in self.versioned and h not in self.ver_mode:
@@ -928,9 +1063,14 @@ class FuncGen(Align):
 
     def gen(self):
         f = self.f
-        heavy = any(ins.op == ".goto" for ins in f.body)
+        self.sj_sites = {i for i, ins in enumerate(f.body) if ins.op == "call"
+                         and ins.args[1].startswith("$")
+                         and self.prog.cabi.get(int(ins.args[1][1:], 16)) in SETJMP}
+        heavy = any(ins.op == ".goto" for ins in f.body) or bool(self.sj_sites)
         self.build_cfg()
         self.liveness()
+        for i in sorted(self.sj_sites):
+            self.check_setjmp(i)
         if not heavy:
             self.find_loops()
         self.switches = {}
@@ -967,9 +1107,20 @@ class FuncGen(Align):
         # frame objects whose address is taken live in memory
         taken = {int(ins.args[1][1:]) for ins in f.body
                  if ins.op == "addr" and ins.args[1].startswith("L")}
-        objects = f.locals + [(int(slot[1:]), 8) for slot, _ in f.params]
+        # tcc reuses frame slots across scopes: one object per (offset, size)
+        objects = sorted(set(f.locals + [(int(slot[1:]), 8) for slot, _ in f.params]))
+        self.slot_acc = {}                  # offset -> {(size, is store)}
+        for ins in f.body:
+            if ins.op in ("ld", "st"):
+                ref = (ins.args[1] if ins.op == "ld" else ins.args[0]).strip("[]")
+                if ref.startswith("L"):
+                    self.slot_acc.setdefault(int(ref[1:]), set()).add(
+                        (TYPE_SIZE[ins.ty], ins.op == "st"))
+        taken_s = sorted(taken)
         self.mem_objects = [(o, o + n) for o, n in objects
-                            if any(o <= t < o + n for t in taken) or self.overlapped(o, n)]
+                            if bisect.bisect_left(taken_s, o) < bisect.bisect_left(taken_s, o + n)
+                            or self.overlapped(o, n)]
+        self.frame_of = {}
         self.uses_memory = bool(self.mem_objects) or any(
             ins.op in ("copy", "vastart") or (ins.op in ("ld", "st") and not
                                  (ins.args[1] if ins.op == "ld" else ins.args[0]).startswith("[L"))
@@ -991,6 +1142,8 @@ class FuncGen(Align):
                                                               const(int(slot[1:]))),
                                                         name(slot_var(slot))], stmt=True))
             init = pro + init
+        elif self.sj_sites:
+            init = [ast.Global(["_sp"])] + init     # a longjmp restores the stack pointer
         # alignment: facts, decisions; pass A with every fork slow measures the function
         # and its loops, then the estimator versions loops within the budget (pass B)
         self.align_analyze()
@@ -1037,7 +1190,7 @@ class FuncGen(Align):
         op, ty, a = ins.op, ins.ty, ins.args
         if op == "mov":
             v = self.operand(a[1])
-            if a[1].startswith("#"):
+            if a[1].startswith("#") and ty not in FLOAT_TYPES:
                 v = Val(as_type(v, ty), ty)
             self.define(i, a[0], v)
         elif op == "ld":
@@ -1093,6 +1246,8 @@ class FuncGen(Align):
                 v = Val(binop(name("_fb"), ast.Add(), const(int(ref[1:]))), "u64", frozenset())
             elif ref.startswith("$"):
                 v = Val(const(int(ref[1:], 16)), "u64")
+                if int(ref[1:], 16) in self.prog.cabi:
+                    self.prog.need_cabi = True      # a C library function's address
             else:
                 raise PymatError(f"{self.f.name}: bad address operand {ref}")
             self.define(i, a[0], v)
@@ -1101,6 +1256,11 @@ class FuncGen(Align):
             n = int(a[2][1:])
             self.flush_reads("mem")
             self.stmts.append(self.lp.use("mem.copy", [d.node, s_.node, const(n)], stmt=True))
+        elif ty in FLOAT_TYPES and op in ("add", "sub", "mul", "div", "neg") or \
+                op in CMP_OPS and ty in FLOAT_TYPES:
+            self.float_op(i, ins)
+        elif op == "cvt" and any(t in FLOAT_TYPES for t in ty.split(".")):
+            self.float_cvt(i, ins)
         elif op in WRAP_OPS or op == "shl":
             x, y = self.operand(a[1]), self.operand(a[2])
             w = int(ty)
@@ -1165,7 +1325,8 @@ class FuncGen(Align):
                 self.stmts.append(ast.Assign([name("_sp", True)], name("_fb")))
             if a:
                 x = self.operand(a[0])
-                self.stmts.append(ast.Return(as_type(x, ty) if ty in INT_TYPES else x.node))
+                self.stmts.append(ast.Return(as_type(x, ty) if ty in INT_TYPES or
+                                             ty in FLOAT_TYPES else x.node))
             else:
                 self.stmts.append(ast.Return(None))
         elif op == "arg":
@@ -1173,7 +1334,7 @@ class FuncGen(Align):
             if ty.startswith("b"):          # a structure through `...`: its bytes
                 node = self.lp.use("mem.slice", [x.node, const(int(ty[1:]))])
             else:
-                node = as_type(x, ty) if ty in INT_TYPES else x.node
+                node = as_type(x, ty) if ty in INT_TYPES or ty in FLOAT_TYPES else x.node
             self.call_args[int(a[0][1:])] = node
         elif op == "call":
             self.gen_call(i, ins)
@@ -1201,6 +1362,8 @@ class FuncGen(Align):
                 self.stmts += self.flag_stmts(root, name(self.regs.get(r, f"_{r}")))
 
     def gen_call(self, i, ins):
+        if i in self.sj_sites:
+            return self.gen_setjmp(i, ins)
         ty, a = ins.ty, ins.args
         args = [self.call_args.pop(k) for k in sorted(self.call_args)]
         self.call_args = {}
@@ -1246,11 +1409,9 @@ class FuncGen(Align):
         for slot, ty in self.f.params:
             if int(slot[1:]) == o:
                 acc.add((o, TYPE_SIZE[ty], True))
-        for ins in self.f.body:
-            if ins.op in ("ld", "st"):
-                ref = (ins.args[1] if ins.op == "ld" else ins.args[0]).strip("[]")
-                if ref.startswith("L") and o <= int(ref[1:]) < o + n:
-                    acc.add((int(ref[1:]), TYPE_SIZE[ins.ty], ins.op == "st"))
+        for x in range(o, o + n):
+            for w, st in self.slot_acc.get(x, ()):
+                acc.add((x, w, st))
         pieces = {(x, w) for x, w, _ in acc}
         for x1, w1 in pieces:
             for x2, w2 in pieces:
@@ -1266,7 +1427,10 @@ class FuncGen(Align):
     def in_frame(self, ref):
         """Local L<off> lives in the frame memory (its object has its address taken)."""
         off = int(ref[1:])
-        return any(lo <= off < hi for lo, hi in self.mem_objects)
+        r = self.frame_of.get(off)
+        if r is None:
+            r = self.frame_of[off] = any(lo <= off < hi for lo, hi in self.mem_objects)
+        return r
 
     def mem_ref(self, base, tag, ty, kind, i=None):
         """Address Val and intrinsic name for a memory access."""
@@ -1295,6 +1459,76 @@ class FuncGen(Align):
             aligned = k == "fast"
         return addr, f"{kind if aligned else kind + 'u'}.{ty}"
 
+    # ------------------------------------------------------------ floating point
+
+    def float_op(self, i, ins):
+        """IEEE-754 binary32/binary64 as gcc on x86-64 (SSE, FLT_EVAL_METHOD 0): Python
+        floats are binary64; an f32 operation is computed in double and rounded to f32,
+        which is exact for + - * / (53 >= 2*24 + 2).  The rounding waits for the first
+        use (a store to memory rounds by itself).  -ffast-float (FLT_EVAL_METHOD 1) keeps
+        operands of operations unrounded: f32 is rounded by assignment, return, argument
+        and cast (C11 6.3.1.8, 6.8.6.4).  Division by zero gives inf/NaN, as in C, instead
+        of Python's ZeroDivisionError."""
+        op, ty, a = ins.op, ins.ty, ins.args
+        raw = "f32r" if ty == "f32" else None
+
+        def opnd(v):
+            return v.node if self.opts.fast_float and v.norm == "f32r" else as_type(v, ty)
+        if op == "neg":
+            x = self.operand(a[1])
+            self.define(i, a[0], Val(ast.UnaryOp(ast.USub(), opnd(x)),
+                                     x.norm if raw else None, x.reads))
+            return
+        x, y = self.operand(a[1]), self.operand(a[2])
+        xn, yn = opnd(x), opnd(y)
+        reads = x.reads | y.reads
+        if op in CMP_OPS:                    # Python compares floats as IEEE does
+            self.define(i, a[0], Val(ast.Compare(xn, [CMP_OPS[op]()], [yn]), "bool", reads))
+            return
+        if op != "div":
+            node = binop(xn, {"add": ast.Add, "sub": ast.Sub, "mul": ast.Mult}[op](), yn)
+        elif isinstance(yn, ast.Constant) and yn.value:
+            node = binop(xn, ast.Div(), yn)          # nonzero, inf and NaN divide plainly
+        elif isinstance(yn, ast.Name):
+            self.helpers.add("_fdiv0")
+            node = ast.IfExp(yn, binop(xn, ast.Div(), copy.deepcopy(yn)),
+                             ast.Call(name("_fdiv0"), [copy.deepcopy(xn), copy.deepcopy(yn)], []))
+        else:
+            self.helpers.add("_fdiv")
+            node = ast.Call(name("_fdiv"), [xn, yn], [])
+        self.define(i, a[0], Val(node, raw, reads))
+
+    def float_cvt(self, i, ins):
+        s, d = ins.ty.split(".")
+        x = self.operand(ins.args[1])
+        if s in FLOAT_TYPES and d in FLOAT_TYPES:
+            node = as_type(x, s)
+            if s == "f64" and d == "f32":
+                node = ast.Call(name("_f32"), [node], [])
+            v = Val(node, None, x.reads)
+        elif s in FLOAT_TYPES:
+            # truncation toward zero; an out-of-range value is UB in C (int() of inf or
+            # NaN raises), so the result is left unnormalized and used modulo 2^N
+            v = Val(ast.Call(name("int"), [as_type(x, s)], []), None, x.reads)
+        else:
+            xs = as_type(x, s)
+            if isinstance(xs, ast.Constant):
+                f = float(xs.value)
+                v = Val(float_node(f32(f) if d == "f32" and INT_TYPES[s][0] <= 32 else f)
+                        if d == "f64" or INT_TYPES[s][0] <= 32 else
+                        ast.Call(name("_i2f32"), [xs], []), None)
+                if d == "f32" and INT_TYPES[s][0] > 32:
+                    self.helpers.add("_i2f32")
+            elif d == "f64":
+                v = Val(ast.Call(name("float"), [xs], []), None, x.reads)
+            elif INT_TYPES[s][0] <= 32:         # exact in double: one rounding to f32
+                v = Val(ast.Call(name("_f32"), [ast.Call(name("float"), [xs], [])], []),
+                        None, x.reads)
+            else:                               # 64 bits: round once, not twice
+                self.helpers.add("_i2f32")
+                v = Val(ast.Call(name("_i2f32"), [xs], []), None, x.reads)
+        self.define(i, ins.args[0], v)
+
     def check_slot_width(self, var, ty):
         """A slot kept as a Python variable must be accessed at one width."""
         w = INT_TYPES.get(ty, (64,))[0]
@@ -1310,6 +1544,43 @@ class FuncGen(Align):
 
 
 HELPERS = {
+    "_f32": """
+import array as _array
+_f32a = _array.array('f', b'\\0\\0\\0\\0')
+def _f32(x):
+    _f32a[0] = x
+    return _f32a[0]
+""",
+    "_fdiv0": """
+from math import inf as _INF, nan as _NAN, copysign as _copysign
+def _fdiv0(x, y):
+    if x != x:
+        return x
+    if x == 0:
+        return -_NAN                    # x86's default NaN has the sign bit
+    return _INF if (x < 0) == (_copysign(1.0, y) < 0) else -_INF
+""",
+    "_fdiv": """
+def _fdiv(x, y):
+    return x / y if y else _fdiv0(x, y)
+""",
+    "_i2f32": """
+def _i2f32(x):
+    if -0x20000000000000 <= x <= 0x20000000000000:
+        return _f32(float(x))
+    m = abs(x)
+    e = m.bit_length() - 24
+    q, r = m >> e, m & ((1 << e) - 1)
+    h = 1 << (e - 1)
+    if r > h or r == h and q & 1:
+        q += 1
+    return _f32(float(q << e) if x > 0 else -float(q << e))
+""",
+    "_fbits": """
+import struct as _struct
+def _fbits(b):
+    return _struct.unpack('<d', b.to_bytes(8, 'little'))[0]
+""",
     "_sdiv": """
 def _sdiv(a, b):
     q = abs(a) // abs(b)
@@ -1347,14 +1618,20 @@ def _srem(a, b):
 }
 
 
+SETJMP = ("setjmp", "_setjmp", "sigsetjmp", "__sigsetjmp")
+
+HELPER_DEPS = {"_fdiv": ["_fdiv0"], "_i2f32": ["_f32"]}
+
+
 def py_name(f):
     return f.pyname
 
 
 class Options:
-    """pymat options: -fsanitize=alignment, -Walign, --align-refuted=warn."""
-    def __init__(self, sanitize=False, warn_align=False, refuted_warn=False):
+    """pymat options: -fsanitize=alignment, -Walign, --align-refuted=warn, -ffast-float."""
+    def __init__(self, sanitize=False, warn_align=False, refuted_warn=False, fast_float=False):
         self.sanitize, self.warn_align, self.refuted_warn = sanitize, warn_align, refuted_warn
+        self.fast_float = fast_float
 
 
 CABI_SECTION = ".pycabi"        # the link stub of LibPy's C ABI (tools/pycabi.py)
@@ -1416,6 +1693,8 @@ def analyze(elf_bytes, libpy_root=None, opts=None):
 
 def materialize(elf_bytes, libpy_root=None, opts=None):
     elf, funcs, gens, defs, prog, lp, helpers = analyze(elf_bytes, libpy_root, opts)
+    if prog.need_fn and prog.cabi:
+        prog.need_cabi = True       # a function pointer may hold a C library function
     by_addr = {f.addr: f for f in funcs}
     errors = 0
     for g in gens:
@@ -1451,7 +1730,17 @@ def materialize(elf_bytes, libpy_root=None, opts=None):
             pre.append(f"M.buf[{a}:{a + len(data)}] = {bytes(data)!r}")
         pre.append(f"_sp = {top}")
         mod.body += ast.parse("\n".join(pre)).body
-    for h in sorted(helpers):
+    # helpers named by the generated code (as_type and the like add no entry themselves),
+    # with the helpers they call
+    used = {n.id for d in defs for n in ast.walk(d) if isinstance(n, ast.Name)} | set(helpers)
+    need = set()
+    todo = [h for h in HELPERS if h in used]
+    while todo:
+        h = todo.pop()
+        if h not in need:
+            need.add(h)
+            todo += HELPER_DEPS.get(h, [])
+    for h in sorted(need):
         mod.body += ast.parse(HELPERS[h]).body
     mod.body += defs
     if prog.need_fn or prog.need_cabi:
@@ -1490,9 +1779,12 @@ def main(argv):
     ap.add_argument("-Walign", action="store_true",
                     help="report casts whose alignment the compiler turned into a fork or slow path")
     ap.add_argument("--align-refuted", choices=("error", "warn"), default="error")
+    ap.add_argument("-ffast-float", dest="fast_float", action="store_true",
+                    help="FLT_EVAL_METHOD 1: float operations in double, rounded only by "
+                         "stores and casts")
     o = ap.parse_args(argv)
     opts = Options(sanitize="alignment" in o.sanitize.split(","), warn_align=o.Walign,
-                   refuted_warn=o.align_refuted == "warn")
+                   refuted_warn=o.align_refuted == "warn", fast_float=o.fast_float)
     try:
         src = materialize(open(o.elf, "rb").read(), o.libpy, opts)
     except PymatError as e:

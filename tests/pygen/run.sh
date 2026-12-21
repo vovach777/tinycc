@@ -110,8 +110,43 @@ PY
     grep -q "misaligned address .* 4-byte access (-fsanitize=alignment" "$t/trap.err" \
         && echo "PASS align_trap" || { cat "$t/trap.err"; exit 1; }
 
+    # stage 6: float and double — operators, conversions, memory, calls, `...` over
+    # boundary values (signed zeros, subnormals, inf, NaN) against gcc
+    python3 "$here/gen_flt.py" "$t"
+    $CC -w -O0 -I"$t" "$t/flt_ref.c" -o "$t/flt_ref"
+    "$t/flt_ref" > "$t/flt_ref.txt"
+    $PYTCC -nostdlib "$t/flt.c" -o "$t/flt.elf"
+    $PYMAT "$t/flt.elf" -o "$t/flt.py"
+    PYTHONPATH="$LIBPY_ROOT" python3 "$here/flt_check.py" "$t"
+
+    # stage 6: setjmp / longjmp against gcc (output and exit status), and the UB of
+    # ISO C 7.13 that pygen stops: a compile error or a trap
+    python3 "$top/tools/pycabi.py" --libpy "$LIBPY_ROOT" -o "$t/libpy.a"
+    LCC="$PYTCC -nostdlib -nostdinc -I$LIBPY_ROOT/libpy/include -I$top/include"
+    $CC -w -O0 "$here/sj.c" -o "$t/sj_ref"
+    rc=0; "$t/sj_ref" > "$t/sj_ref.txt" || rc=$?
+    $LCC "$here/sj.c" "$t/libpy.a" -o "$t/sj.elf"
+    $PYMAT "$t/sj.elf" -o "$t/sj.py"
+    rc2=0; PYTHONPATH="$LIBPY_ROOT" python3 "$t/sj.py" > "$t/sj.txt" || rc2=$?
+    if cmp -s "$t/sj_ref.txt" "$t/sj.txt" && [ "$rc" = "$rc2" ]; then echo "PASS setjmp"
+    else diff "$t/sj_ref.txt" "$t/sj.txt"; echo "FAIL setjmp: exit $rc2, gcc $rc"; exit 1; fi
+    for c in 1 2 3; do
+        $LCC -DCASE=$c "$here/sj_ub.c" "$t/libpy.a" -o "$t/sjub.elf"
+        if $PYMAT "$t/sjub.elf" -o "$t/sjub.py" 2>"$t/sjub.err"; then
+            echo "FAIL setjmp_ub $c: compiled"; exit 1; fi
+        grep -q "ISO C 7.13.1.1 .*(UB)" "$t/sjub.err" || { cat "$t/sjub.err"; exit 1; }
+    done
+    for c in 4 5 6; do
+        $LCC -DCASE=$c "$here/sj_ub.c" "$t/libpy.a" -o "$t/sjub.elf"
+        $PYMAT "$t/sjub.elf" -o "$t/sjub.py"
+        rc=0; PYTHONPATH="$LIBPY_ROOT" python3 "$t/sjub.py" >/dev/null 2>"$t/sjub.err" || rc=$?
+        [ "$rc" = 134 ] && grep -q "(UB, ISO C 7.13" "$t/sjub.err" \
+            || { cat "$t/sjub.err"; echo "FAIL setjmp_ub $c: exit $rc"; exit 1; }
+    done
+    echo "PASS setjmp_ub: 3 compile errors, 3 traps"
+
     # stage 5: tests2 against LibPy's C library (tools/pycabi.py) — every test of
-    # tests2.pass must pass; the rest is reported with its reason (stage 6: float, ...)
+    # tests2.pass must pass; the rest is reported with its reason (VLA, atomics, computed goto)
     if [ -z "$PYGEN_QUICK" ]; then
         python3 "$here/tests2.py" --py-tcc "$PYTCC" --libpy "$LIBPY_ROOT" \
             --gate "$here/tests2.pass" | tail -3
