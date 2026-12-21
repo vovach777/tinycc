@@ -62,7 +62,64 @@ def read_elf(data):
     return dict(type=e_type, entry=e_entry, sections=secs)
 
 
+# ---------------------------------------------------------------- LibPy intrinsics
+
+class LibPy:
+    """The intrinsics of LibPy's memory, read from its source (AST): the
+    materializer substitutes their bodies and never knows the memory layout."""
+
+    def __init__(self, root):
+        import os
+        self.root = root
+        path = os.path.join(root, "libpy", "memops.py")
+        try:
+            tree = ast.parse(open(path).read(), path)
+        except OSError as e:
+            raise PymatError(f"LibPy not found: {e}")
+        self.ops = {}
+        for fn in tree.body:
+            if not isinstance(fn, ast.FunctionDef):
+                continue
+            for d in fn.decorator_list:
+                if isinstance(d, ast.Call) and getattr(d.func, "id", "") == "intrinsic":
+                    op = d.args[0].value
+                    mode = "inline"
+                    for kw in d.keywords:
+                        if kw.arg == "mode":
+                            mode = kw.value.value
+                    self.ops[op] = (fn, mode)
+
+    def use(self, op, args, stmt=False):
+        """Expression (or statement) for intrinsic `op` applied to args."""
+        import copy
+        if op not in self.ops:
+            raise PymatError(f"LibPy has no intrinsic {op}")
+        fn, mode = self.ops[op]
+        params = [p.arg for p in fn.args.args]
+        body = [b for b in fn.body if not (isinstance(b, ast.Expr) and
+                                           isinstance(b.value, ast.Constant))]
+        if mode == "inline" and len(body) == 1:
+            sub = dict(zip(params, args))
+
+            class Subst(ast.NodeTransformer):
+                def visit_Name(self, node):
+                    if node.id in sub:
+                        return copy.deepcopy(sub[node.id])
+                    return node
+            b = Subst().visit(copy.deepcopy(body[0]))
+            if isinstance(b, ast.Return):
+                return b.value if not stmt else ast.Expr(b.value)
+            if stmt:
+                return b
+        call = ast.Call(ast.Attribute(name("_lp"), fn.name, ast.Load()), list(args), [])
+        return ast.Expr(call) if stmt else call
+
+
 # ---------------------------------------------------------------- IR parsing
+
+TYPE_SIZE = {"i8": 1, "u8": 1, "i16": 2, "u16": 2, "i32": 4, "u32": 4, "i64": 8, "u64": 8,
+             "f32": 4, "f64": 8}
+
 
 class Insn:
     __slots__ = ("addr", "op", "ty", "args", "text", "target")
@@ -77,6 +134,7 @@ class Func:
         self.params = []        # [(slot, type)]
         self.sret = None
         self.frame = 0
+        self.locals = []        # [(offset, size)] objects of the frame
         self.body = []          # [Insn]
 
 
@@ -105,6 +163,9 @@ def parse_ir(text_bytes, base):
         elif head == ".end":
             cur.frame = int(rest)
             cur = None
+        elif head == ".local":
+            off, size = rest.split()
+            cur.locals.append((int(off[1:]), int(size)))
         elif head in MARKERS:
             cur.body.append(Insn(addr, head, "", [], line))
         else:
@@ -210,8 +271,9 @@ class Ctx:
 
 
 class FuncGen:
-    def __init__(self, f, helpers):
+    def __init__(self, f, helpers, lp=None):
         self.f = f
+        self.lp = lp
         self.helpers = helpers
         self.stmts = []
         self.regs = {}          # reg name -> pending Val (not yet emitted)
@@ -234,7 +296,7 @@ class FuncGen:
 
     @staticmethod
     def dst(ins):
-        if ins.op in ("st", "ret", "jmp", "bnz", "bz") or ins.op in MARKERS:
+        if ins.op in ("st", "ret", "jmp", "bnz", "bz", "copy") or ins.op in MARKERS:
             return None
         return ins.args[0] if ins.args else None
 
@@ -253,6 +315,8 @@ class FuncGen:
             out += self.regs_in(ins.args[0])
         elif ins.op == "jmp" or ins.op in MARKERS:
             pass
+        elif ins.op == "copy":
+            out += self.regs_in(ins.args[0]) + self.regs_in(ins.args[1])
         else:
             for a in ins.args[1:]:
                 out += self.regs_in(a)
@@ -796,7 +860,31 @@ class FuncGen:
         self.slot_mixed = {v for v, ws in widths.items() if len(ws) > 1 and
                            max(ws) > min(INT_TYPES.get(t, (64,))[0] for t in stored.get(v, {"u64"}))}
         self.slot_widths = {}
+        # frame objects whose address is taken live in memory
+        taken = {int(ins.args[1][1:]) for ins in f.body
+                 if ins.op == "addr" and ins.args[1].startswith("L")}
+        objects = f.locals + [(int(slot[1:]), 8) for slot, _ in f.params]
+        self.mem_objects = [(o, o + n) for o, n in objects
+                            if any(o <= t < o + n for t in taken) or self.overlapped(o, n)]
+        self.uses_memory = bool(self.mem_objects) or any(
+            ins.op == "copy" or (ins.op in ("ld", "st") and not
+                                 (ins.args[1] if ins.op == "ld" else ins.args[0]).startswith("[L"))
+            or (ins.op == "addr" and ins.args[1].startswith("$")) for ins in f.body)
+        if self.uses_memory and self.lp is None:
+            raise PymatError("this program uses memory: give the LibPy root (--libpy)")
+        self.frame_size = (f.frame + 15) & -16 if self.mem_objects else 0
+        loaded = {v for v in loaded if not any(lo <= int(v[1:]) * (-1 if v[0] == "v" else 1) < hi
+                                               for lo, hi in self.mem_objects)} \
+            if self.mem_objects else loaded
         init = [ast.Assign([name(v, True)], const(0)) for v in sorted(loaded - params)]
+        if self.frame_size:
+            pro = ast.parse(f"global _sp\n_fb = _sp\n_sp = _fb - {self.frame_size}").body
+            for slot, ty in f.params:
+                if self.in_frame(slot):
+                    pro.append(self.lp.use(f"st.{ty}", [binop(name("_fb"), ast.Add(),
+                                                              const(int(slot[1:]))),
+                                                        name(slot_var(slot))], stmt=True))
+            init = pro + init
         if heavy:
             body = init + self.emit_state_machine()
         else:
@@ -816,7 +904,7 @@ class FuncGen:
             self.define(i, a[0], v)
         elif op == "ld":
             base = a[1].strip("[]")
-            if base.startswith("L"):
+            if base.startswith("L") and not self.in_frame(base):
                 var = slot_var(base)
                 self.check_slot_width(var, ty)
                 stored = self.slot_types.get(var)
@@ -826,16 +914,39 @@ class FuncGen:
                     Val(norm_node(node, ty), ty, frozenset([var]))
                 self.define(i, a[0], v)
             else:
-                unsupported("memory loads", 4)
+                addr, op_ = self.mem_ref(base, a[2] if len(a) > 2 else None, ty, "ld")
+                node = self.lp.use(op_, [addr.node])
+                self.define(i, a[0], Val(node, ty if ty in INT_TYPES else None,
+                                         addr.reads | {"mem"}))
         elif op == "st":
             base = a[0].strip("[]")
-            if not base.startswith("L"):
-                unsupported("memory stores", 4)
-            var = slot_var(base)
-            self.check_slot_width(var, ty)
-            v = self.operand(a[1])
-            self.flush_reads(var)
-            self.stmts.append(ast.Assign([name(var, True)], as_type(v, ty)))
+            if base.startswith("L") and not self.in_frame(base):
+                var = slot_var(base)
+                self.check_slot_width(var, ty)
+                v = self.operand(a[1])
+                self.flush_reads(var)
+                self.stmts.append(ast.Assign([name(var, True)], as_type(v, ty)))
+            else:
+                addr, op_ = self.mem_ref(base, a[2] if len(a) > 2 else None, ty, "st")
+                v = self.operand(a[1])
+                self.flush_reads("mem")
+                self.stmts.append(self.lp.use(op_, [addr.node, v.node], stmt=True))
+        elif op == "addr":
+            ref = a[1]
+            if ref.startswith("L"):
+                if not self.in_frame(ref):
+                    raise PymatError(f"{self.f.name}: address of {ref} outside any local")
+                v = Val(binop(name("_fb"), ast.Add(), const(int(ref[1:]))), "u64", frozenset())
+            elif ref.startswith("$"):
+                v = Val(const(int(ref[1:], 16)), "u64")
+            else:
+                raise PymatError(f"{self.f.name}: bad address operand {ref}")
+            self.define(i, a[0], v)
+        elif op == "copy":
+            d, s_ = self.operand(a[0]), self.operand(a[1])
+            n = int(a[2][1:])
+            self.flush_reads("mem")
+            self.stmts.append(self.lp.use("mem.copy", [d.node, s_.node, const(n)], stmt=True))
         elif op in WRAP_OPS or op == "shl":
             x, y = self.operand(a[1]), self.operand(a[2])
             w = int(ty)
@@ -896,17 +1007,71 @@ class FuncGen:
                 v = Val(as_type(v, d), d, x.reads)
             self.define(i, a[0], v)
         elif op == "ret":
+            if self.frame_size:
+                self.stmts.append(ast.Assign([name("_sp", True)], name("_fb")))
             if a:
                 x = self.operand(a[0])
                 self.stmts.append(ast.Return(as_type(x, ty) if ty in INT_TYPES else x.node))
             else:
                 self.stmts.append(ast.Return(None))
-        elif op == "addr":
-            unsupported("addresses of locals and symbols", 4)
         elif op in ("call", "jmp", "br"):
             unsupported(op, 3 if op != "call" else 5)
         else:
             raise PymatError(f"{self.f.name}: unknown IR at 0x{ins.addr:x}: {ins.text}")
+
+    def overlapped(self, o, n):
+        """The object [o, o+n) is accessed through overlapping pieces (a union,
+        bytes of an int): Python variables per piece would not alias, so it
+        lives in memory.  Reading a narrower piece at the start of a slot
+        stored at full width is a truncation and stays a variable."""
+        acc = set()
+        for slot, ty in self.f.params:
+            if int(slot[1:]) == o:
+                acc.add((o, TYPE_SIZE[ty], True))
+        for ins in self.f.body:
+            if ins.op in ("ld", "st"):
+                ref = (ins.args[1] if ins.op == "ld" else ins.args[0]).strip("[]")
+                if ref.startswith("L") and o <= int(ref[1:]) < o + n:
+                    acc.add((int(ref[1:]), TYPE_SIZE[ins.ty], ins.op == "st"))
+        pieces = {(x, w) for x, w, _ in acc}
+        for x1, w1 in pieces:
+            for x2, w2 in pieces:
+                if (x1, w1) == (x2, w2) or not (x1 < x2 + w2 and x2 < x1 + w1):
+                    continue
+                if x1 != x2:
+                    return True
+                widest = max(w for x, w in pieces if x == x1)
+                if any(st and x == x1 and w < widest for x, w, st in acc):
+                    return True
+        return False
+
+    def in_frame(self, ref):
+        """Local L<off> lives in the frame memory (its object has its address taken)."""
+        off = int(ref[1:])
+        return any(lo <= off < hi for lo, hi in self.mem_objects)
+
+    def mem_ref(self, base, tag, ty, kind):
+        """Address Val and intrinsic name for a memory access."""
+        size = {"i8": 1, "u8": 1, "i16": 2, "u16": 2, "i32": 4, "u32": 4, "i64": 8,
+                "u64": 8, "f32": 4, "f64": 8}[ty]
+        if base.startswith("L"):
+            off = int(base[1:])
+            addr = Val(binop(name("_fb"), ast.Add(), const(off)), "u64", frozenset())
+            aligned = off % size == 0          # the frame base is 16-aligned
+        elif base.startswith("$"):
+            v = int(base[1:], 16)
+            addr = Val(const(v), "u64")
+            aligned = v % size == 0
+        elif base.startswith("#"):
+            v = int(base[1:])
+            addr = Val(const(v), "u64")
+            aligned = v % size == 0
+        else:
+            addr = self.operand(base)     # pointer arithmetic stays in range (else UB)
+            if tag is None or tag[0] not in "au":
+                raise PymatError(f"{self.f.name}: access through {base} without alignment")
+            aligned = tag[0] == "a" and int(tag[1:]) >= size
+        return addr, f"{kind if aligned else kind + 'u'}.{ty}"
 
     def check_slot_width(self, var, ty):
         """A slot kept as a Python variable must be accessed at one width."""
@@ -940,8 +1105,12 @@ def py_name(f):
     return f.pyname
 
 
-def materialize(elf_bytes):
+STACK_SIZE = 1 << 20
+
+
+def materialize(elf_bytes, libpy_root=None):
     elf = read_elf(elf_bytes)
+    lp = LibPy(libpy_root) if libpy_root else None
     funcs = []
     for s in elf["sections"]:
         if s["flags"] & SHF_EXECINSTR and s["type"] == 1:
@@ -955,8 +1124,27 @@ def materialize(elf_bytes):
         f.pyname = n
     by_addr = {f.addr: f for f in funcs}
     helpers = set()
-    defs = [FuncGen(f, helpers).gen() for f in funcs]
+    gens = [FuncGen(f, helpers, lp) for f in funcs]
+    defs = [g.gen() for g in gens]
     mod = ast.Module(body=[], type_ignores=[])
+    if lp is not None and any(g.uses_memory for g in gens):
+        # the memory image: allocated data sections at their addresses, a stack above
+        image, end = [], 0
+        for s in elf["sections"]:
+            if s["flags"] & 0x2 and not s["flags"] & SHF_EXECINSTR and s["addr"] \
+                    and not s["name"].startswith((".interp", ".dyn", ".hash", ".gnu", ".rela")):
+                end = max(end, s["addr"] + s["size"])
+                if s["type"] == 1 and s["size"]:          # PROGBITS (NOBITS is zero)
+                    image.append((s["addr"], elf_bytes[s["off"]:s["off"] + s["size"]]))
+        top = ((end + 0xFFFF) & -0x10000) + STACK_SIZE
+        pre = ["from libpy import memops as _lp",
+               "from libpy.process import FlatMemory as _FlatMemory",
+               f"M = _FlatMemory({top})",
+               "_lp.bind(M)"]
+        for a, data in image:
+            pre.append(f"M.buf[{a}:{a + len(data)}] = {bytes(data)!r}")
+        pre.append(f"_sp = {top}")
+        mod.body += ast.parse("\n".join(pre)).body
     for h in sorted(helpers):
         mod.body += ast.parse(HELPERS[h]).body
     mod.body += defs
@@ -975,9 +1163,11 @@ def main(argv):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("elf")
     ap.add_argument("-o", dest="out", required=True)
+    ap.add_argument("--libpy", default=__import__("os").environ.get("LIBPY_ROOT"),
+                    help="LibPy root (default: $LIBPY_ROOT)")
     o = ap.parse_args(argv)
     try:
-        src = materialize(open(o.elf, "rb").read())
+        src = materialize(open(o.elf, "rb").read(), o.libpy)
     except PymatError as e:
         sys.exit(f"pymat: {o.elf}: {e}")
     with open(o.out, "w") as fp:

@@ -23,6 +23,10 @@
  *    bnz rC, @<rel> / bz rC, @<rel>
  *    .switch / .swdisp / .endswitch   switch: entry jump, dispatch start, break target
  *    .goto                         the function uses goto (heavy path in pymat)
+ *    .local L<off> <size>          a local object of the frame
+ *    copy rD, rS, #size            struct copy (memmove)
+ *    ld/st through a register end with `, a<N>` (aligned by type) or `, u<N>`
+ *    (poisoned, known alignment N)
  *
  *  <T> = i8 u8 i16 u16 i32 u32 i64 u64 f32 f64.  Register values are not
  *  normalized to their width: pymat normalizes where the width is observed
@@ -48,6 +52,8 @@
 #define LDOUBLE_ALIGN 8
 
 #define MAX_ALIGN 8         /* C11 max_align_t, LibPy heap granularity */
+
+#define TCC_TARGET_NATIVE_STRUCT_COPY   /* `copy` op; LibPy moves the bytes */
 
 #else /* !TARGET_DEFS_ONLY */
 
@@ -177,6 +183,21 @@ static void py_emit_ref(const char *head, int r, int c, Sym *sym, const char *ta
 /* ------------------------------------------------------------------ */
 /* load / store */
 
+/* Alignment of an access through a pointer (register base): `a<N>` proven
+   by the type (C: a T* is aligned), `u<N>` poisoned with known alignment N
+   (__unaligned, packed, lowered aligned()).  Locals and symbols carry no
+   tag: pymat knows their addresses. */
+static void py_align_tag(char *buf, int n, SValue *sv)
+{
+    int a, size = type_size(&sv->type, &a);
+    if (sv->r & VT_UNALIGNED) {
+        int p = VT_RALIGN_BYTES(sv->type.t);
+        snprintf(buf, n, ", u%d", p && p < a ? p : 1);
+    } else {
+        snprintf(buf, n, ", a%d", size > 0 && a > size ? size : a);
+    }
+}
+
 ST_FUNC void load(int r, SValue *sv)
 {
     int fr = sv->r, v = fr & VT_VALMASK, ft = sv->type.t, fc = sv->c.i;
@@ -184,14 +205,22 @@ ST_FUNC void load(int r, SValue *sv)
 
     if (fr & VT_LVAL) {
         const char *t = py_ty(ft);
+        char tag[16] = "";
         if (v == VT_LLOCAL) {
+            py_align_tag(tag, sizeof tag, sv);
             snprintf(head, sizeof head, "ld.u64 r%d, [", PY_RT);
             py_emit_ref(head, VT_LOCAL, fc, NULL, "]");
-            py_emit("ld.%s r%d, [r%d]", t, r, PY_RT);
+            py_emit("ld.%s r%d, [r%d]%s", t, r, PY_RT, tag);
             return;
         }
+        if (v < VT_CONST)
+            py_align_tag(tag, sizeof tag, sv);
         snprintf(head, sizeof head, "ld.%s r%d, [", t, r);
-        py_emit_ref(head, fr, v < VT_CONST ? 0 : fc, sv->sym, "]");
+        {
+            char tail[24];
+            snprintf(tail, sizeof tail, "]%s", tag);
+            py_emit_ref(head, fr, v < VT_CONST ? 0 : fc, sv->sym, tail);
+        }
         return;
     }
     if (v == VT_CONST) {
@@ -239,12 +268,17 @@ ST_FUNC void store(int r, SValue *sv)
 
     if (!(fr & VT_LVAL) && v != VT_LOCAL && !(v == VT_CONST && (fr & VT_SYM)))
         tcc_error("pygen: store to a non-lvalue 0x%x", fr);
-    snprintf(tail, sizeof tail, "], r%d", r);
-    if (v == VT_LLOCAL) {
-        snprintf(head, sizeof head, "ld.u64 r%d, [", PY_RT);
-        py_emit_ref(head, VT_LOCAL, fc, NULL, "]");
-        py_emit("st.%s [r%d], r%d", t, PY_RT, r);
-        return;
+    {
+        char tag[16] = "";
+        if (v < VT_CONST || v == VT_LLOCAL)
+            py_align_tag(tag, sizeof tag, sv);
+        snprintf(tail, sizeof tail, "], r%d%s", r, tag);
+        if (v == VT_LLOCAL) {
+            snprintf(head, sizeof head, "ld.u64 r%d, [", PY_RT);
+            py_emit_ref(head, VT_LOCAL, fc, NULL, "]");
+            py_emit("st.%s [r%d], r%d%s", t, PY_RT, r, tag);
+            return;
+        }
     }
     snprintf(head, sizeof head, "st.%s [", t);
     py_emit_ref(head, fr, v < VT_CONST ? 0 : fc, sv->sym, tail);
@@ -550,6 +584,22 @@ ST_FUNC void gfunc_epilog(void)
     else
         py_emit("ret.%s r%d", py_ty(func_vt.t), is_float(func_vt.t) ? REG_FRET : REG_IRET);
     py_emit(".end %d", (-loc + 7) & -8);
+}
+
+ST_FUNC void gen_struct_copy(int size)
+{
+    gv2(RC_INT, RC_INT);
+    py_emit("copy r%d, r%d, #%d", vtop[-1].r & VT_VALMASK, vtop->r & VT_VALMASK, size);
+    vpop();
+    vpop();
+}
+
+/* a local object of the frame: L<off> .. L<off+size> */
+ST_FUNC void py_local(int addr, int size)
+{
+    char buf[48];
+    snprintf(buf, sizeof buf, ".local L%d %d", addr, size);
+    py_mark(buf);
 }
 
 /* ------------------------------------------------------------------ */

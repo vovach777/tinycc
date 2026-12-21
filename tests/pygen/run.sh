@@ -44,8 +44,22 @@ python3 "$here/alu2_check.py" "$t"
 
 # stage 3: control flow (if/loops/switch/&&/||/?:/break/continue, goto via the
 # state machine) — every function over a value grid against gcc -fwrapv
-$CC -w -O0 -fwrapv -I"$here" "$here/ctl_ref.c" -o "$t/ctl_ref"
+python3 "$here/gen_grid_ref.py" ctl "$t/ctl_ref.c"
+$CC -w -O0 -fwrapv -I"$here" "$t/ctl_ref.c" -o "$t/ctl_ref"
 "$t/ctl_ref" > "$t/ctl_ref.txt"
 $PYTCC -nostdlib "$here/ctl.c" -o "$t/ctl.elf"
 $PYMAT "$t/ctl.elf" -o "$t/ctl.py"
-python3 "$here/ctl_check.py" "$t/ctl.py" "$t/ctl_ref.txt"
+python3 "$here/grid_check.py" "$t/ctl.py" "$t/ctl_ref.txt"
+
+# stage 4: memory (frame objects, arrays, structs, unions, bitfields, packed,
+# globals, pointers) through LibPy's intrinsics — needs LIBPY_ROOT
+if [ -n "$LIBPY_ROOT" ]; then
+    python3 "$here/gen_grid_ref.py" mem "$t/mem_ref.c"
+    $CC -w -O0 -fwrapv -I"$here" "$t/mem_ref.c" -o "$t/mem_ref"
+    "$t/mem_ref" > "$t/mem_ref.txt"
+    $PYTCC -nostdlib "$here/mem.c" -o "$t/mem.elf"
+    $PYMAT "$t/mem.elf" -o "$t/mem.py"
+    PYTHONPATH="$LIBPY_ROOT" python3 "$here/grid_check.py" "$t/mem.py" "$t/mem_ref.txt"
+else
+    echo "SKIP mem: set LIBPY_ROOT"
+fi

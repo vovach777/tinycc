@@ -28,7 +28,7 @@
 #define R_RELATIVE  R_PY_RELATIVE
 #define R_NUM       R_PY_NUM
 
-#define ELF_START_ADDR 0x00400000
+#define ELF_START_ADDR 0x00010000   /* small image: memory is a flat Python buffer */
 #define ELF_PAGE_SIZE  0x1000
 
 #define PCRELATIVE_DLLPLT 0

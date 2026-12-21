@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Call every function of the materialized ctl module over the value grid and
-compare with the gcc reference.  usage: ctl_check.py <ctl.py> <ref.txt>"""
+compare with the gcc reference.  usage: grid_check.py <mod.py> <ref.txt>"""
 import importlib.util
 import sys
 from collections import Counter
@@ -20,5 +20,5 @@ for line in open(sys.argv[2]):
 for fn, c in bad.most_common():
     print(f"  {fn}: {c} wrong, e.g. a={ex[fn][0]} b={ex[fn][1]} want {ex[fn][2]} got {ex[fn][3]}")
 miss = sum(bad.values())
-print(("PASS" if not miss else "FAIL") + f" ctl: {n - miss}/{n}")
+print(("PASS" if not miss else "FAIL") + f" {__import__("os").path.basename(sys.argv[1])[:-3]}: {n - miss}/{n}")
 sys.exit(1 if miss else 0)

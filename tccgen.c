@@ -1605,6 +1605,9 @@ static int get_temp_local_var(int size,int align, int *r2)
 	}
     }
     loc = (loc - size) & -align;
+#ifdef TCC_TARGET_PY
+    py_local(loc, size);
+#endif
     if (nb_temp_local_vars<MAX_TEMP_LOCAL_VARIABLE_NUMBER) {
 	temp_var=&arr_temp_local_vars[i];
 	temp_var->location=loc;
@@ -7151,6 +7154,9 @@ ST_FUNC void unary(void)
                         size = (size | (size - 1)) + 1;
 #endif
                     loc = (loc - size) & -align;
+#ifdef TCC_TARGET_PY
+                    py_local(loc, size);
+#endif
                     ret.type = s->type;
                     ret.r = VT_LOCAL | VT_LVAL;
                     /* pass it as 'int' to avoid structure arg passing
@@ -7256,6 +7262,9 @@ ST_FUNC void unary(void)
                     if (ret_align > align)
                         align = ret_align;
                     loc = (loc - size) & -align;
+#ifdef TCC_TARGET_PY
+                    py_local(loc, size);
+#endif
                     addr = loc;
                     offset = 0;
                     for (;;) {
@@ -7760,6 +7769,9 @@ static void gfunc_return(CType *func_type)
 		if (ret_align > align)
 		    align = ret_align;
                 loc = (loc - size) & -align;
+#ifdef TCC_TARGET_PY
+                py_local(loc, size);
+#endif
                 addr = loc;
                 type = *func_type;
                 vset(&type, VT_LOCAL | VT_LVAL, addr);
@@ -9345,6 +9357,9 @@ static void decl_initializer_alloc(CType *type, AttributeDef *ad, int r,
         }
 #endif
         loc = (loc - size) & -align;
+#ifdef TCC_TARGET_PY
+        py_local(loc, size);
+#endif
         addr = loc;
         p.local_offset = addr + size;
 #ifdef CONFIG_TCC_BCHECK
