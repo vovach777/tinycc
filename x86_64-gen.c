@@ -1452,7 +1452,7 @@ void gfunc_prolog(Sym *func_sym)
     ret_mode = classify_x86_64_arg(&func_vt, NULL, &size, &align, &reg_count);
 
     if (func_var) {
-        int seen_reg_num, seen_sse_num, seen_stack_size;
+        int seen_reg_num, seen_sse_num, seen_stack_size, is_stack_arg;
         seen_reg_num = ret_mode == x86_64_mode_memory;
         seen_sse_num = 0;
         /* frame pointer and return address */
@@ -1464,22 +1464,23 @@ void gfunc_prolog(Sym *func_sym)
             mode = classify_x86_64_arg(type, NULL, &size, &align, &reg_count);
             switch (mode) {
             default:
-            stack_arg:
-                seen_stack_size = ((seen_stack_size + align - 1) & -align) + size;
+                is_stack_arg = 1;
                 break;
-                
+
             case x86_64_mode_integer:
-                if (seen_reg_num + reg_count > REGN)
-		    goto stack_arg;
-		seen_reg_num += reg_count;
+                is_stack_arg = (seen_reg_num + reg_count > REGN);
+                if (!is_stack_arg)
+                    seen_reg_num += reg_count;
                 break;
-                
+
             case x86_64_mode_sse:
-                if (seen_sse_num + reg_count > 8)
-		    goto stack_arg;
-		seen_sse_num += reg_count;
+                is_stack_arg = (seen_sse_num + reg_count > 8);
+                if (!is_stack_arg)
+                    seen_sse_num += reg_count;
                 break;
             }
+            if (is_stack_arg)
+                seen_stack_size = ((seen_stack_size + align - 1) & -align) + size;
         }
 
         loc -= 24;
@@ -1690,10 +1691,92 @@ void gen_opi(int op)
     cc = (vtop->r & (VT_VALMASK | VT_LVAL | VT_SYM)) == VT_CONST;
 
     switch(op) {
-    case '+':
-    case TOK_ADDC1: /* add with carry generation */
-        opc = 0;
-    gen_op8:
+    case '*':
+        gv2(RC_INT, RC_INT);
+        r = vtop[-1].r;
+        fr = vtop[0].r;
+        orex(ll, fr, r, 0xaf0f); /* imul fr, r */
+        o(0xc0 + REG_VALUE(fr) + REG_VALUE(r) * 8);
+        vtop--;
+        break;
+    case TOK_SHL:
+    case TOK_SHR:
+    case TOK_SAR:
+        if (op == TOK_SHL)
+            opc = 4;
+        else if (op == TOK_SHR)
+            opc = 5;
+        else
+            opc = 7;
+        opc = 0xc0 | (opc << 3);
+        if (cc) {
+            /* constant case */
+            vswap();
+            r = gv(RC_INT);
+            vswap();
+            orex(ll, r, 0, 0xc1); /* shl/shr/sar $xxx, r */
+            o(opc | REG_VALUE(r));
+            g(vtop->c.i & (ll ? 63 : 31));
+        } else {
+            /* we generate the shift in ecx */
+            gv2(RC_INT, RC_RCX);
+            r = vtop[-1].r;
+            orex(ll, r, 0, 0xd3); /* shl/shr/sar %cl, r */
+            o(opc | REG_VALUE(r));
+        }
+        vtop--;
+        break;
+    case TOK_UDIV:
+    case TOK_UMOD:
+    case '/':
+    case '%':
+    case TOK_PDIV:
+        uu = (op == TOK_UDIV || op == TOK_UMOD);
+        /* first operand must be in eax */
+        /* XXX: need better constraint for second operand */
+        gv2(RC_RAX, RC_RCX);
+        r = vtop[-1].r;
+        fr = vtop[0].r;
+        vtop--;
+        save_reg(TREG_RDX);
+        orex(ll, 0, 0, uu ? 0xd231 : 0x99); /* xor %edx,%edx : cqto */
+        orex(ll, fr, 0, 0xf7); /* div fr, %eax */
+        o((uu ? 0xf0 : 0xf8) + REG_VALUE(fr));
+        if (op == '%' || op == TOK_UMOD)
+            r = TREG_RDX;
+        else
+            r = TREG_RAX;
+        vtop->r = r;
+        break;
+    default:
+        switch(op) {
+        case '+':
+        case TOK_ADDC1: /* add with carry generation */
+            opc = 0;
+            break;
+        case '-':
+        case TOK_SUBC1: /* sub with carry generation */
+            opc = 5;
+            break;
+        case TOK_ADDC2: /* add with carry use */
+            opc = 2;
+            break;
+        case TOK_SUBC2: /* sub with carry use */
+            opc = 3;
+            break;
+        case '&':
+            opc = 4;
+            break;
+        case '^':
+            opc = 6;
+            break;
+        case '|':
+            opc = 1;
+            break;
+        default:
+            opc = 7;
+            break;
+        }
         if (cc && (!ll || (int)vtop->c.i == vtop->c.i)) {
             /* constant case */
             vswap();
@@ -1720,88 +1803,6 @@ void gen_opi(int op)
         if (op >= TOK_ULT && op <= TOK_GT)
             vset_VT_CMP(op);
         break;
-    case '-':
-    case TOK_SUBC1: /* sub with carry generation */
-        opc = 5;
-        goto gen_op8;
-    case TOK_ADDC2: /* add with carry use */
-        opc = 2;
-        goto gen_op8;
-    case TOK_SUBC2: /* sub with carry use */
-        opc = 3;
-        goto gen_op8;
-    case '&':
-        opc = 4;
-        goto gen_op8;
-    case '^':
-        opc = 6;
-        goto gen_op8;
-    case '|':
-        opc = 1;
-        goto gen_op8;
-    case '*':
-        gv2(RC_INT, RC_INT);
-        r = vtop[-1].r;
-        fr = vtop[0].r;
-        orex(ll, fr, r, 0xaf0f); /* imul fr, r */
-        o(0xc0 + REG_VALUE(fr) + REG_VALUE(r) * 8);
-        vtop--;
-        break;
-    case TOK_SHL:
-        opc = 4;
-        goto gen_shift;
-    case TOK_SHR:
-        opc = 5;
-        goto gen_shift;
-    case TOK_SAR:
-        opc = 7;
-    gen_shift:
-        opc = 0xc0 | (opc << 3);
-        if (cc) {
-            /* constant case */
-            vswap();
-            r = gv(RC_INT);
-            vswap();
-            orex(ll, r, 0, 0xc1); /* shl/shr/sar $xxx, r */
-            o(opc | REG_VALUE(r));
-            g(vtop->c.i & (ll ? 63 : 31));
-        } else {
-            /* we generate the shift in ecx */
-            gv2(RC_INT, RC_RCX);
-            r = vtop[-1].r;
-            orex(ll, r, 0, 0xd3); /* shl/shr/sar %cl, r */
-            o(opc | REG_VALUE(r));
-        }
-        vtop--;
-        break;
-    case TOK_UDIV:
-    case TOK_UMOD:
-        uu = 1;
-        goto divmod;
-    case '/':
-    case '%':
-    case TOK_PDIV:
-        uu = 0;
-    divmod:
-        /* first operand must be in eax */
-        /* XXX: need better constraint for second operand */
-        gv2(RC_RAX, RC_RCX);
-        r = vtop[-1].r;
-        fr = vtop[0].r;
-        vtop--;
-        save_reg(TREG_RDX);
-        orex(ll, 0, 0, uu ? 0xd231 : 0x99); /* xor %edx,%edx : cqto */
-        orex(ll, fr, 0, 0xf7); /* div fr, %eax */
-        o((uu ? 0xf0 : 0xf8) + REG_VALUE(fr));
-        if (op == '%' || op == TOK_UMOD)
-            r = TREG_RDX;
-        else
-            r = TREG_RAX;
-        vtop->r = r;
-        break;
-    default:
-        opc = 7;
-        goto gen_op8;
     }
 }
 
@@ -2202,7 +2203,7 @@ ST_FUNC void gen_increment_tcov (SValue *sv)
    o(1);
 }
 
-/* computed goto support */
+/* computed jump support */
 ST_FUNC void ggoto(void)
 {
     gcall_or_jmp(1);

@@ -315,13 +315,13 @@ void __store_test_coverage (unsigned char * p)
     fprintf (fp, "        -:    0:All:%s Files:%u Functions:%u %.02f%%\n",
 	     cov_filename, files, funcs, 100.0 * (double) blocks_run / blocks);
     nfile = file;
-    while (nfile) {
+    for (; nfile; nfile = nfile->next) {
 	FILE *src = fopen (nfile->filename, "r");
 	unsigned int curline = 1;
 	char str[10000];
 
         if (src == NULL)
-	     goto next;
+	     continue;
 	funcs = 0;
 	blocks = 0;
 	blocks_run = 0;
@@ -411,8 +411,6 @@ void __store_test_coverage (unsigned char * p)
 	while (fgets(str, sizeof(str), src))
 	    fprintf (fp, "        -:%5u:%s", curline++, str);
 	fclose (src);
-next:
-	nfile = nfile->next;
     }
     while (file) {
         for (i = 0; i < file->n_func; i++) {

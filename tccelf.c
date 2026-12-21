@@ -38,9 +38,12 @@ struct sym_version {
 #define sym_versions        s1->sym_versions
 #define nb_sym_to_version   s1->nb_sym_to_version
 #define sym_to_version      s1->sym_to_version
+#define ver_def             s1->ver_def
 #define dt_verneednum       s1->dt_verneednum
 #define versym_section      s1->versym_section
 #define verneed_section     s1->verneed_section
+#define dt_verdefnum        s1->dt_verdefnum
+#define verdef_section      s1->verdef_section
 
 /* special flag to indicate that the section should not be linked to the other ones */
 #define SHF_PRIVATE 0x80000000
@@ -602,6 +605,134 @@ LIBTCCAPI void tcc_list_symbols(TCCState *s, void *ctx,
 }
 
 #ifndef ELF_OBJ_ONLY
+
+#define N_VERSION_HASH (251)
+
+struct version_def_list {
+    char *name;
+    struct version_def_list *next;
+};
+
+struct version_def {
+    char *version;
+    char *version_depend;
+    int index;
+    struct version_def_list *global_pat;
+    struct version_def_list *local_pat;
+    struct version_def_list *global[N_VERSION_HASH];
+    struct version_def_list *local[N_VERSION_HASH];
+    struct version_def *next;
+};
+
+static void tcc_load_version_script(TCCState *s1);
+
+static void free_version_def_list(struct version_def_list **list)
+{
+    while (*list) {
+	struct version_def_list *next = (*list)->next;
+
+	tcc_free((*list)->name);
+	tcc_free(*list);
+	*list = next;
+    }
+}
+
+static void free_version_def(struct version_def **vdef)
+{
+    int i;
+    struct version_def *def = *vdef;
+
+    while (def) {
+	struct version_def *next = def->next;
+
+        tcc_free(def->version);
+        tcc_free(def->version_depend);
+        free_version_def_list(&def->global_pat);
+        free_version_def_list(&def->local_pat);
+        for (i = 0; i < N_VERSION_HASH; i++) {
+	    free_version_def_list(&def->global[i]);
+	    free_version_def_list(&def->local[i]);
+        }
+        tcc_free(def);
+	def = next;
+    }
+    *vdef = NULL;
+}
+
+/* fnmatch not supported on all targets */
+static inline const char *class_match (const char *pat, int c)
+{
+    int start, end, neg, found;
+
+    if ((neg = *pat == '!' || *pat == '^') != 0)
+        pat++;
+    found = neg;
+    do {
+        if (*pat == '\0')
+            return NULL;
+        start = *pat;
+        if (pat[1] == '-' && pat[2] != ']') {
+            end = pat[2];
+            pat++;
+        }
+        else
+            end = start;
+        if (c >= start && c <= end)
+            found = !neg;
+    } while (*++pat != ']');
+    return found ? pat + 1 : NULL;
+}
+
+static inline int glob_match (const char *pat, const char *str)
+{
+    int pc, sc;
+
+    while ((pc = *pat++) != '\0') {
+        sc = *str++;
+        switch (pc) {
+        case '[':
+            if ((pat = class_match (pat, sc)) == NULL)
+                return 1;
+            break;
+        case '?':
+            if (sc == 0)
+                return 1;
+            break;
+        case '*':
+            str--;
+            pc = *pat;
+            if (pc == '\0')
+                return 0;
+            do {
+                if ((pc == '[' || pc == '?' || pc == '*' ||
+		     pc == '\\'|| pc == *str) &&
+                    glob_match (pat, str) == 0)
+                    return 0;
+            } while (*str++ != '\0');
+            return 1;
+        case '\\':
+	    pc = *pat++;
+            if (pc == '\0')
+                return 0;
+        default:
+            if (sc != pc)
+                return 1;
+        }
+    }
+    return *str != '\0';
+}
+
+static int check_version(const char *name, struct version_def_list *list, int t)
+{
+    while (list) {
+        if (t ? strcmp(list->name, name) == 0
+	      : glob_match(list->name, name) == 0)
+	    return 1;
+        list = list->next;
+    }
+    return 0;
+}
+
 static void
 version_add (TCCState *s1)
 {
@@ -613,7 +744,60 @@ version_add (TCCState *s1)
     ElfW(Half) *versym;
     const char *name;
 
-    if (0 == nb_sym_versions)
+    if (s1->version_script) {
+	tcc_load_version_script(s1);
+	if (ver_def) {
+	    ElfW(Verdef) *vd;
+	    ElfW(Verdaux) *va;
+	    struct version_def *def = ver_def;
+	    char *soname = s1->soname ? s1->soname : s1->outfile;
+
+	    verdef_section = new_section(s1, ".gnu.version_d",
+                                         SHT_GNU_verdef, SHF_ALLOC);
+	    verdef_section->link = s1->dynsym->link;
+            vd = section_ptr_add(verdef_section, sizeof(*vd));
+	    vd->vd_version = VER_DEF_CURRENT;
+	    vd->vd_flags = VER_FLG_BASE;
+	    vd->vd_ndx = ++dt_verdefnum;
+	    vd->vd_cnt = 1;
+	    vd->vd_hash = elf_hash((const unsigned char *)soname);
+	    vd->vd_aux = sizeof(*vd);
+	    vd->vd_next = sizeof(*vd) + vd->vd_cnt * sizeof(*va);
+	    va = section_ptr_add(verdef_section, sizeof(*va));
+	    va->vda_name = put_elf_str(verdef_section->link, soname);
+	    va->vda_next = 0;
+	    while (def) {
+                vd = section_ptr_add(verdef_section, sizeof(*vd));
+	        vd->vd_version = VER_DEF_CURRENT;
+	        vd->vd_flags = 0;
+	        vd->vd_ndx = def->index = ++dt_verdefnum;
+	        vd->vd_cnt = (def->version != NULL) +
+			     (def->version_depend != NULL);
+	        vd->vd_hash = def->version
+		    ? elf_hash((const unsigned char *)def->version) : 0;
+	        vd->vd_aux = sizeof(*vd);
+	        vd->vd_next =
+		    def->next ? sizeof(*vd) + vd->vd_cnt * sizeof(*va) : 0;
+		if (def->version) {
+		    va = section_ptr_add(verdef_section, sizeof(*va));
+		    va->vda_name =
+			put_elf_str(verdef_section->link, def->version);
+		    va->vda_next = def->version_depend ? sizeof(*va): 0;
+		}
+		if (def->version_depend) {
+		    va = section_ptr_add(verdef_section, sizeof(*va));
+		    va->vda_name =
+			put_elf_str(verdef_section->link, def->version_depend);
+		    va->vda_next = 0;
+		}
+		def = def->next;
+	    }
+            verdef_section->sh_info = dt_verdefnum;
+	    nb_versions += dt_verdefnum - 1;
+	}
+    }
+
+    if (0 == dt_verdefnum && 0 == nb_sym_versions)
         return;
     versym_section = new_section(s1, ".gnu.version", SHT_GNU_versym, SHF_ALLOC);
     versym_section->sh_entsize = sizeof(ElfW(Half));
@@ -641,14 +825,33 @@ version_add (TCCState *s1)
               sym_versions[verndx].out_index = nb_versions++;
             versym[sym_index] = sym_versions[verndx].out_index;
         } else {
-            versym[sym_index] = 1; /* (*global*) */
+	    unsigned int hash =
+		elf_hash((const unsigned char *)name) % N_VERSION_HASH;
+	    struct version_def *def = ver_def;
+
+            versym[sym_index] = VER_NDX_GLOBAL;
+	    while (def) {
+		if (check_version(name, def->global_pat, 0) ||
+		    check_version(name, def->global[hash], 1)) {
+		    if (def->version)
+		        versym[sym_index] = def->index;
+		    break;
+		}
+		else if (sym->st_shndx != SHN_UNDEF &&
+			 (check_version(name, def->local_pat, 0) ||
+		          check_version(name, def->local[hash], 1))) {
+		    versym[sym_index] = VER_NDX_LOCAL;
+		    break;
+		}
+		def = def->next;
+	    }
         }
         //printf("SYM %d %s\n", versym[sym_index], name);
     }
     /* generate verneed section, but not when it will be empty.  Some
        dynamic linkers look at their contents even when DTVERNEEDNUM and
        section size is zero.  */
-    if (nb_versions > 2) {
+    if (nb_versions > (2 + (dt_verdefnum ? dt_verdefnum - 1 : 0))) {
         verneed_section = new_section(s1, ".gnu.version_r",
                                       SHT_GNU_verneed, SHF_ALLOC);
         verneed_section->link = s1->dynsym->link;
@@ -699,6 +902,9 @@ version_add (TCCState *s1)
         verneed_section->sh_info = nb_entries;
     }
     dt_verneednum = nb_entries;
+
+    if (ver_def)
+	free_version_def(&ver_def);
 }
 #endif /* ndef ELF_OBJ_ONLY */
 
@@ -717,18 +923,19 @@ ST_FUNC int set_elf_sym(Section *s, addr_t value, unsigned long size,
 {
     TCCState *s1 = s->s1;
     ElfW(Sym) *esym;
-    int sym_bind, sym_index, sym_type, esym_bind;
+    int sym_bind, sym_index, sym_type, esym_bind, do_patch = 0;
     unsigned char sym_vis, esym_vis, new_vis;
 
     sym_bind = ELFW(ST_BIND)(info);
     sym_type = ELFW(ST_TYPE)(info);
     sym_vis = ELFW(ST_VISIBILITY)(other);
 
-    if (sym_bind != STB_LOCAL) {
+    if (sym_bind != STB_LOCAL)
         /* we search global or weak symbols */
         sym_index = find_elf_sym(s, name);
-        if (!sym_index)
-            goto do_def;
+    else
+        sym_index = 0;
+    if (sym_index) {
         esym = &((ElfW(Sym) *)s->data)[sym_index];
         if (esym->st_value == value && esym->st_size == size && esym->st_info == info
             && esym->st_other == other && esym->st_shndx == shndx)
@@ -752,7 +959,7 @@ ST_FUNC int set_elf_sym(Section *s, addr_t value, unsigned long size,
                    corresponding symbol is already defined */
             } else if (sym_bind == STB_GLOBAL && esym_bind == STB_WEAK) {
                 /* global overrides weak, so patch */
-                goto do_patch;
+                do_patch = 1;
             } else if (sym_bind == STB_WEAK && esym_bind == STB_GLOBAL) {
                 /* weak is ignored if already global */
             } else if (sym_bind == STB_WEAK && esym_bind == STB_WEAK) {
@@ -763,13 +970,13 @@ ST_FUNC int set_elf_sym(Section *s, addr_t value, unsigned long size,
                 /* we accept that two DLL define the same symbol */
             } else if (!IS_BSS(s1, shndx) && IS_BSS(s1, esym->st_shndx)) {
                 /* data symbol gets precedence over common/bss */
-                goto do_patch;
+                do_patch = 1;
             } else if (IS_BSS(s1, shndx)) {
                 /* data symbol keeps precedence over common/bss */
 	    } else if (esym->st_other & ST_ASM_SET) {
 		/* If the existing symbol came from an asm .set
 		   we can override.  */
-		goto do_patch;
+		do_patch = 1;
             } else {
 #if 0
                 printf("new_bind=%x new_shndx=%x new_vis=%x old_bind=%x old_shndx=%x old_vis=%x\n",
@@ -779,14 +986,15 @@ ST_FUNC int set_elf_sym(Section *s, addr_t value, unsigned long size,
             }
         } else {
             esym->st_other = other;
-        do_patch:
+            do_patch = 1;
+        }
+        if (do_patch) {
             esym->st_info = ELFW(ST_INFO)(sym_bind, sym_type);
             esym->st_shndx = shndx;
             esym->st_value = value;
             esym->st_size = size;
         }
     } else {
-    do_def:
         sym_index = put_elf_sym(s, value, size,
                                 ELFW(ST_INFO)(sym_bind, sym_type), other,
                                 shndx, name);
@@ -1121,16 +1329,16 @@ ST_FUNC void relocate_syms(TCCState *s1, Section *symtab, int do_resolve)
 #ifdef DEBUG_RELOC
 		    printf ("relocate_sym: %s -> 0x%lx\n", name, sym->st_value);
 #endif
-                    goto found;
+                    continue;
                 }
 #endif
             /* if dynamic symbol exist, it will be used in relocate_section */
             } else if (s1->dynsym && find_elf_sym(s1->dynsym, name))
-                goto found;
+                continue;
             /* XXX: _fp_hw seems to be part of the ABI, so we ignore
                it */
             if (!strcmp(name, "_fp_hw"))
-                goto found;
+                continue;
             /* only weak symbols are accepted to be undefined. Their
                value is zero */
             sym_bind = ELFW(ST_BIND)(sym->st_info);
@@ -1147,7 +1355,6 @@ ST_FUNC void relocate_syms(TCCState *s1, Section *symtab, int do_resolve)
             if (do_resolve == 2 && (sec->sh_flags & SHF_TLS))
                 sym->st_value -= s1->tls_start;
         }
-    found: ;
     }
 }
 
@@ -1469,8 +1676,8 @@ ST_FUNC void build_got_entries(TCCState *s1, int got_sym)
     ElfW(Sym) *sym;
     int i, type, gotplt_entry, reloc_type, sym_index;
     struct sym_attr *attr;
-    int pass = 0;
-redo:
+    int pass;
+    for (pass = 0; pass < 2; pass++)
     for(i = 1; i < s1->nb_sections; i++) {
         s = s1->sections[i];
         if (s->sh_type != SHT_RELX)
@@ -1479,6 +1686,7 @@ redo:
         if (s->link != symtab_section)
             continue;
         for_each_elem(s, 0, rel, ElfW_Rel) {
+            reloc_type = -1;
             type = ELFW(R_TYPE)(rel->r_info);
             gotplt_entry = gotplt_entry_type(type);
             if (gotplt_entry == -1) {
@@ -1521,7 +1729,7 @@ redo:
 			    && (ELFW(ST_TYPE)(esym->st_info) == STT_FUNC
 				|| (ELFW(ST_TYPE)(esym->st_info) == STT_NOTYPE
 				    && ELFW(ST_TYPE)(sym->st_info) == STT_FUNC)))
-			    goto jmp_slot;
+			    reloc_type = R_JMP_SLOT;
 		    }
                 } else if (sym->st_shndx == SHN_ABS) {
                     if (sym->st_value == 0) /* from tcc_add_btstub() */
@@ -1536,6 +1744,7 @@ redo:
                     continue;
             }
 
+            if (reloc_type == -1) {
 #ifdef TCC_TARGET_I386
             if ((type == R_386_PLT32 || type == R_386_PC32) &&
 		sym->st_shndx != SHN_UNDEF &&
@@ -1565,9 +1774,9 @@ redo:
                 tcc_error_noabort ("Unknown relocation type: %d", type);
                 continue;
             }
+            }
 
             if (reloc_type != 0) {
-        jmp_slot:
 	        if (pass != 0)
                     continue;
                 reloc_type = R_JMP_SLOT;
@@ -1594,8 +1803,6 @@ redo:
                 rel->r_info = ELFW(R_INFO)(attr->plt_sym, type);
         }
     }
-    if (++pass < 2)
-        goto redo;
     /* .rel.plt refers to .got actually */
     if (s1->plt && s1->plt->reloc)
         s1->plt->reloc->sh_info = s1->got->sh_num;
@@ -1994,6 +2201,7 @@ static void tcc_add_linker_symbols(TCCState *s1)
                 || s->sh_type == SHT_STRTAB)) {
             /* check if section name can be expressed in C */
             const char *p0, *p;
+            int valid = 1;
             p0 = s->name;
             if (*p0 == '.')
                 ++p0;
@@ -2002,16 +2210,19 @@ static void tcc_add_linker_symbols(TCCState *s1)
                 int c = *p;
                 if (!c)
                     break;
-                if (!isid(c) && !isnum(c))
-                    goto next_sec;
+                if (!isid(c) && !isnum(c)) {
+                    valid = 0;
+                    break;
+                }
                 p++;
             }
+            if (!valid)
+                continue;
             snprintf(buf, sizeof(buf), "__start_%s", p0);
             set_global_sym(s1, buf, s, 0);
             snprintf(buf, sizeof(buf), "__stop_%s", p0);
             set_global_sym(s1, buf, s, -1);
         }
-    next_sec: ;
     }
 }
 
@@ -2212,6 +2423,37 @@ static void bind_exe_dynsyms(TCCState *s1, int is_PIE)
    search symbol first in executable and then in libraries. Therefore a
    reference to a symbol already defined by a library can still be resolved by
    a symbol in the executable.   With -rdynamic, export all defined symbols */
+
+/* Instead of using -rdynamic only use names used in bcheck, bt-exe, bt-log.
+   This is needed in case a library compiled with backtrace or
+   boundchecking and is loaded with dlopen() */
+static inline int dyn_name(TCCState *s1, const char *name)
+{
+#ifdef CONFIG_TCC_BCHECK
+    if (s1->do_bounds_check &&
+	(strncmp(name, "__bound_", 8) == 0 ||
+	 strcmp(name, "malloc") == 0 ||
+	 strcmp(name, "calloc") == 0 ||
+	 strcmp(name, "realloc") == 0 ||
+	 strcmp(name, "memalign") == 0 ||
+	 strcmp(name, "free") == 0 ||
+	 strcmp(name, "fork") == 0 ||
+	 strcmp(name, "pthread_create") == 0 ||
+	 strcmp(name, "signal") == 0 ||
+	 strcmp(name, "sigaction") == 0))
+	return 1;
+#endif
+#ifdef CONFIG_TCC_BACKTRACE
+    if (s1->do_backtrace &&
+	(strcmp(name, "__bt_init") == 0 ||
+	 strcmp(name, "__bt_exit") == 0 ||
+	 strcmp(name, "tcc_backtrace") == 0 ||
+	 strcmp(name, "_tcc_backtrace") == 0))
+	return 1;
+#endif
+   return 0;
+}
+
 static void bind_libs_dynsyms(TCCState *s1)
 {
     const char *name;
@@ -2223,7 +2465,7 @@ static void bind_libs_dynsyms(TCCState *s1)
         dynsym_index = find_elf_sym(s1->dynsymtab_section, name);
         if (sym->st_shndx != SHN_UNDEF) {
             if (ELFW(ST_BIND)(sym->st_info) != STB_LOCAL
-                && (dynsym_index || s1->rdynamic))
+                && (dynsym_index || s1->rdynamic || dyn_name(s1, name)))
                 set_elf_sym(s1->dynsym, sym->st_value, sym->st_size,
                             sym->st_info, 0, sym->st_shndx, name);
         } else if (dynsym_index) {
@@ -2476,6 +2718,8 @@ static int layout_sections(TCCState *s1, int *sec_order, struct dyn_inf *d)
     addr_t addr, tmp, align, s_align, base;
     ElfW(Phdr) *ph = NULL, *ph2;
     int i, f, n, phnum, phfill, execstack = 0;
+    /* An explicit -z noexecstack overrides all input .note.GNU-stack flags. */
+    int stack_flags = s1->noexecstack ? SHF_ALLOC : s1->seen_execstack;
     int file_offset;
 
     /* compute number of program headers */
@@ -2494,7 +2738,7 @@ static int layout_sections(TCCState *s1, int *sec_order, struct dyn_inf *d)
         d->ehfr = phnum++;
     if (d->relro)
         d->relro = phnum++;
-    if (s1->seen_execstack)
+    if (stack_flags)
         execstack = phnum++;
     d->phnum = phnum;
     d->phdr = tcc_mallocz(phnum * sizeof(ElfW(Phdr)));
@@ -2614,7 +2858,7 @@ static int layout_sections(TCCState *s1, int *sec_order, struct dyn_inf *d)
         fill_phdr(&d->phdr[1], PT_INTERP, d->interp);
     if (execstack) {
         ph = fill_phdr(&d->phdr[execstack], PT_GNU_STACK, NULL);
-        ph->p_flags = PF_R | PF_W | (s1->seen_execstack & SHF_EXECINSTR ? PF_X : 0);
+        ph->p_flags = PF_R | PF_W | (stack_flags & SHF_EXECINSTR ? PF_X : 0);
         ph->p_align = 16;
     }
     if (phfill) {
@@ -2674,11 +2918,17 @@ static void fill_dynamic(TCCState *s1, struct dyn_inf *dyninf)
     }
     put_dt(dynamic, DT_RELCOUNT, 0);
 #endif
-    if (versym_section && verneed_section) {
+    if (versym_section && (verneed_section || verdef_section)) {
 	/* The dynamic linker can not handle VERSYM without VERNEED */
         put_dt(dynamic, DT_VERSYM, versym_section->sh_addr);
-        put_dt(dynamic, DT_VERNEED, verneed_section->sh_addr);
-        put_dt(dynamic, DT_VERNEEDNUM, dt_verneednum);
+	if (verneed_section) {
+            put_dt(dynamic, DT_VERNEED, verneed_section->sh_addr);
+            put_dt(dynamic, DT_VERNEEDNUM, dt_verneednum);
+	}
+	if (verdef_section) {
+            put_dt(dynamic, DT_VERDEF, verdef_section->sh_addr);
+            put_dt(dynamic, DT_VERDEFNUM, dt_verdefnum);
+	}
     }
     s = have_section(s1, ".preinit_array");
     if (s && s->data_offset) {
@@ -3107,6 +3357,7 @@ static int elf_output_file(TCCState *s1, const char *filename)
     dyninf.note = create_bsd_note_section (s1, ".note.tag", "FreeBSD");
 #endif
 
+    do {
         /* if linking, also link in runtime libraries (libc, libgcc, etc.) */
         tcc_add_runtime(s1);
 	resolve_common_syms(s1);
@@ -3137,7 +3388,7 @@ static int elf_output_file(TCCState *s1, const char *filename)
             if (file_type & TCC_OUTPUT_EXE) {
                 bind_exe_dynsyms(s1, file_type & TCC_OUTPUT_DYN);
                 if (s1->nb_errors)
-                    goto the_end;
+                    break;
             }
             build_got_entries(s1, got_sym);
             if (file_type & TCC_OUTPUT_EXE) {
@@ -3183,7 +3434,7 @@ static int elf_output_file(TCCState *s1, const char *filename)
 	    if (s1->znodelete)
 		dt_flags_1 |= DF_1_NODELETE;
         }
-        put_dt(dynamic, DT_FLAGS, DF_BIND_NOW);
+        put_dt(dynamic, DT_FLAGS, DF_BIND_NOW | (s1->symbolic ? DF_SYMBOLIC : 0));
         put_dt(dynamic, DT_FLAGS_1, dt_flags_1);
         if (s1->symbolic)
             put_dt(dynamic, DT_SYMBOLIC, 0);
@@ -3218,7 +3469,7 @@ static int elf_output_file(TCCState *s1, const char *filename)
            except the GOT which is already relocated */
         relocate_syms(s1, s1->symtab, 0);
         if (s1->nb_errors != 0)
-            goto the_end;
+            break;
         relocate_sections(s1);
         if (dynamic) {
 	    update_reloc_sections (s1, &dyninf);
@@ -3241,7 +3492,7 @@ static int elf_output_file(TCCState *s1, const char *filename)
 #endif
     /* Create the ELF file with name 'filename' */
     ret = tcc_write_elf_file(s1, filename, dyninf.phnum, dyninf.phdr);
- the_end:
+    } while (0);
     tcc_free(sec_order);
     tcc_free(dyninf.phdr);
     return ret;
@@ -3362,7 +3613,7 @@ ST_FUNC int tcc_load_object_file(TCCState *s1,
     ElfW(Ehdr) ehdr;
     ElfW(Shdr) *shdr, *sh;
     unsigned long size, offset, offseti;
-    int i, j, nb_syms, sym_index, ret, seencompressed;
+    int i, j, nb_syms, sym_index, ret, seencompressed, err;
     char *strsec, *strtab;
     int stab_index, stabstr_index;
     int *old_to_new_syms;
@@ -3373,14 +3624,10 @@ ST_FUNC int tcc_load_object_file(TCCState *s1,
     Section *s;
 
     lseek(fd, file_offset, SEEK_SET);
-    if (tcc_object_type(fd, &ehdr) != AFF_BINTYPE_REL)
-        goto invalid;
-    /* test CPU specific stuff */
-    if (ehdr.e_ident[5] != ELFDATA2LSB ||
-        ehdr.e_machine != EM_TCC_TARGET) {
-invalid:
+    if (tcc_object_type(fd, &ehdr) != AFF_BINTYPE_REL
+        || ehdr.e_ident[5] != ELFDATA2LSB
+        || ehdr.e_machine != EM_TCC_TARGET)
         return tcc_error_noabort("invalid object file");
-    }
     /* read sections */
     shdr = load_data(fd, file_offset + ehdr.e_shoff,
                      sizeof(ElfW(Shdr)) * ehdr.e_shnum);
@@ -3398,13 +3645,16 @@ invalid:
     seencompressed = 0;
     stab_index = stabstr_index = 0;
     ret = -1;
+    err = 0;
 
+    do {
     for(i = 1; i < ehdr.e_shnum; i++) {
         sh = &shdr[i];
         if (sh->sh_type == SHT_SYMTAB) {
             if (symtab) {
                 tcc_error_noabort("object must contain only one symtab");
-                goto the_end;
+                err = 1;
+                break;
             }
             nb_syms = sh->sh_size / sizeof(ElfW(Sym));
             symtab = load_data(fd, file_offset + sh->sh_offset, sh->sh_size);
@@ -3417,10 +3667,13 @@ invalid:
 	if (sh->sh_flags & SHF_COMPRESSED)
 	    seencompressed = 1;
     }
+    if (err)
+        break;
 
     /* now examine each section and try to merge its content with the
        ones in memory */
     for(i = 1; i < ehdr.e_shnum; i++) {
+        int found_section = 0;
         /* no need to examine section name strtab */
         if (i == ehdr.e_shstrndx)
             continue;
@@ -3475,7 +3728,8 @@ invalid:
                 && (sh->sh_type != SHT_NOBITS || s->sh_type != SHT_PROGBITS)
                 ) {
                 tcc_error_noabort("section type conflict: %s %02x <> %02x", s->name, sh->sh_type, s->sh_type);
-                goto the_end;
+                found_section = -1;
+                break;
             }
             if (!strncmp(sh_name, ".gnu.linkonce", 13)) {
                 /* if a 'linkonce' section is already present, we
@@ -3483,7 +3737,8 @@ invalid:
                    symbols can still be defined in
                    it. */
                 sm_table[i].link_once = 1;
-                goto next;
+                found_section = -2;
+                break;
             }
             if (stab_section) {
                 if (s == stab_section)
@@ -3491,16 +3746,24 @@ invalid:
                 if (s == stab_section->link)
                     stabstr_index = i;
             }
-            goto found;
+            found_section = 1;
+            break;
         }
-        /* not found: create new section */
-        s = new_section(s1, sh_name, sh->sh_type, sh->sh_flags & ~SHF_GROUP);
-        /* take as much info as possible from the section. sh_link and
-           sh_info will be updated later */
-        s->sh_addralign = sh->sh_addralign;
-        s->sh_entsize = sh->sh_entsize;
-        sm_table[i].new_section = 1;
-    found:
+        if (found_section == -1) {
+            err = 1;
+            break;
+        }
+        if (found_section == -2)
+            continue;
+        if (found_section == 0) {
+            /* not found: create new section */
+            s = new_section(s1, sh_name, sh->sh_type, sh->sh_flags & ~SHF_GROUP);
+            /* take as much info as possible from the section. sh_link and
+               sh_info will be updated later */
+            s->sh_addralign = sh->sh_addralign;
+            s->sh_entsize = sh->sh_entsize;
+            sm_table[i].new_section = 1;
+        }
         size = sh->sh_size;
         /* align start of section */
         offset = section_add(s, size, sh->sh_addralign);
@@ -3524,8 +3787,9 @@ invalid:
         if (s->sh_flags & SHF_EXECINSTR)
             section_add(s, 0, 4);
 #endif
-    next: ;
     }
+    if (err)
+        break;
 
     /* gr relocate stab strings */
     if (stab_index && stabstr_index) {
@@ -3559,7 +3823,7 @@ invalid:
     }
 
     if (!symtab)
-        goto done;
+        break;
 
     /* resolve symbols */
     old_to_new_syms = tcc_mallocz(nb_syms * sizeof(int));
@@ -3612,28 +3876,31 @@ invalid:
 	    for (rel = (ElfW_Rel *) s->data + (offset / sizeof(*rel));
 		 rel < (ElfW_Rel *) s->data + ((offset + size) / sizeof(*rel));
 		 rel++) {
-                int type;
+                int type, bad_reloc;
                 unsigned sym_index;
                 /* convert symbol index */
                 type = ELFW(R_TYPE)(rel->r_info);
                 sym_index = ELFW(R_SYM)(rel->r_info);
                 /* NOTE: only one symtab assumed */
                 if (sym_index >= nb_syms)
-                    goto invalid_reloc;
-                sym_index = old_to_new_syms[sym_index];
-                /* ignore link_once in rel section. */
-                if (!sym_index && !sm_table[sh->sh_info].link_once
+                    bad_reloc = 1;
+                else {
+                    sym_index = old_to_new_syms[sym_index];
+                    /* ignore link_once in rel section. */
+                    bad_reloc = !sym_index && !sm_table[sh->sh_info].link_once
 #ifdef TCC_TARGET_ARM
-                    && type != R_ARM_V4BX
+                        && type != R_ARM_V4BX
 #elif defined TCC_TARGET_RISCV64
-                    && type != R_RISCV_ALIGN
-                    && type != R_RISCV_RELAX
+                        && type != R_RISCV_ALIGN
+                        && type != R_RISCV_RELAX
 #endif
-                   ) {
-                invalid_reloc:
+                        ;
+                }
+                if (bad_reloc) {
                     tcc_error_noabort("Invalid relocation entry [%2d] '%s' @ %.8x",
                         i, strsec + sh->sh_name, (int)rel->r_offset);
-                    goto the_end;
+                    err = 1;
+                    break;
                 }
                 rel->r_info = ELFW(R_INFO)(sym_index, type);
                 /* offset the relocation offset */
@@ -3655,10 +3922,11 @@ invalid:
         default:
             break;
         }
+        if (err)
+            break;
     }
- done:
+    } while (0);
     ret = !s1->nb_errors - 1; /* errors possibly from set_elf_sym() */
- the_end:
     tcc_free(symtab);
     tcc_free(strtab);
     tcc_free(old_to_new_syms);
@@ -3709,7 +3977,7 @@ static int read_ar_header(int fd, int offset, ArchiveHeader *hdr)
 /* load only the objects which resolve undefined symbols */
 static int tcc_load_alacarte(TCCState *s1, int fd, int size, int entrysize)
 {
-    int i, bound, nsyms, sym_index, len, ret = -1;
+    int i, bound, nsyms, sym_index, len, ret = -1, err = 0;
     unsigned long long off;
     uint8_t *data;
     const char *ar_names, *p;
@@ -3718,39 +3986,46 @@ static int tcc_load_alacarte(TCCState *s1, int fd, int size, int entrysize)
     ArchiveHeader hdr;
 
     data = tcc_malloc(size);
-    if (full_read(fd, data, size) != size)
-        goto invalid;
-    nsyms = get_be(data, entrysize);
-    ar_index = data + entrysize;
-    ar_names = (char *) ar_index + nsyms * entrysize;
-
     do {
-        bound = 0;
-        for (p = ar_names, i = 0; i < nsyms; i++, p += strlen(p)+1) {
-            Section *s = symtab_section;
-            sym_index = find_elf_sym(s, p);
-            if (!sym_index)
-                continue;
-            sym = &((ElfW(Sym) *)s->data)[sym_index];
-            if(sym->st_shndx != SHN_UNDEF)
-                continue;
-            off = get_be(ar_index + i * entrysize, entrysize);
-            len = read_ar_header(fd, off, &hdr);
-            if (len <= 0 || memcmp(hdr.ar_fmag, ARFMAG, 2)) {
-        invalid:
-                tcc_error_noabort("invalid archive");
-                goto the_end;
-            }
-            off += len;
-            if (s1->verbose == 2)
-                printf("   -> %s\n", hdr.ar_name);
-            if (tcc_load_object_file(s1, fd, off) < 0)
-                goto the_end;
-            ++bound;
+        if (full_read(fd, data, size) != size) {
+            tcc_error_noabort("invalid archive");
+            break;
         }
-    } while(bound);
-    ret = 0;
- the_end:
+        nsyms = get_be(data, entrysize);
+        ar_index = data + entrysize;
+        ar_names = (char *) ar_index + nsyms * entrysize;
+
+        do {
+            bound = 0;
+            for (p = ar_names, i = 0; i < nsyms; i++, p += strlen(p)+1) {
+                Section *s = symtab_section;
+                sym_index = find_elf_sym(s, p);
+                if (!sym_index)
+                    continue;
+                sym = &((ElfW(Sym) *)s->data)[sym_index];
+                if(sym->st_shndx != SHN_UNDEF)
+                    continue;
+                off = get_be(ar_index + i * entrysize, entrysize);
+                len = read_ar_header(fd, off, &hdr);
+                if (len <= 0 || memcmp(hdr.ar_fmag, ARFMAG, 2)) {
+                    tcc_error_noabort("invalid archive");
+                    err = 1;
+                    break;
+                }
+                off += len;
+                if (s1->verbose == 2)
+                    printf("   -> %s\n", hdr.ar_name);
+                if (tcc_load_object_file(s1, fd, off) < 0) {
+                    err = 1;
+                    break;
+                }
+                ++bound;
+            }
+        } while(bound && !err);
+        if (err)
+            break;
+        ret = 0;
+    } while (0);
     tcc_free(data);
     return ret;
 }
@@ -3987,8 +4262,10 @@ ST_FUNC int tcc_load_dll(TCCState *s1, int fd, const char *filename, int level)
         }
     }
 
+    do {
     if (!dynamic)
-        goto the_end;
+        break;
+    ret = 0;
 
     /* compute the real library name */
     soname = tcc_basename(filename);
@@ -3998,7 +4275,7 @@ ST_FUNC int tcc_load_dll(TCCState *s1, int fd, const char *filename, int level)
 
     /* if the dll is already loaded, do not load it */
     if (tcc_add_dllref(s1, soname, level)->found)
-        goto ret_success;
+        break;
 
     if (v.nb_versyms != nb_syms)
         tcc_free (v.versym), v.versym = NULL;
@@ -4041,15 +4318,13 @@ ST_FUNC int tcc_load_dll(TCCState *s1, int fd, const char *filename, int level)
                 continue;
             if (tcc_add_dll(s1, name, AFF_REFERENCED_DLL) < 0) {
                 ret = tcc_error_noabort("referenced dll '%s' not found", name);
-                goto the_end;
+                break;
             }
         }
     }
 #endif
 
- ret_success:
-    ret = 0;
- the_end:
+    } while (0);
     tcc_free(dynstr);
     tcc_free(dynsym);
     tcc_free(dynamic);
@@ -4076,96 +4351,105 @@ static int ld_inp(TCCState *s1)
 /* return next ld script token */
 static int ld_next(TCCState *s1, char *name, int name_size)
 {
-    int c, d, ch;
+    int d, ch;
     char *q;
 
- redo:
-    ch = ld_inp(s1);
-    q = name, *q++ = ch;
-    switch(ch) {
-    case ' ':
-    case '\t':
-    case '\f':
-    case '\v':
-    case '\r':
-    case '\n':
-        goto redo;
-    case '/':
+    for (;;) {
         ch = ld_inp(s1);
-        if (ch == '*') { /* comment */
-            for (d = 0;; d = ch) {
-                ch = ld_inp(s1);
-                if (ch == CH_EOF || (ch == '/' && d == '*'))
-                    break;
-            }
-            goto redo;
-        } else {
-            goto parse_name;
-        }
-        break;
-    case '\\':
-    /* case 'a' ... 'z': */
-    case 'a':
-       case 'b':
-       case 'c':
-       case 'd':
-       case 'e':
-       case 'f':
-       case 'g':
-       case 'h':
-       case 'i':
-       case 'j':
-       case 'k':
-       case 'l':
-       case 'm':
-       case 'n':
-       case 'o':
-       case 'p':
-       case 'q':
-       case 'r':
-       case 's':
-       case 't':
-       case 'u':
-       case 'v':
-       case 'w':
-       case 'x':
-       case 'y':
-       case 'z':
-    /* case 'A' ... 'z': */
-    case 'A':
-       case 'B':
-       case 'C':
-       case 'D':
-       case 'E':
-       case 'F':
-       case 'G':
-       case 'H':
-       case 'I':
-       case 'J':
-       case 'K':
-       case 'L':
-       case 'M':
-       case 'N':
-       case 'O':
-       case 'P':
-       case 'Q':
-       case 'R':
-       case 'S':
-       case 'T':
-       case 'U':
-       case 'V':
-       case 'W':
-       case 'X':
-       case 'Y':
-       case 'Z':
-    case '-':
-    case '_':
-    case '.':
-    case '$':
-    case '~':
-        for(;;) {
+        q = name, *q++ = ch;
+        switch(ch) {
+        case ' ':
+        case '\t':
+        case '\f':
+        case '\v':
+        case '\r':
+        case '\n':
+            continue;
+        case '/':
             ch = ld_inp(s1);
-    parse_name:
+            if (ch == '*') { /* comment */
+                for (d = 0;; d = ch) {
+                    ch = ld_inp(s1);
+                    if (ch == CH_EOF || (ch == '/' && d == '*'))
+                        break;
+                }
+                continue;
+            }
+            /* not a comment: '/' starts a name, and CH is the next
+               character to check */
+            ld_unget(s1, ch);
+            break;
+        case '\\':
+        /* case 'a' ... 'z': */
+        case 'a':
+        case 'b':
+        case 'c':
+        case 'd':
+        case 'e':
+        case 'f':
+        case 'g':
+        case 'h':
+        case 'i':
+        case 'j':
+        case 'k':
+        case 'l':
+        case 'm':
+        case 'n':
+        case 'o':
+        case 'p':
+        case 'q':
+        case 'r':
+        case 's':
+        case 't':
+        case 'u':
+        case 'v':
+        case 'w':
+        case 'x':
+        case 'y':
+        case 'z':
+        /* case 'A' ... 'z': */
+        case 'A':
+        case 'B':
+        case 'C':
+        case 'D':
+        case 'E':
+        case 'F':
+        case 'G':
+        case 'H':
+        case 'I':
+        case 'J':
+        case 'K':
+        case 'L':
+        case 'M':
+        case 'N':
+        case 'O':
+        case 'P':
+        case 'Q':
+        case 'R':
+        case 'S':
+        case 'T':
+        case 'U':
+        case 'V':
+        case 'W':
+        case 'X':
+        case 'Y':
+        case 'Z':
+        case '-':
+        case '_':
+        case '.':
+        case '$':
+        case '~':
+            break;
+        case CH_EOF:
+            *q = '\0';
+            return LD_TOK_EOF;
+        default:
+            *q = '\0';
+            return ch;
+        }
+        /* name token: CH is the next character to check */
+        for (;;) {
+            ch = ld_inp(s1);
             if (!((ch >= 'a' && ch <= 'z') ||
                   (ch >= 'A' && ch <= 'Z') ||
                   (ch >= '0' && ch <= '9') ||
@@ -4176,17 +4460,9 @@ static int ld_next(TCCState *s1, char *name, int name_size)
             }
         }
         ld_unget(s1, ch);
-        c = LD_TOK_NAME;
-        break;
-    case CH_EOF:
-        c = LD_TOK_EOF;
-        break;
-    default:
-        c = ch;
-        break;
+        *q = '\0';
+        return LD_TOK_NAME;
     }
-    *q = '\0';
-    return c;
 }
 
 static int ld_add_file(TCCState *s1, const char filename[])
@@ -4220,35 +4496,34 @@ static int ld_add_file_list(TCCState *s1, const char *cmd)
     int t, c, sym_offset, ret = 0;
     unsigned char *pos = s1->ld_p;
 
-repeat:
-    s1->ld_p = pos;
-    sym_offset = s1->symtab->data_offset;
-    c = cmd[0];
+    do {
+        s1->ld_p = pos;
+        sym_offset = s1->symtab->data_offset;
+        c = cmd[0];
 
-    t = ld_next(s1, filename, sizeof(filename));
-    if (t != '(')
-        return tcc_error_noabort("expected '(' after %s", cmd);
-    t = ld_next(s1, filename, sizeof(filename));
-    for(;;) {
-        if (t == LD_TOK_EOF) {
-            return tcc_error_noabort("unexpected end of file");
-        } else if (t == ')') {
-            break;
-        } else if (t != LD_TOK_NAME) {
-            return tcc_error_noabort("unexpected token '%c'", t);
-        } else if (!strcmp(filename, "AS_NEEDED")) {
-            ret |= ld_add_file_list(s1, filename);
-        } else if (c == 'I' || c == 'G' || c == 'A') {
-            ret |= !!ld_add_file(s1, filename);
-        }
-        if (ret < 0)
-            return ret;
         t = ld_next(s1, filename, sizeof(filename));
-        if (t == ',')
+        if (t != '(')
+            return tcc_error_noabort("expected '(' after %s", cmd);
+        t = ld_next(s1, filename, sizeof(filename));
+        for(;;) {
+            if (t == LD_TOK_EOF) {
+                return tcc_error_noabort("unexpected end of file");
+            } else if (t == ')') {
+                break;
+            } else if (t != LD_TOK_NAME) {
+                return tcc_error_noabort("unexpected token '%c'", t);
+            } else if (!strcmp(filename, "AS_NEEDED")) {
+                ret |= ld_add_file_list(s1, filename);
+            } else if (c == 'I' || c == 'G' || c == 'A') {
+                ret |= !!ld_add_file(s1, filename);
+            }
+            if (ret < 0)
+                return ret;
             t = ld_next(s1, filename, sizeof(filename));
-    }
-    if (c == 'G' && ret == 0 && new_undef_sym(s1, sym_offset))
-        goto repeat;
+            if (t == ',')
+                t = ld_next(s1, filename, sizeof(filename));
+        }
+    } while (c == 'G' && ret == 0 && new_undef_sym(s1, sym_offset));
     return ret;
 }
 
@@ -4285,5 +4560,266 @@ ST_FUNC int tcc_load_ldscript(TCCState *s1, int fd)
     tcc_free(text_ptr);
     s1->ld_p = saved_ptr;
     return ret < 0 ? ret : -ret;
+}
+
+#define	VER_CHAR	(0x01)
+#define	VER_NUM		(0x02)
+#define	VER_DOL		(0x04)
+#define	VER_DOT		(0x08)
+#define	VER_PAT		(0x10)
+#define	VER_OTHER	(0x20)
+#define	VER_WHITE	(0x40)
+#define	VER_EOF		(0x80)
+
+static int get_next_item(FILE *fp, int name, char *item, unsigned int max)
+{
+    int n = 0;
+    int first = 1;
+
+    while (n < max - 1) {
+	int c;
+	int match;
+
+	match = 0;
+	switch ((c = getc(fp))) {
+	case 'a': case 'b': case 'c': case 'd':
+	case 'e': case 'f': case 'g': case 'h':
+	case 'i': case 'j': case 'k': case 'l':
+	case 'm': case 'n': case 'o': case 'p':
+	case 'q': case 'r': case 's': case 't':
+	case 'u': case 'v': case 'w': case 'x':
+	case 'y': case 'z':
+	case 'A': case 'B': case 'C': case 'D':
+	case 'E': case 'F': case 'G': case 'H':
+	case 'I': case 'J': case 'K': case 'L':
+	case 'M': case 'N': case 'O': case 'P':
+	case 'Q': case 'R': case 'S': case 'T':
+	case 'U': case 'V': case 'W': case 'X':
+	case 'Y': case 'Z':
+	case '_':
+	    match = VER_CHAR;
+	    break;
+	case '0': case '1': case '2': case '3':
+	case '4': case '5': case '6': case '7':
+	case '8': case '9':
+	    match = VER_NUM;
+	    break;
+	case '[': case '!': case '^': case '-':
+	case ']': case '*': case '?': case '\\':
+	    match = VER_PAT;
+	    break;
+	case '$':
+	    match = VER_DOL;
+	    break;
+	case '.':
+	    match = VER_DOT;
+	    break;
+	case '#':
+	    do {
+		c = getc(fp);
+	    } while (c != '\n' && c != EOF);
+	    if (c == EOF) {
+		match = VER_EOF;
+		break;
+	    }
+	    continue;
+	case ' ': case '\t': case '\f': case '\v':
+	case '\n': case '\r':
+	    match = VER_WHITE;
+	    break;
+	case '/':
+	    c = getc(fp);
+	    if (c == '/') {
+		do {
+		    c = getc(fp);
+		} while (c != '\n' && c != EOF);
+		if (c == EOF)
+		    match = VER_EOF;
+		else
+		    continue;
+	    }
+	    else if (c == '*') {
+		for (;;) {
+		    c = getc(fp);
+		    if (c == '*') {
+			do {
+			    c = getc(fp);
+			} while (c == '*');
+			if (c == '/')
+			    break;
+		    }
+		    if (c == EOF) {
+			match = VER_EOF;
+			break;
+		    }
+		}
+	    }
+	    else /* error */
+		return 0;
+	    if (match == 0)
+		continue;
+	     break;
+	case EOF:
+	    match = VER_EOF;
+	    break;
+	default:
+	    match = VER_OTHER;
+	    break;
+	}
+	if (match & VER_EOF) {
+	    if (n == 0)
+		return 0;
+	    break;
+	}
+	if (match & VER_OTHER) {
+	    if (n == 0)
+	        item[n++] = c;
+	    else
+		ungetc(c, fp);
+	    break;
+	}
+	if (first && (match & VER_WHITE))
+	    continue;
+	if (name == 0) {
+	     if ((match & (VER_CHAR | VER_NUM | VER_DOT | VER_DOL | VER_PAT)) == 0) {
+		ungetc(c, fp);
+		break;
+	     }
+	}
+	else if (first) {
+	    if ((match & (VER_CHAR | VER_DOT | VER_DOL)) == 0) {
+		ungetc(c, fp);
+		break;
+	    }
+	}
+	else if ((match & (VER_CHAR | VER_NUM | VER_DOT)) == 0) {
+	    ungetc(c, fp);
+	    break;
+	}
+	item[n++] = c;
+	first = 0;
+    }
+    item[n] = 0;
+    return 1;
+}
+
+static void tcc_load_version_script(TCCState *s1)
+{
+    struct version_def **next = &ver_def;
+    int err = 0;
+    FILE *fp = fopen(s1->version_script, "r");
+
+    if (!fp) {
+	tcc_error_noabort ("Cannot open version script: %s", s1->version_script);
+	return;
+    }
+    /* [version] { global: name; local: name; } (depend); */
+    for (;;) {
+	int status, global = 1;
+	char str[256];
+	char delim[16];
+        struct version_def *def;
+
+	if ((status = get_next_item(fp, 1, str, sizeof(str))) == 0)
+	    break;
+        def = tcc_mallocz(sizeof(struct version_def));
+	*next = def;
+	next = &def->next;
+	if (strcmp(str, "{") != 0) {
+	    def->version = tcc_strdup(str);
+	    status = get_next_item(fp, 1, str, sizeof(str));
+	}
+	if (status == 0 || strcmp(str, "{") != 0) {
+	    err = 1;
+	    break;
+	}
+	for (;;) {
+	    if (get_next_item(fp, 0, str, sizeof(str)) == 0) {
+		err = 1;
+		break;
+	    }
+	    if (strcmp(str, "}") == 0)
+		break;
+	    if (get_next_item(fp, 0, delim, sizeof(delim)) == 0) {
+		err = 1;
+		break;
+	    }
+	    if (strcmp(delim, ":") == 0) {
+		if (strcmp(str, "global") == 0)
+		    global = 1;
+		else if (strcmp(str, "local") == 0)
+		    global = 0;
+		else {
+		    err = 1;
+		    break;
+		}
+	    }
+	    else if (strcmp(delim, ";") == 0) {
+		struct version_def_list **ptr;
+		struct version_def_list *item;
+
+		if (strpbrk(str, "[!^-]*?\\") != NULL)
+		    ptr = global ? &def->global_pat : &def->local_pat;
+		else {
+		    unsigned int hash =
+			elf_hash((const unsigned char *)str) % N_VERSION_HASH;
+
+		    ptr = global ? &def->global[hash] : &def->local[hash];
+		}
+		item = tcc_malloc(sizeof(struct version_def_list));
+		item->name = tcc_strdup(str);
+		item->next = *ptr;
+		*ptr = item;
+	    }
+	    else {
+		err = 1;
+		break;
+	    }
+        }
+	if (err)
+	    break;
+	if ((status = get_next_item(fp, 1, str, sizeof(str))) == 0) {
+	    err = 1;
+	    break;
+	}
+	if (strcmp(str, ";") != 0) {
+	    def->version_depend = tcc_strdup(str);
+	    status = get_next_item(fp, 1, str, sizeof(str));
+	}
+	if (status == 0 || strcmp(str, ";") != 0 ||
+	    (def->version == NULL && def->version_depend)) {
+	    err = 1;
+	    break;
+	}
+    }
+    if (err || (ver_def && ver_def->version == NULL && ver_def->next)) {
+	tcc_error_noabort("Problem with version script: %s", s1->version_script);
+	free_version_def(&ver_def);
+    }
+    fclose(fp);
+#if 0
+#define print_list(item, str) {				\
+	    hash = def->item;				\
+	    while (hash) {				\
+		printf("  " str ": %s\n", hash->name);	\
+		hash = hash->next;			\
+	    }						\
+	}
+    {
+	int i;
+	struct version_def_list *hash;
+	struct version_def *def = ver_def;
+
+        while (def) {
+	    if (def->version) printf("version: %s\n", def->version);
+	    if (def->version_depend) printf("version depend: %s\n", def->version_depend);
+	    print_list(global_pat, "global pat");
+	    print_list(local_pat, "local pat");
+	    for (i = 0; i < N_VERSION_HASH; i++) print_list(global[i], "global");
+	    for (i = 0; i < N_VERSION_HASH; i++) print_list(local[i], "local");
+	    def = def->next;
+	}
+    }
+#endif
 }
 #endif /* !ELF_OBJ_ONLY */

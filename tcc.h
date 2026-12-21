@@ -748,6 +748,7 @@ struct TCCState {
     unsigned char rdynamic; /* if true, all symbols are exported */
     unsigned char symbolic; /* if true, resolve symbols in the current module first */
     unsigned char znodelete; /* Set DF_1_NODELETE in dynamic section */
+    unsigned char noexecstack; /* Force a non-executable PT_GNU_STACK */
     unsigned char filetype; /* file type for compilation (NONE,C,ASM) */
     unsigned char optimize; /* only to #define __OPTIMIZE__ */
     unsigned char option_pthread; /* -pthread option */
@@ -816,6 +817,7 @@ struct TCCState {
 
     char *tcc_lib_path; /* CONFIG_TCCDIR or -B option */
     char *soname; /* as specified on the command line (-soname) */
+    char *version_script; /* as specified on the command line (-Wl,-version-script=) */
     char *rpath; /* as specified on the command line (-Wl,-rpath=) */
     char *elfint; /* -Wl,-I... on command line */
     char *elf_entryname; /* "_start" unless set */
@@ -976,9 +978,12 @@ struct TCCState {
     struct sym_version *sym_versions;
     int nb_sym_to_version;
     int *sym_to_version;
+    struct version_def *ver_def;
     int dt_verneednum;
+    int dt_verdefnum;
     Section *versym_section;
     Section *verneed_section;
+    Section *verdef_section;
 #endif
 
 #ifdef TCC_IS_NATIVE

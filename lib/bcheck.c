@@ -935,174 +935,171 @@ void __bound_init(size_t *p, int mode)
     dprintf(stderr, "%s, %s(): start %s\n", __FILE__, __FUNCTION__,
             mode < 0 ? "lazy" : mode == 0 ? "normal use" : "for -run");
 
-    if (inited) {
-        WAIT_SEM();
-        goto add_bounds;
-    }
-    inited = 1;
+    if (!inited) {
+        inited = 1;
 
 #if HAVE_TLS_FUNC
 #if defined(_WIN32)
-    no_checking_key = TlsAlloc();
-    TlsSetValue(no_checking_key, &no_checking);
+        no_checking_key = TlsAlloc();
+        TlsSetValue(no_checking_key, &no_checking);
 #else
-    pthread_key_create(&no_checking_key, NULL);
-    pthread_setspecific(no_checking_key, &no_checking);
+        pthread_key_create(&no_checking_key, NULL);
+        pthread_setspecific(no_checking_key, &no_checking);
 #endif
 #endif
-    NO_CHECKING_SET(1);
+        NO_CHECKING_SET(1);
 
-    print_warn_ptr_add = getenv ("TCC_BOUNDS_WARN_POINTER_ADD") != NULL;
-    print_calls = getenv ("TCC_BOUNDS_PRINT_CALLS") != NULL;
-    print_heap = getenv ("TCC_BOUNDS_PRINT_HEAP") != NULL;
-    print_statistic = getenv ("TCC_BOUNDS_PRINT_STATISTIC") != NULL;
-    never_fatal = getenv ("TCC_BOUNDS_NEVER_FATAL") != NULL;
+        print_warn_ptr_add = getenv ("TCC_BOUNDS_WARN_POINTER_ADD") != NULL;
+        print_calls = getenv ("TCC_BOUNDS_PRINT_CALLS") != NULL;
+        print_heap = getenv ("TCC_BOUNDS_PRINT_HEAP") != NULL;
+        print_statistic = getenv ("TCC_BOUNDS_PRINT_STATISTIC") != NULL;
+        never_fatal = getenv ("TCC_BOUNDS_NEVER_FATAL") != NULL;
 
-    INIT_SEM ();
+        INIT_SEM ();
 
 #if MALLOC_REDIR
-    {
-        void *addr = mode > 0 ? RTLD_DEFAULT : RTLD_NEXT;
+        {
+            void *addr = mode > 0 ? RTLD_DEFAULT : RTLD_NEXT;
 
-        /* tcc -run required RTLD_DEFAULT. Normal usage requires RTLD_NEXT,
-           but using RTLD_NEXT with -run segfaults on MacOS in dyld as the
-           generated code segment isn't registered with dyld and hence the
-           caller image of dlsym isn't known to it */
-        *(void **) (&malloc_redir) = dlsym (addr, "malloc");
-        if (malloc_redir == NULL) {
-            dprintf(stderr, "%s, %s(): use RTLD_DEFAULT\n",
-                    __FILE__, __FUNCTION__);
-            addr = RTLD_DEFAULT;
+            /* tcc -run required RTLD_DEFAULT. Normal usage requires RTLD_NEXT,
+               but using RTLD_NEXT with -run segfaults on MacOS in dyld as the
+               generated code segment isn't registered with dyld and hence the
+               caller image of dlsym isn't known to it */
             *(void **) (&malloc_redir) = dlsym (addr, "malloc");
-        }
-        *(void **) (&calloc_redir) = dlsym (addr, "calloc");
-        *(void **) (&free_redir) = dlsym (addr, "free");
-        *(void **) (&realloc_redir) = dlsym (addr, "realloc");
-        *(void **) (&memalign_redir) = dlsym (addr, "memalign");
-        dprintf(stderr, "%s, %s(): malloc_redir %p\n",
-                __FILE__, __FUNCTION__, malloc_redir);
-        dprintf(stderr, "%s, %s(): free_redir %p\n",
-                __FILE__, __FUNCTION__, free_redir);
-        dprintf(stderr, "%s, %s(): realloc_redir %p\n",
-                __FILE__, __FUNCTION__, realloc_redir);
-        dprintf(stderr, "%s, %s(): memalign_redir %p\n",
-                __FILE__, __FUNCTION__, memalign_redir);
-        if (malloc_redir == NULL || free_redir == NULL)
-            bound_alloc_error ("Cannot redirect malloc/free");
+            if (malloc_redir == NULL) {
+                dprintf(stderr, "%s, %s(): use RTLD_DEFAULT\n",
+                        __FILE__, __FUNCTION__);
+                addr = RTLD_DEFAULT;
+                *(void **) (&malloc_redir) = dlsym (addr, "malloc");
+            }
+            *(void **) (&calloc_redir) = dlsym (addr, "calloc");
+            *(void **) (&free_redir) = dlsym (addr, "free");
+            *(void **) (&realloc_redir) = dlsym (addr, "realloc");
+            *(void **) (&memalign_redir) = dlsym (addr, "memalign");
+            dprintf(stderr, "%s, %s(): malloc_redir %p\n",
+                    __FILE__, __FUNCTION__, malloc_redir);
+            dprintf(stderr, "%s, %s(): free_redir %p\n",
+                    __FILE__, __FUNCTION__, free_redir);
+            dprintf(stderr, "%s, %s(): realloc_redir %p\n",
+                    __FILE__, __FUNCTION__, realloc_redir);
+            dprintf(stderr, "%s, %s(): memalign_redir %p\n",
+                    __FILE__, __FUNCTION__, memalign_redir);
+            if (malloc_redir == NULL || free_redir == NULL)
+                bound_alloc_error ("Cannot redirect malloc/free");
 #if HAVE_PTHREAD_CREATE
-        *(void **) (&pthread_create_redir) = dlsym (addr, "pthread_create");
-        dprintf(stderr, "%s, %s(): pthread_create_redir %p\n",
-                __FILE__, __FUNCTION__, pthread_create_redir);
-        if (pthread_create_redir == NULL)
-            bound_alloc_error ("Cannot redirect pthread_create");
+            *(void **) (&pthread_create_redir) = dlsym (addr, "pthread_create");
+            dprintf(stderr, "%s, %s(): pthread_create_redir %p\n",
+                    __FILE__, __FUNCTION__, pthread_create_redir);
+            if (pthread_create_redir == NULL)
+                bound_alloc_error ("Cannot redirect pthread_create");
 #endif
 #if HAVE_SIGNAL
-        *(void **) (&signal_redir) = dlsym (addr, "signal");
-        dprintf(stderr, "%s, %s(): signal_redir %p\n",
-                __FILE__, __FUNCTION__, signal_redir);
-        if (signal_redir == NULL)
-            bound_alloc_error ("Cannot redirect signal");
+            *(void **) (&signal_redir) = dlsym (addr, "signal");
+            dprintf(stderr, "%s, %s(): signal_redir %p\n",
+                    __FILE__, __FUNCTION__, signal_redir);
+            if (signal_redir == NULL)
+                bound_alloc_error ("Cannot redirect signal");
 #endif
 #if HAVE_SIGACTION
-        *(void **) (&sigaction_redir) = dlsym (addr, "sigaction");
-        dprintf(stderr, "%s, %s(): sigaction_redir %p\n",
-                __FILE__, __FUNCTION__, sigaction_redir);
-        if (sigaction_redir == NULL)
-            bound_alloc_error ("Cannot redirect sigaction");
+            *(void **) (&sigaction_redir) = dlsym (addr, "sigaction");
+            dprintf(stderr, "%s, %s(): sigaction_redir %p\n",
+                    __FILE__, __FUNCTION__, sigaction_redir);
+            if (sigaction_redir == NULL)
+                bound_alloc_error ("Cannot redirect sigaction");
 #endif
 #if HAVE_FORK
-        *(void **) (&fork_redir) = dlsym (addr, "fork");
-        dprintf(stderr, "%s, %s(): fork_redir %p\n",
-                __FILE__, __FUNCTION__, fork_redir);
-        if (fork_redir == NULL)
-            bound_alloc_error ("Cannot redirect fork");
+            *(void **) (&fork_redir) = dlsym (addr, "fork");
+            dprintf(stderr, "%s, %s(): fork_redir %p\n",
+                    __FILE__, __FUNCTION__, fork_redir);
+            if (fork_redir == NULL)
+                bound_alloc_error ("Cannot redirect fork");
 #endif
-    }
+        }
 #endif
 
 #ifdef __linux__
-    {
-        FILE *fp;
-        unsigned char found;
-        unsigned long start;
-        unsigned long end;
-        unsigned long ad =
-            (unsigned long) __builtin_return_address(0);
-        char line[1000];
+        {
+            FILE *fp;
+            unsigned char found;
+            unsigned long start;
+            unsigned long end;
+            unsigned long ad =
+                (unsigned long) __builtin_return_address(0);
+            char line[1000];
 
-        /* Display exec name. Usefull when a lot of code is compiled with tcc */
-        fp = fopen ("/proc/self/comm", "r");
-        if (fp) {
-            memset (exec, 0, sizeof(exec));
-            fread (exec, 1, sizeof(exec) - 2, fp);
-            if (strchr(exec,'\n'))
-                *strchr(exec,'\n') = '\0';
-            strcat (exec, ":");
-            fclose (fp);
-        }
-        /* check if dlopen is used (is threre a better way?) */ 
-        found = 0;
-        fp = fopen ("/proc/self/maps", "r");
-        if (fp) {
-            while (fgets (line, sizeof(line), fp)) {
-                if (sscanf (line, "%lx-%lx", &start, &end) == 2 &&
-                            ad >= start && ad < end) {
-                    found = 1;
-                    break;
-                }
-                if (strstr (line,"[heap]"))
-                    break;
+            /* Display exec name. Usefull when a lot of code is compiled with tcc */
+            fp = fopen ("/proc/self/comm", "r");
+            if (fp) {
+                memset (exec, 0, sizeof(exec));
+                fread (exec, 1, sizeof(exec) - 2, fp);
+                if (strchr(exec,'\n'))
+                    *strchr(exec,'\n') = '\0';
+                strcat (exec, ":");
+                fclose (fp);
             }
-            fclose (fp);
+            /* check if dlopen is used (is threre a better way?) */
+            found = 0;
+            fp = fopen ("/proc/self/maps", "r");
+            if (fp) {
+                while (fgets (line, sizeof(line), fp)) {
+                    if (sscanf (line, "%lx-%lx", &start, &end) == 2 &&
+                                ad >= start && ad < end) {
+                        found = 1;
+                        break;
+                    }
+                    if (strstr (line,"[heap]"))
+                        break;
+                }
+                fclose (fp);
+            }
+            if (found == 0) {
+                use_sem = 1;
+                no_strdup = 1;
+            }
         }
-        if (found == 0) {
-            use_sem = 1;
-            no_strdup = 1;
-        }
-    }
 #endif
 
-    WAIT_SEM ();
+        WAIT_SEM ();
 
 #if HAVE_CTYPE
 #ifdef __APPLE__
-    tree = splay_insert((size_t) &_DefaultRuneLocale,
-                        sizeof (_DefaultRuneLocale), tree);
+        tree = splay_insert((size_t) &_DefaultRuneLocale,
+                            sizeof (_DefaultRuneLocale), tree);
 #else
-    /* XXX: Does not work if locale is changed */
-    tree = splay_insert((size_t) __ctype_b_loc(),
-                        sizeof (unsigned short *), tree);
-    tree = splay_insert((size_t) (*__ctype_b_loc() - 128),
-                        384 * sizeof (unsigned short), tree);
-    tree = splay_insert((size_t) __ctype_tolower_loc(),
-                        sizeof (__int32_t *), tree);
-    tree = splay_insert((size_t) (*__ctype_tolower_loc() - 128),
-                        384 * sizeof (__int32_t), tree);
-    tree = splay_insert((size_t) __ctype_toupper_loc(),
-                        sizeof (__int32_t *), tree);
-    tree = splay_insert((size_t) (*__ctype_toupper_loc() - 128),
-                        384 * sizeof (__int32_t), tree);
+        /* XXX: Does not work if locale is changed */
+        tree = splay_insert((size_t) __ctype_b_loc(),
+                            sizeof (unsigned short *), tree);
+        tree = splay_insert((size_t) (*__ctype_b_loc() - 128),
+                            384 * sizeof (unsigned short), tree);
+        tree = splay_insert((size_t) __ctype_tolower_loc(),
+                            sizeof (__int32_t *), tree);
+        tree = splay_insert((size_t) (*__ctype_tolower_loc() - 128),
+                            384 * sizeof (__int32_t), tree);
+        tree = splay_insert((size_t) __ctype_toupper_loc(),
+                            sizeof (__int32_t *), tree);
+        tree = splay_insert((size_t) (*__ctype_toupper_loc() - 128),
+                            384 * sizeof (__int32_t), tree);
 #endif
 #endif
 #if HAVE_ERRNO
-    tree = splay_insert((size_t) (&errno), sizeof (int), tree);
+        tree = splay_insert((size_t) (&errno), sizeof (int), tree);
 #endif
-
-add_bounds:
-    if (!p)
-        goto no_bounds;
-
-    /* add all static bound check values */
-    while (p[0] != 0) {
-        tree = splay_insert(p[0], p[1], tree);
-#if BOUND_DEBUG
-        dprintf(stderr, "%s, %s(): static var %p 0x%lx\n",
-                __FILE__, __FUNCTION__,
-                (void *) p[0], (unsigned long) p[1]);
-#endif
-        p += 2;
+    } else {
+        WAIT_SEM ();
     }
-no_bounds:
+
+    if (p) {
+        /* add all static bound check values */
+        while (p[0] != 0) {
+            tree = splay_insert(p[0], p[1], tree);
+#if BOUND_DEBUG
+            dprintf(stderr, "%s, %s(): static var %p 0x%lx\n",
+                    __FILE__, __FUNCTION__,
+                    (void *) p[0], (unsigned long) p[1]);
+#endif
+            p += 2;
+        }
+    }
 
     POST_SEM ();
     NO_CHECKING_SET(0);
@@ -1377,14 +1374,13 @@ bound_sig signal(int signum, bound_sig handler)
 
     dprintf (stderr, "%s, %s() %d %p\n", __FILE__, __FUNCTION__,
              signum, handler);
-    retval = signal_redir(signum, handler ? signal_handler : handler);
+    retval = signal_redir(signum, handler != SIG_DFL && handler != SIG_IGN
+				  ? signal_handler : handler);
     if (retval != SIG_ERR) {
         if (bound_sig_used[signum])
             retval = bound_sig_data[signum].signal_handler;
-        if (handler) {
-            bound_sig_used[signum] = 1;
-            bound_sig_data[signum].signal_handler = handler;
-        }
+        bound_sig_used[signum] = 1;
+        bound_sig_data[signum].signal_handler = handler;
     }
     return retval;
 }
@@ -1420,7 +1416,7 @@ int sigaction(int signum, const struct sigaction *act, struct sigaction *oldact)
         nact = *act;
         if (nact.sa_flags & SA_SIGINFO)
             nact.sa_sigaction = sig_sigaction;
-        else
+        else if (nact.sa_handler != SIG_DFL && nact.sa_handler != SIG_IGN)
             nact.sa_handler = sig_handler;
         retval = sigaction_redir(signum, &nact, &oact);
     }
@@ -1486,6 +1482,8 @@ void *__bound_malloc(size_t size, const void *caller)
         }
     }
 #endif
+    if (size >= ((size_t)-1 >> 1))
+	return NULL;
     /* we allocate one more byte to ensure the regions will be
        separated by at least one byte. With the glibc malloc, it may
        be in fact not necessary */
@@ -1515,6 +1513,8 @@ void *__bound_memalign(size_t align, size_t size, const void *caller)
 {
     void *ptr;
 
+    if (size >= ((size_t)-1 >> 1))
+	return NULL;
 #if HAVE_MEMALIGN
     /* we allocate one more byte to ensure the regions will be
        separated by at least one byte. With the glibc malloc, it may
@@ -1606,6 +1606,8 @@ void *__bound_realloc(void *ptr, size_t size, const void *caller)
         return NULL;
     }
 
+    if (size >= ((size_t)-1 >> 1))
+	return NULL;
     new_ptr = BOUND_REALLOC (ptr, size + 1);
     dprintf(stderr, "%s, %s(): %p, 0x%lx\n",
             __FILE__, __FUNCTION__, new_ptr, (unsigned long)size);
@@ -1651,6 +1653,8 @@ void *__bound_calloc(size_t nmemb, size_t size)
         }
     }
 #endif
+    if (size >= ((size_t)-1 >> 1))
+	return NULL;
     ptr = BOUND_MALLOC(size + 1);
     dprintf (stderr, "%s, %s(): %p, 0x%lx\n",
              __FILE__, __FUNCTION__, ptr, (unsigned long)size);

@@ -39,7 +39,7 @@ void *__va_arg(__builtin_va_list ap,
             ap->gp_offset += size;
             return ap->reg_save_area + ap->gp_offset - size;
         }
-        goto use_overflow_area;
+        break;
 
     case __va_float_reg:
         if (ap->fp_offset < 128 + 48) {
@@ -53,17 +53,17 @@ void *__va_arg(__builtin_va_list ap,
                 return ap->reg_save_area + ap->fp_offset - 32;
             }
         }
-        goto use_overflow_area;
+        break;
 
     case __va_stack:
-    use_overflow_area:
-        ap->overflow_arg_area += size;
-        ap->overflow_arg_area = (char*)((long long)(ap->overflow_arg_area + align - 1) & -align);
-        return ap->overflow_arg_area - size;
+        break;
 
     default: /* should never happen */
         abort();
         return 0;
     }
+    ap->overflow_arg_area += size;
+    ap->overflow_arg_area = (char*)((long long)(ap->overflow_arg_area + align - 1) & -align);
+    return ap->overflow_arg_area - size;
 }
 #endif
