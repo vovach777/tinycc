@@ -1,20 +1,22 @@
 #!/usr/bin/env python3
 """
-Dumb ABI-driven materializer for TinyCC TCC_TARGET_PCCIR (.pccir / ELF64 .pccir).
+Dumb contract-driven materializer for TinyCC TCC_TARGET_PCCIR (.pccir / ELF64 .pccir).
 
 Zero knowledge of LibPy internals: all runtime init, memory access templates
 (ld.*/st.*/ldu.*/stu.*/asg.*), heap/lifecycle ops, and external C symbol bindings
-come verbatim from a single-line, indent-free ABI resource header (libpy_abi.h).
+come verbatim from the single contract source tools/crt0.py — CRT0_INIT,
+CRT0_SYMS / CRT0_FNS tables, and @intrinsic / @pure / @const decorators,
+all inspected statically via AST (the module is never executed here).
 
 Missing ABI templates or unresolved external C symbols fail at link/materialize
 time with AbiLinkError (never NameError at runtime).
 
 API:
-  - load_abi(path: Optional[str] = None) -> AbiSpec
+  - load_crt0(crt0_path: Optional[str] = None) -> AbiSpec
   - materialize_pccir(text: str, abi: Optional[AbiSpec] = None) -> str
   - materialize_elf(raw: bytes, abi: Optional[AbiSpec] = None) -> str
   - materialize_file(path: str, abi: Optional[AbiSpec] = None) -> str
-  - CLI: pccir_to_py.py [--abi path/to/libpy_abi.h] [input.o|input.pccir] [output.py]
+  - CLI: pccir_to_py.py [--crt0 path/to/crt0.py] [input.o|input.pccir] [output.py]
 """
 from __future__ import annotations
 
@@ -172,82 +174,6 @@ class AbiSpec:
         raise AbiLinkError(f"Unresolved external symbol '{name}' (not in ABI {self.source_path})")
 
 
-_PRAGMA_ANY_RE = re.compile(r"^#\s*pragma\s+pyabi\b")
-_PRAGMA_VERSION_RE = re.compile(r"^#\s*pragma\s+pyabi\s+version\s+(\d+)\s*$")
-_PRAGMA_INIT_RE = re.compile(r'^#\s*pragma\s+pyabi\s+init\s+(".*")\s*$')
-_PRAGMA_KV_RE = re.compile(r'^#\s*pragma\s+pyabi\s+(op|sym|fn)\s+([A-Za-z_][A-Za-z0-9_.]*)\s+(".*")\s*$')
-
-
-def _check_single_line(kind: str, key: str, snippet: str, path: str, lineno: int) -> str:
-    if "\n" in snippet or "\r" in snippet:
-        raise AbiLinkError(f"{path}:{lineno}: ABI {kind} '{key}' must be single-line")
-    if snippet != snippet.lstrip(" \t"):
-        raise AbiLinkError(f"{path}:{lineno}: ABI {kind} '{key}' must not have leading indentation")
-    return snippet
-
-
-def find_default_abi() -> Path:
-    env = os.environ.get("LIBPY_ABI")
-    if env:
-        p = Path(env)
-        if p.is_file():
-            return p
-        raise AbiLinkError(f"LIBPY_ABI={env!r} does not exist")
-    libpy_root = os.environ.get("LIBPY_ROOT")
-    if libpy_root:
-        cand = Path(libpy_root) / "libpy" / "include" / "libpy_abi.h"
-        if cand.is_file():
-            return cand
-    here = Path(__file__).resolve().parent.parent / "include" / "libpy_abi.h"
-    if here.is_file():
-        return here
-    raise AbiLinkError(f"Default ABI resource not found at {here} (set --abi or LIBPY_ABI)")
-
-
-def load_abi(path: Optional[str] = None) -> AbiSpec:
-    abi_path = Path(path) if path else find_default_abi()
-    if not abi_path.is_file():
-        raise AbiLinkError(f"ABI resource not found: {abi_path}")
-
-    spec = AbiSpec(source_path=str(abi_path))
-    for lineno, raw in enumerate(abi_path.read_text(encoding="utf-8").splitlines(), 1):
-        line = raw.strip()
-        if not _PRAGMA_ANY_RE.match(line):
-            continue
-        m = _PRAGMA_VERSION_RE.match(line)
-        if m:
-            spec.version = int(m.group(1))
-            continue
-        m = _PRAGMA_INIT_RE.match(line)
-        if m:
-            try:
-                val = ast.literal_eval(m.group(1))
-            except (SyntaxError, ValueError) as exc:
-                raise AbiLinkError(f"{abi_path}:{lineno}: invalid init string literal: {exc}") from exc
-            spec.inits.append(_check_single_line("init", f"line {lineno}", val, str(abi_path), lineno))
-            continue
-        m = _PRAGMA_KV_RE.match(line)
-        if m:
-            kind, key, lit = m.groups()
-            try:
-                val = ast.literal_eval(lit)
-            except (SyntaxError, ValueError) as exc:
-                raise AbiLinkError(f"{abi_path}:{lineno}: invalid {kind} '{key}' string literal: {exc}") from exc
-            snip = _check_single_line(kind, key, val, str(abi_path), lineno)
-            if kind == "op":
-                spec.ops[key] = snip
-            elif kind == "sym":
-                spec.syms[key] = snip
-            elif kind == "fn":
-                spec.fns[key] = snip
-            continue
-        raise AbiLinkError(f"{abi_path}:{lineno}: malformed #pragma pyabi directive: {line!r}")
-
-    if spec.version <= 0:
-        raise AbiLinkError(f"ABI resource {abi_path} missing '#pragma pyabi version <N>'")
-    return spec
-
-
 def find_default_crt0() -> Path:
     env = os.environ.get("TCC_CRT0")
     if env:
@@ -310,8 +236,9 @@ def _ast_inline_template(fn_node: ast.FunctionDef, params: List[str], path: str)
     return tmpl
 
 
-def load_crt0(crt0_path: Optional[str] = None, sym_abi_path: Optional[str] = None) -> AbiSpec:
-    """Load intrinsics statically from crt0.py decorators (@intrinsic, @pure, @const) via AST."""
+def load_crt0(crt0_path: Optional[str] = None) -> AbiSpec:
+    """Load the full contract statically from crt0.py via AST: CRT0_ABI_VERSION,
+    CRT0_INIT, CRT0_SYMS / CRT0_FNS tables, and @intrinsic / @pure / @const decorators."""
     cpath = Path(crt0_path) if crt0_path else find_default_crt0()
     if not cpath.is_file():
         raise AbiLinkError(f"crt0 resource not found: {cpath}")
@@ -319,7 +246,7 @@ def load_crt0(crt0_path: Optional[str] = None, sym_abi_path: Optional[str] = Non
     tree = ast.parse(cpath.read_text(encoding="utf-8"), filename=str(cpath))
     spec = AbiSpec(source_path=str(cpath))
 
-    # Read CRT0_ABI_VERSION and CRT0_INIT statically
+    # Read CRT0_ABI_VERSION, CRT0_INIT, CRT0_SYMS and CRT0_FNS statically
     for node in tree.body:
         if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
             tname = node.targets[0].id
@@ -330,6 +257,16 @@ def load_crt0(crt0_path: Optional[str] = None, sym_abi_path: Optional[str] = Non
                 if not isinstance(inits, list) or not all(isinstance(s, str) for s in inits):
                     raise AbiLinkError(f"{cpath}:{node.lineno}: CRT0_INIT must be a list of strings")
                 spec.inits.extend(inits)
+            elif tname in ("CRT0_SYMS", "CRT0_FNS"):
+                table = ast.literal_eval(node.value)
+                if not isinstance(table, dict) or not all(
+                    isinstance(k, str) and isinstance(v, str) for k, v in table.items()
+                ):
+                    raise AbiLinkError(f"{cpath}:{node.lineno}: {tname} must be a dict of string -> string")
+                if tname == "CRT0_SYMS":
+                    spec.syms.update(table)
+                else:
+                    spec.fns.update(table)
 
     if spec.version <= 0:
         raise AbiLinkError(f"{cpath}: missing CRT0_ABI_VERSION")
@@ -386,11 +323,6 @@ def load_crt0(crt0_path: Optional[str] = None, sym_abi_path: Optional[str] = Non
         )
 
     spec.ops.setdefault("sj.exc", "_LongJmp")
-
-    # Load C external symbol bindings (libc/libm/stdio) from ABI header if available
-    sym_abi = load_abi(sym_abi_path) if sym_abi_path else load_abi()
-    spec.syms.update(sym_abi.syms)
-    spec.fns.update(sym_abi.fns)
     return spec
 
 
@@ -2015,19 +1947,12 @@ def exec_module(
 
 def main() -> None:
     args = sys.argv[1:]
-    abi_path: Optional[str] = None
     crt0_path: Optional[str] = None
-    while len(args) >= 2 and args[0] in ("--abi", "--crt0"):
-        if args[0] == "--abi":
-            abi_path = args[1]
-        else:
-            crt0_path = args[1]
+    while len(args) >= 2 and args[0] == "--crt0":
+        crt0_path = args[1]
         args = args[2:]
     try:
-        if abi_path is not None:
-            abi = load_abi(abi_path)
-        else:
-            abi = load_crt0(crt0_path)
+        abi = load_crt0(crt0_path)
         if len(args) >= 1:
             py_src = materialize_file(args[0], abi=abi)
         else:
