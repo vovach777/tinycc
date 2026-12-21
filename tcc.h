@@ -787,6 +787,7 @@ struct TCCState {
     unsigned char char_is_unsigned;
     unsigned char leading_underscore;
     unsigned char ms_extensions; /* allow nested named struct w/o identifier behave like unnamed */
+    unsigned char packed_scalar_typedef; /* packed on a non-struct typedef lowers its alignment to 1 */
     unsigned char dollars_in_identifiers;  /* allows '$' char in identifiers */
     unsigned char ms_bitfields; /* if true, emulate MS algorithm for aligning bitfields */
     unsigned char reverse_funcargs; /* if true, evaluate last function arg first */
@@ -1117,8 +1118,12 @@ struct filespec {
 #define VT_TYPEDEF 0x00004000  /* typedef definition */
 #define VT_INLINE  0x00008000  /* inline definition */
 #define VT_TLS     0x00010000  /* thread-local storage */
-#define VT_RALIGN_SHIFT 17     /* poisoned/unaligned qualifier: 0=aligned, 1=1B, 2=2B, 3=4B */
-#define VT_RALIGN_MASK  (3 << VT_RALIGN_SHIFT)
+#define VT_ALIGN_SHIFT 17      /* alignment override in the type: 0 = natural, 1..7 -> 1..64 bytes */
+#define VT_ALIGN_MASK  (7 << VT_ALIGN_SHIFT)
+/* alignment model (docs/PYGEN.md): an override below the natural alignment
+   is a poison; the RALIGN names are views of the same carrier */
+#define VT_RALIGN_SHIFT VT_ALIGN_SHIFT
+#define VT_RALIGN_MASK  VT_ALIGN_MASK
 #define VT_RALIGN_1     (1 << VT_RALIGN_SHIFT)
 #define VT_RALIGN_2     (2 << VT_RALIGN_SHIFT)
 #define VT_RALIGN_4     (3 << VT_RALIGN_SHIFT)
@@ -1142,7 +1147,7 @@ struct filespec {
 
 /* type mask (except storage) */
 #define VT_STORAGE (VT_EXTERN | VT_STATIC | VT_TYPEDEF | VT_INLINE | VT_TLS)
-#define VT_TYPE (~(VT_STORAGE|VT_STRUCT_MASK))
+#define VT_TYPE (~(VT_STORAGE|VT_STRUCT_MASK|VT_ALIGN_MASK))
 
 /* symbol was created by tccasm.c first */
 #define VT_ASM (VT_VOID | 4 << VT_STRUCT_SHIFT)

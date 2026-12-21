@@ -3111,6 +3111,15 @@ static int type_native_align(CType *type)
     return a;
 }
 
+/* The alignment override carried by the type is a poison only when it is
+   below the natural alignment; returns its bytes then, else 0 (an override
+   above natural is a proven stronger alignment, not a poison). */
+static int type_poison(CType *type)
+{
+    int b = VT_RALIGN_BYTES(type->t);
+    return b && b < type_native_align(type) ? b : 0;
+}
+
 static void set_type_ralign(CType *type, int ralign_bits);
 
 /* Target max_align_t alignment (matches <stddef.h>: union { long long; long double; }). */
@@ -3222,7 +3231,7 @@ static void set_ptr_effective_align(CType *pt, int eff_align)
         CType decl_t;
         while (elem->t & VT_ARRAY_MASK)
             elem = pointed_type(elem);
-        dst_ralign = VT_RALIGN_CODE(elem->t) ? VT_RALIGN_BYTES(elem->t) : 0;
+        dst_ralign = type_poison(elem);
         nat_a = type_native_align(elem);
         decl_t = *elem;
         decl_t.t &= ~VT_RALIGN_MASK;
@@ -4002,7 +4011,7 @@ ST_FUNC int type_size(CType *type, int *a)
             ts = type_size(&s->type, a);
             if (s->c < 0)
                 return s->c;
-            return ts * s->c;
+            sz = ts * s->c;
         } else {
             *a = PTR_SIZE;
             sz = PTR_SIZE;
@@ -4035,11 +4044,8 @@ ST_FUNC int type_size(CType *type, int *a)
         *a = 1;
         sz = 1;
     }
-    if (VT_RALIGN_CODE(type->t)) {
-        int ra = VT_RALIGN_BYTES(type->t);
-        if (ra < *a)
-            *a = ra;
-    }
+    if (type->t & VT_ALIGN_MASK)
+        *a = 1 << (((type->t & VT_ALIGN_MASK) >> VT_ALIGN_SHIFT) - 1);
     return sz;
 }
 
@@ -4179,7 +4185,7 @@ static void verify_assign_cast(CType *dt)
         for (qualwarn = lvl = 0;; ++lvl) {
             if ((type2->t & ~type1->t) & VT_QUAL)
                 qualwarn = 1;
-            if (lvl > 0 && VT_RALIGN_CODE(type1->t) != VT_RALIGN_CODE(type2->t))
+            if (lvl > 0 && type_poison(type1) != type_poison(type2))
                 tcc_error("assignment discards alignment from nested pointer target type");
             dbt = type1->t & (VT_BTYPE|VT_LONG);
             sbt = type2->t & (VT_BTYPE|VT_LONG);
@@ -4773,7 +4779,7 @@ static void struct_layout(CType *type, AttributeDef *ad)
             bit_size = -1;
         size = type_size(&f->type, &align);
         a = f->a.aligned ? 1 << (f->a.aligned - 1) : 0;
-        if (a && type_ralign(&f->type) && a > VT_RALIGN_BYTES(type_ralign(&f->type)))
+        if (a && type_poison(&f->type) && a > type_poison(&f->type))
             tcc_error("cannot raise alignment of __unaligned/packed type with aligned(%d)", a);
         /* like gcc: aligned() on a member only raises; lowering needs packed */
         packed = 0;
@@ -6006,7 +6012,7 @@ ST_FUNC void indir(void)
     if (!(vtop->type.t & (VT_ARRAY | VT_VLA))
         && (vtop->type.t & VT_BTYPE) != VT_FUNC) {
         vtop->r |= VT_LVAL;
-        if (VT_RALIGN_CODE(vtop->type.t))
+        if (type_poison(&vtop->type))
             vtop->r |= VT_UNALIGNED;
         /* if bound checking, the referenced pointer must be checked */
 #ifdef CONFIG_TCC_BCHECK
@@ -6644,7 +6650,7 @@ ST_FUNC void unary(void)
                     int src_poisoned, nat_a;
                     while (elem->t & VT_ARRAY_MASK)
                         elem = pointed_type(elem);
-                    src_poisoned = (VT_RALIGN_CODE(elem->t) != 0);
+                    src_poisoned = (type_poison(elem) != 0);
                     nat_a = type_native_align(elem);
                     if (!src_poisoned && ((uint64_t)n_val < (uint64_t)nat_a || eff_n < (uint64_t)nat_a))
                         tcc_error("alignment argument (%lld) must be a multiple of target type alignment (%d)",
@@ -9304,7 +9310,7 @@ static void decl_initializer_alloc(CType *type, AttributeDef *ad, int r,
     /* take into account specified alignment if bigger; lowering or raising poisoned is an error */
     if (ad->a.aligned) {
 	int speca = 1 << (ad->a.aligned - 1);
-        if (type_ralign(type) && speca > VT_RALIGN_BYTES(type_ralign(type)))
+        if (type_poison(type) && speca > type_poison(type))
             tcc_error("cannot raise alignment of __unaligned/packed type with aligned(%d)", speca);
         /* like gcc: aligned() on an object only raises */
         if (speca > align)
@@ -9885,35 +9891,34 @@ static int decl(int l)
 		    sym->type = type;
 		} else if (type.t & VT_TYPEDEF) {
                     int td_bt = type.t & VT_BTYPE;
-                    if (ad.a.aligned) {
-                        int nat_a = 1;
-                        int req_a = 1 << (ad.a.aligned - 1);
-                        CType tmp_t;
-                        if (type_ralign(&type) && req_a > VT_RALIGN_BYTES(type_ralign(&type)))
-                            tcc_error("cannot raise alignment of __unaligned/packed type with aligned(%d)", req_a);
-                        tmp_t = type;
-                        tmp_t.t &= ~(VT_TYPEDEF | VT_RALIGN_MASK);
-                        if (type_size(&tmp_t, &nat_a) > 0) {
-                            /* like gcc: a typedef may lower alignment; the type
-                               becomes poisoned with the known alignment (1/2/4) */
-                            if (req_a < nat_a && !(type.t & VT_ARRAY_MASK))
-                                type.t = (type.t & ~VT_RALIGN_MASK) | ralign_encode(req_a, nat_a);
-                            if (req_a > nat_a && td_bt != VT_STRUCT)
-                                tcc_error("aligned(%d) on scalar typedef is not supported (natural alignment is %d)", req_a, nat_a);
-                        }
-                    }
-                    if (ad.a.packed) {
-                        if (td_bt == VT_STRUCT) {
-                            const char *kw = IS_UNION(type.t) ? "union" : "struct";
-                            tcc_error("packed must be specified in the %s definition; "
-                                      "to access an object at an unaligned address use '%s __unaligned *'", kw, kw);
-                        } else if (!IS_ENUM(type.t)) {
-                            /* Scalar packed typedef is an alias for __unaligned poisoning */
-                            set_type_ralign(&type, VT_RALIGN_1);
-                        }
+                    if (ad.a.aligned && type_poison(&type)
+                        && (1 << (ad.a.aligned - 1)) > type_poison(&type))
+                        tcc_error("cannot raise alignment of __unaligned/packed type with aligned(%d)",
+                                  1 << (ad.a.aligned - 1));
+                    if (ad.a.packed && td_bt == VT_STRUCT) {
+                        const char *kw = IS_UNION(type.t) ? "union" : "struct";
+                        tcc_error("packed must be specified in the %s definition; "
+                                  "to access an object at an unaligned address use '%s __unaligned *'", kw, kw);
                     }
                     /* save typedefed type  */
                     /* XXX: test storage specifiers ? */
+                    if (ad.a.aligned) {
+                        if (ad.a.aligned > 7)
+                            tcc_error("aligned(%d) on a typedef is not supported (maximum 64)",
+                                      1 << (ad.a.aligned - 1));
+                        type.t = (type.t & ~VT_ALIGN_MASK) | ad.a.aligned << VT_ALIGN_SHIFT;
+                        ad.a.aligned = 0;
+                    }
+                    if (ad.a.packed && (type.t & VT_BTYPE) != VT_STRUCT) {
+                        /* packed on a scalar/pointer/array typedef: a tcc
+                           extension (alignment 1 carried by the type), or
+                           ignored like gcc with -fno-packed-scalar-typedef */
+                        if (!tcc_state->packed_scalar_typedef)
+                            tcc_warning("'packed' attribute ignored");
+                        else if (!(type.t & VT_ALIGN_MASK))
+                            type.t |= 1 << VT_ALIGN_SHIFT;
+                        ad.a.packed = 0;
+                    }
                     sym = sym_find(v);
                     if (sym && sym->sym_scope == local_scope) {
                         if (!is_compatible_types(&sym->type, &type)

@@ -1,0 +1,8 @@
+163_packed_scalar_typedef_gcc.c:5: warning: 'packed' attribute ignored
+163_packed_scalar_typedef_gcc.c:6: warning: 'packed' attribute ignored
+163_packed_scalar_typedef_gcc.c:7: warning: 'packed' attribute ignored
+163_packed_scalar_typedef_gcc.c:8: warning: 'packed' attribute ignored
+int: 4 P1=8/4/4
+ptr: 8 P2=16/8/8
+arr: 4 P3=12/4/4
+sh: 2
