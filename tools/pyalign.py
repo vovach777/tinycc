@@ -388,8 +388,8 @@ class Align:
         return f"{self.f.file or '?'}:{line or '?'}"
 
     def align_report(self, opts):
-        """Refuted claims (errors unless --align-refuted=warn) and, with -Walign, the
-        claims the compiler itself turned into a fork or a slow path."""
+        """Refuted claims: errors unless --align-refuted=warn.  -Walign (a debug aid of
+        the cross compiler) lives in tools/pydebug.py."""
         msgs = []
         for i, n, f in self.refuted:
             line = self.f.body[i].line
@@ -398,21 +398,4 @@ class Align:
             msgs.append(("error" if not opts.refuted_warn else "warning",
                          f"{self.where(line)}: the cast claims alignment {n}, but the "
                          f"address {known} ({self.f.name})"))
-        if opts.warn_align:
-            # the point of infection: a cast whose accesses the compiler itself sent to a
-            # fork or to the slow path (declared __unaligned / packed stays silent)
-            how = {}
-            for i, f in self.acc_fact.items():
-                info = self.roots.get(f[0])
-                if info is None or info["kind"] != "claim":
-                    continue
-                d = self.acc_dec.get(i)
-                if d == "slow" or (isinstance(d, tuple) and d[1] not in self.flag_of):
-                    how.setdefault(f[0], set()).add("slow path")
-                elif isinstance(d, tuple):
-                    how.setdefault(f[0], set()).add("fork")
-            for root, hs in sorted(how.items(), key=lambda kv: self.roots[kv[0]]["at"]):
-                info = self.roots[root]
-                msgs.append(("warning", f"{self.where(info['line'])}: alignment {info['n']} of "
-                             f"the cast is not proven: {' and '.join(sorted(hs))} ({self.f.name})"))
         return msgs

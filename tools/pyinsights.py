@@ -114,6 +114,10 @@ def main(argv):
         _, funcs, gens, *_ = pymat.analyze(open(o.elf, "rb").read(), o.libpy, opts)
     except pymat.PymatError as e:
         sys.exit(f"pyinsights: {o.elf}: {e}")
+    if not any(f.line for f in funcs):
+        print("pyinsights: no source positions in the IR: a compiler built without "
+              "CONFIG_PYGEN_DEBUG (the debug aids are the cross compiler's)", file=sys.stderr)
+        sys.exit(2)
     by_file = defaultdict(lambda: defaultdict(list))
     for g in gens:
         for line, ns in insights(g, o.all).items():

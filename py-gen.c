@@ -91,9 +91,12 @@ ST_DATA const int reg_classes[NB_REGS] = {
 /* ------------------------------------------------------------------ */
 /* text emission */
 
+#ifdef CONFIG_PYGEN_DEBUG
 static int py_line = -1;
 static const char *py_file;
+#endif
 
+#ifdef CONFIG_PYGEN_DEBUG
 static void py_raw(const char *s, int n)
 {
     if (ind + n > cur_text_section->data_allocated)
@@ -101,11 +104,15 @@ static void py_raw(const char *s, int n)
     memcpy(cur_text_section->data + ind, s, n);
     ind += n;
 }
+#endif
 
 /* the source position of the next instruction: `.file "name"` / `.line N`
-   (pymat reports alignment diagnostics with it) */
+   (pymat reports alignment diagnostics with it).  Debug only: the cross
+   compiler has it (CONFIG_PYGEN_DEBUG, Makefile DEF-py); the compiler built
+   into Python goes without it (Vladimir's rule of 21.12). */
 static void py_position(void)
 {
+#ifdef CONFIG_PYGEN_DEBUG
     char buf[300];
     int n;
     if (!file)
@@ -122,6 +129,7 @@ static void py_position(void)
         n = snprintf(buf, sizeof buf, ".line %d\n", py_line);
         py_raw(buf, n);
     }
+#endif
 }
 
 static void py_emit(const char *fmt, ...)
@@ -736,7 +744,9 @@ ST_FUNC void gfunc_prolog(Sym *func_sym)
 
     loc = 0;
     py_emit(".func %s", funcname);
+#ifdef CONFIG_PYGEN_DEBUG
     py_file = NULL;
+#endif
     if ((func_vt.t & VT_BTYPE) == VT_STRUCT) {
         /* the hidden structure-return pointer is the first parameter */
         loc -= PTR_SIZE;
