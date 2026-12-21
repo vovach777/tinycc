@@ -1,0 +1,35 @@
+#!/bin/sh
+# pygen stage gates that exist so far (docs/PYGEN.md). Usage: tests/pygen/run.sh [py-tcc]
+set -e
+here=$(cd "$(dirname "$0")" && pwd)
+top=$(cd "$here/../.." && pwd)
+PYTCC=${1:-$top/py-tcc}
+PYMAT="python3 $top/tools/pymat.py"
+CC=${CC:-gcc}
+t=$(mktemp -d); trap 'rm -rf "$t"' EXIT
+
+# stage 1: return 42 through compile -> link -> materialize -> run
+$PYTCC -nostdlib "$here/return42.c" -o "$t/r42"
+$PYMAT "$t/r42" -o "$t/r42.py"
+rc=0; python3 "$t/r42.py" || rc=$?
+[ "$rc" = 42 ] || { echo "FAIL return42: exit $rc"; exit 1; }
+echo "PASS return42"
+
+# stage 1: straight-line integer arithmetic against gcc -fwrapv
+$PYTCC -nostdlib "$here/arith1.c" -o "$t/a1"
+$PYMAT "$t/a1" -o "$t/arith1.py"
+$CC -O1 -fwrapv -I"$here" "$here/arith1_ref.c" -o "$t/ref"
+"$t/ref" > "$t/ref.txt"
+python3 - "$t" <<'PY'
+import sys, importlib.util
+t = sys.argv[1]
+spec = importlib.util.spec_from_file_location("arith1", t + "/arith1.py")
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+bad = n = 0
+for line in open(t + "/ref.txt"):
+    a, b, rf, A, B, rg = map(int, line.split())
+    n += 2
+    bad += (m.f(a, b) != rf) + (m.g(A, B) != rg)
+print(("PASS" if not bad else "FAIL") + f" arith1: {n - bad}/{n}")
+sys.exit(1 if bad else 0)
+PY

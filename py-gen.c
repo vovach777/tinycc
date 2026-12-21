@@ -1,0 +1,501 @@
+/*
+ *  pygen: Python code generator for TinyCC, target py313-cpython-libpy.
+ *
+ *  The backend is deliberately dumb: it writes a linear, typed three-address
+ *  IR with virtual registers into the code section, one instruction per text
+ *  line.  Expression trees, inlining of LibPy intrinsics and the Python `ast`
+ *  are built after linking by tools/pymat.py.  See docs/PYGEN.md.
+ *
+ *  IR (one line each):
+ *    .func <name>                  function start; its address is the function's address
+ *    .param L<off> <T>             parameter i lives in local slot <off>
+ *    .sret L<off>                  hidden struct-return pointer slot
+ *    .end <frame>                  function end, frame size in bytes
+ *    mov.<T> rD, <src>             <src>: rN | #int | #f:<hex bits>
+ *    addr rD, <ref>                <ref>: L<off> | $<hex16>
+ *    ld.<T> rD, [<base>]           <base>: rN | L<off> | $<hex16> | #addr
+ *        $<hex16> is a symbol address (+ addend) put by relocation R_PY_HEX64
+ *    st.<T> [<base>], <src>
+ *    <op>.<W> rD, a, b             W = 32|64 (int) or f32|f64; a, b: rN | #imm
+ *    cvt.<S>.<T> rD, rS
+ *    ret[.<T> rS]
+ *
+ *  <T> = i8 u8 i16 u16 i32 u32 i64 u64 f32 f64.  Register values are not
+ *  normalized to their width: pymat normalizes where the width is observed
+ *  (stores, division, shifts right, compares, conversions, calls, returns),
+ *  with x86-64 semantics (a 32-bit result read as 64 bits is zero-extended).
+ */
+#ifdef TARGET_DEFS_ONLY
+
+/* virtual registers; VT_CONST (0x30) bounds the count */
+#define NB_REGS 40
+
+#define RC_INT   (1 << 0)
+#define RC_FLOAT (1 << 1)
+#define RC_IRET  (1 << 2)   /* r0 */
+#define RC_FRET  (1 << 3)   /* r1 */
+
+#define REG_IRET 0
+#define REG_FRET 1
+
+#define PTR_SIZE 8
+
+#define LDOUBLE_SIZE  8     /* long double == double (Vladimir's decision) */
+#define LDOUBLE_ALIGN 8
+
+#define MAX_ALIGN 8         /* C11 max_align_t, LibPy heap granularity */
+
+#else /* !TARGET_DEFS_ONLY */
+
+#define USING_GLOBALS
+#include "tcc.h"
+#include <stdarg.h>
+
+ST_DATA const char * const target_machine_defs =
+    "__PYGEN__\0"
+    "__LP64__\0"
+    ;
+
+ST_DATA const int reg_classes[NB_REGS] = {
+    RC_INT | RC_FLOAT | RC_IRET,
+    RC_INT | RC_FLOAT | RC_FRET,
+#define R2 RC_INT | RC_FLOAT
+    R2, R2, R2, R2, R2, R2, R2, R2,  R2, R2, R2, R2, R2, R2, R2, R2,
+    R2, R2, R2, R2, R2, R2, R2, R2,  R2, R2, R2, R2, R2, R2, R2, R2,
+    R2, R2, R2, R2, R2, R2,
+#undef R2
+};
+
+/* scratch register outside the allocator (address through a spilled pointer) */
+#define PY_RT NB_REGS
+
+/* ------------------------------------------------------------------ */
+/* text emission */
+
+static void py_emit(const char *fmt, ...)
+{
+    char buf[512];
+    va_list ap;
+    int n;
+
+    if (nocode_wanted)
+        return;
+    va_start(ap, fmt);
+    n = vsnprintf(buf, sizeof buf - 1, fmt, ap);
+    va_end(ap);
+    if (n < 0 || n >= (int)sizeof buf - 1)
+        tcc_error("pygen: IR line too long");
+    buf[n++] = '\n';
+    if (ind + n > cur_text_section->data_allocated)
+        section_realloc(cur_text_section, ind + n);
+    memcpy(cur_text_section->data + ind, buf, n);
+    ind += n;
+}
+
+ST_FUNC void gen_fill_nops(int bytes)
+{
+    /* alignment padding inside the IR text: blank lines */
+    if (bytes <= 0)
+        return;
+    if (ind + bytes > cur_text_section->data_allocated)
+        section_realloc(cur_text_section, ind + bytes);
+    memset(cur_text_section->data + ind, '\n', bytes);
+    ind += bytes;
+}
+
+static void py_unimpl(const char *what, int stage)
+{
+    tcc_error("pygen: %s is not implemented yet (docs/PYGEN.md, stage %d)", what, stage);
+}
+
+/* ------------------------------------------------------------------ */
+/* types and operands */
+
+static const char *py_ty(int t)
+{
+    int bt = t & VT_BTYPE, u = (t & VT_UNSIGNED) != 0;
+    switch (bt) {
+    case VT_BOOL:   return "u8";
+    case VT_BYTE:   return u ? "u8" : "i8";
+    case VT_SHORT:  return u ? "u16" : "i16";
+    case VT_INT:    return u ? "u32" : "i32";
+    case VT_LLONG:  return u ? "u64" : "i64";
+    case VT_PTR:
+    case VT_FUNC:   return "u64";
+    case VT_FLOAT:  return "f32";
+    case VT_DOUBLE:
+    case VT_LDOUBLE: return "f64";
+    }
+    tcc_error("pygen: no IR type for btype %d", bt);
+    return "?";
+}
+
+static int py_is64(int t)
+{
+    int bt = t & VT_BTYPE;
+    return bt == VT_LLONG || bt == VT_PTR || bt == VT_FUNC;
+}
+
+/* Format a memory/address operand of an lvalue or address value into buf.
+   Returns the byte offset of the 16 address digits inside buf, or -1. */
+static int py_ref(char *buf, int n, int r, int c, Sym *sym)
+{
+    int v = r & VT_VALMASK;
+    if (v == VT_LOCAL) {
+        snprintf(buf, n, "L%d", c);
+    } else if (v == VT_CONST && (r & VT_SYM)) {
+        snprintf(buf, n, "$0000000000000000");
+        return 1;
+    } else if (v == VT_CONST) {
+        snprintf(buf, n, "#%d", c);
+    } else if (v < VT_CONST) {
+        snprintf(buf, n, "r%d", v);
+    } else {
+        tcc_error("pygen: bad address operand 0x%x", r);
+    }
+    (void)sym;
+    return -1;
+}
+
+/* emit "<head><ref><tail>" and put the symbol relocation if <ref> names one */
+static void py_emit_ref(const char *head, int r, int c, Sym *sym, const char *tail)
+{
+    char ref[64];
+    int pos = py_ref(ref, sizeof ref, r, c, sym);
+    int line_start = ind;
+    if (nocode_wanted)
+        return;
+    py_emit("%s%s%s", head, ref, tail);
+    if (pos >= 0)
+        greloca(cur_text_section, sym, line_start + (int)strlen(head) + pos, R_PY_HEX64, c);
+}
+
+/* ------------------------------------------------------------------ */
+/* load / store */
+
+ST_FUNC void load(int r, SValue *sv)
+{
+    int fr = sv->r, v = fr & VT_VALMASK, ft = sv->type.t, fc = sv->c.i;
+    char head[64];
+
+    if (fr & VT_LVAL) {
+        const char *t = py_ty(ft);
+        if (v == VT_LLOCAL) {
+            snprintf(head, sizeof head, "ld.u64 r%d, [", PY_RT);
+            py_emit_ref(head, VT_LOCAL, fc, NULL, "]");
+            py_emit("ld.%s r%d, [r%d]", t, r, PY_RT);
+            return;
+        }
+        snprintf(head, sizeof head, "ld.%s r%d, [", t, r);
+        py_emit_ref(head, fr, v < VT_CONST ? 0 : fc, sv->sym, "]");
+        return;
+    }
+    if (v == VT_CONST) {
+        if (fr & VT_SYM) {
+            snprintf(head, sizeof head, "addr r%d, ", r);
+            py_emit_ref(head, fr, fc, sv->sym, "");
+        } else if ((ft & VT_BTYPE) == VT_FLOAT) {
+            py_emit("mov.f32 r%d, #f:%08x", r, (unsigned)sv->c.i);
+        } else if (is_float(ft)) {
+            py_emit("mov.f64 r%d, #f:%016llx", r, (unsigned long long)sv->c.i);
+        } else {
+            py_emit("mov.%s r%d, #%lld", py_ty(ft), r, (long long)sv->c.i);
+        }
+    } else if (v == VT_LOCAL) {
+        py_emit("addr r%d, L%d", r, fc);
+    } else if (v == VT_CMP) {
+        int a = sv->cmp_r & 0xff;
+        if (sv->cmp_op == TOK_NE)
+            py_emit("ne.32 r%d, r%d, #0", r, a);
+        else if (sv->cmp_op == TOK_EQ)
+            py_emit("eq.32 r%d, r%d, #0", r, a);
+        else
+            tcc_error("pygen: unexpected compare op %d", sv->cmp_op);
+    } else if (v == VT_JMP || v == VT_JMPI) {
+        py_unimpl("a condition as a value (&&, ||)", 3);
+    } else if (v < VT_CONST) {
+        if (v != r)
+            py_emit("mov.%s r%d, r%d", py_ty(ft), r, v);
+    } else {
+        tcc_error("pygen: load of 0x%x", fr);
+    }
+}
+
+ST_FUNC void store(int r, SValue *sv)
+{
+    int fr = sv->r, v = fr & VT_VALMASK, ft = sv->type.t, fc = sv->c.i;
+    const char *t = py_ty(ft);
+    char head[64], tail[32];
+
+    if (!(fr & VT_LVAL) && v != VT_LOCAL && !(v == VT_CONST && (fr & VT_SYM)))
+        tcc_error("pygen: store to a non-lvalue 0x%x", fr);
+    snprintf(tail, sizeof tail, "], r%d", r);
+    if (v == VT_LLOCAL) {
+        snprintf(head, sizeof head, "ld.u64 r%d, [", PY_RT);
+        py_emit_ref(head, VT_LOCAL, fc, NULL, "]");
+        py_emit("st.%s [r%d], r%d", t, PY_RT, r);
+        return;
+    }
+    snprintf(head, sizeof head, "st.%s [", t);
+    py_emit_ref(head, fr, v < VT_CONST ? 0 : fc, sv->sym, tail);
+}
+
+/* ------------------------------------------------------------------ */
+/* arithmetic */
+
+static const char *py_iop(int op)
+{
+    switch (op) {
+    case '+': return "add";
+    case '-': return "sub";
+    case '*': return "mul";
+    case '/': case TOK_PDIV: return "div";
+    case TOK_UDIV: return "udiv";
+    case '%': return "mod";
+    case TOK_UMOD: return "umod";
+    case '&': return "and";
+    case '|': return "or";
+    case '^': return "xor";
+    case TOK_SHL: return "shl";
+    case TOK_SAR: return "sar";
+    case TOK_SHR: return "shr";
+    case TOK_EQ: return "eq";
+    case TOK_NE: return "ne";
+    case TOK_LT: return "lt";
+    case TOK_GE: return "ge";
+    case TOK_LE: return "le";
+    case TOK_GT: return "gt";
+    case TOK_ULT: return "ult";
+    case TOK_UGE: return "uge";
+    case TOK_ULE: return "ule";
+    case TOK_UGT: return "ugt";
+    }
+    return NULL;
+}
+
+static int py_is_cmp(int op)
+{
+    return op == TOK_EQ || op == TOK_NE || (op >= TOK_ULT && op <= TOK_GT);
+}
+
+/* integer constant operand without a symbol */
+static int py_is_imm(SValue *sv)
+{
+    return (sv->r & (VT_VALMASK | VT_LVAL | VT_SYM)) == VT_CONST;
+}
+
+ST_FUNC void gen_opi(int op)
+{
+    const char *name = py_iop(op);
+    int w = py_is64(vtop[-1].type.t) || py_is64(vtop[0].type.t) ? 64 : 32;
+    int a, d;
+    char b[32];
+
+    if (!name)
+        tcc_error("pygen: integer op %s", get_tok_str(op, NULL));
+    if (py_is_imm(vtop)) {
+        long long c = vtop->c.i;
+        vswap();
+        gv(RC_INT);
+        vswap();
+        snprintf(b, sizeof b, "#%lld", c);
+    } else {
+        gv2(RC_INT, RC_INT);
+        snprintf(b, sizeof b, "r%d", vtop->r & VT_VALMASK);
+    }
+    a = vtop[-1].r & VT_VALMASK;
+    vtop -= 2;
+    d = get_reg(RC_INT);
+    vtop++;
+    py_emit("%s.%d r%d, r%d, %s", name, w, d, a, b);
+    if (py_is_cmp(op)) {
+        vset_VT_CMP(TOK_NE);
+        vtop->cmp_r = d;
+    } else {
+        vtop->r = d;
+    }
+}
+
+ST_FUNC void gen_opl(int op)
+{
+    gen_opi(op); /* the width comes from the operand types */
+}
+
+ST_FUNC void gen_opf(int op)
+{
+    int ft = vtop[-1].type.t, a, b, d;
+    const char *w = (ft & VT_BTYPE) == VT_FLOAT ? "f32" : "f64";
+    const char *name;
+
+    switch (op) {
+    case '+': name = "add"; break;
+    case '-': name = "sub"; break;
+    case '*': name = "mul"; break;
+    case '/': name = "div"; break;
+    case TOK_EQ: name = "eq"; break;
+    case TOK_NE: name = "ne"; break;
+    case TOK_LT: case TOK_ULT: name = "lt"; break;
+    case TOK_GE: case TOK_UGE: name = "ge"; break;
+    case TOK_LE: case TOK_ULE: name = "le"; break;
+    case TOK_GT: case TOK_UGT: name = "gt"; break;
+    default:
+        tcc_error("pygen: float op %s", get_tok_str(op, NULL));
+        return;
+    }
+    gv2(RC_FLOAT, RC_FLOAT);
+    a = vtop[-1].r & VT_VALMASK;
+    b = vtop[0].r & VT_VALMASK;
+    vtop -= 2;
+    d = get_reg(py_is_cmp(op) || (op >= TOK_ULT && op <= TOK_GT) ? RC_INT : RC_FLOAT);
+    vtop++;
+    py_emit("%s.%s r%d, r%d, r%d", name, w, d, a, b);
+    if (py_is_cmp(op)) {
+        vset_VT_CMP(TOK_NE);
+        vtop->cmp_r = d;
+    } else {
+        vtop->r = d;
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* conversions: always one explicit op, the materializer emits the cast */
+
+static void py_cvt(int st, int dt, int rc)
+{
+    int s, d;
+    s = gv(RC_TYPE(st) & (RC_INT | RC_FLOAT) ? RC_TYPE(st) : RC_INT);
+    d = get_reg(rc);
+    py_emit("cvt.%s.%s r%d, r%d", py_ty(st), py_ty(dt), d, s);
+    vtop->r = d;
+}
+
+ST_FUNC void gen_cvt_int(int st, int dt)
+{
+    py_cvt(st, dt, RC_INT);
+}
+
+ST_FUNC void gen_cvt_sxtw(void)
+{
+    py_cvt(VT_INT, VT_LLONG, RC_INT);
+}
+
+ST_FUNC void gen_cvt_itof(int t)
+{
+    py_cvt(vtop->type.t, t, RC_FLOAT);
+}
+
+ST_FUNC void gen_cvt_ftoi(int t)
+{
+    py_cvt(vtop->type.t, t, RC_INT);
+}
+
+ST_FUNC void gen_cvt_ftof(int t)
+{
+    py_cvt(vtop->type.t, t, RC_FLOAT);
+}
+
+/* ------------------------------------------------------------------ */
+/* control flow: stage 3 (the structuring model is still to be agreed) */
+
+ST_FUNC void gsym_addr(int t, int a)
+{
+    (void)a;
+    if (t)
+        py_unimpl("control flow", 3);
+}
+
+ST_FUNC int gjmp(int t)
+{
+    if (nocode_wanted)
+        return t;
+    py_unimpl("control flow", 3);
+    return t;
+}
+
+ST_FUNC void gjmp_addr(int a)
+{
+    (void)a;
+    if (!nocode_wanted)
+        py_unimpl("control flow", 3);
+}
+
+ST_FUNC int gjmp_cond(int op, int t)
+{
+    (void)op;
+    if (nocode_wanted)
+        return t;
+    py_unimpl("control flow", 3);
+    return t;
+}
+
+ST_FUNC int gjmp_append(int n, int t)
+{
+    if (n)
+        py_unimpl("control flow", 3);
+    return t;
+}
+
+ST_FUNC void ggoto(void)
+{
+    tcc_error("pygen: computed goto is not supported");
+}
+
+/* ------------------------------------------------------------------ */
+/* functions */
+
+ST_FUNC int gfunc_sret(CType *vt, int variadic, CType *ret, int *align, int *regsize)
+{
+    (void)vt; (void)variadic; (void)ret; (void)align; (void)regsize;
+    return 0; /* structures are returned through the hidden pointer */
+}
+
+ST_FUNC void gfunc_call(int nb_args)
+{
+    (void)nb_args;
+    py_unimpl("function calls", 5);
+}
+
+ST_FUNC void gfunc_prolog(Sym *func_sym)
+{
+    Sym *sym;
+    int size, align;
+
+    loc = 0;
+    py_emit(".func %s", funcname);
+    if ((func_vt.t & VT_BTYPE) == VT_STRUCT) {
+        loc -= PTR_SIZE;
+        func_vc = loc;
+        py_emit(".sret L%d", func_vc);
+    }
+    for (sym = func_sym->type.ref->next; sym; sym = sym->next) {
+        if ((sym->type.t & VT_BTYPE) == VT_STRUCT)
+            py_unimpl("structure parameters", 5);
+        size = type_size(&sym->type, &align);
+        if (size < 8)
+            size = 8;
+        loc = (loc - size) & -8;
+        py_emit(".param L%d %s", loc, py_ty(sym->type.t));
+        gfunc_set_param(sym, loc, 0);
+    }
+    if (func_var)
+        py_unimpl("variadic functions", 5);
+}
+
+ST_FUNC void gfunc_epilog(void)
+{
+    int bt = func_vt.t & VT_BTYPE;
+    if (bt == VT_VOID || bt == VT_STRUCT)
+        py_emit("ret");
+    else
+        py_emit("ret.%s r%d", py_ty(func_vt.t), is_float(func_vt.t) ? REG_FRET : REG_IRET);
+    py_emit(".end %d", (-loc + 7) & -8);
+}
+
+/* ------------------------------------------------------------------ */
+/* not used by this target */
+
+ST_FUNC void gen_vla_sp_save(int addr) { (void)addr; py_unimpl("VLA", 4); }
+ST_FUNC void gen_vla_sp_restore(int addr) { (void)addr; py_unimpl("VLA", 4); }
+ST_FUNC void gen_vla_alloc(CType *type, int align) { (void)type; (void)align; py_unimpl("VLA", 4); }
+
+#endif /* !TARGET_DEFS_ONLY */

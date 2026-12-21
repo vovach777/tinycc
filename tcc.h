@@ -158,11 +158,13 @@ extern long double strtold (const char *__nptr, char **__endptr);
 /* #define TCC_TARGET_ARM64  *//* ARMv8 code generator */
 /* #define TCC_TARGET_C67    *//* TMS320C67xx code generator */
 /* #define TCC_TARGET_RISCV64 *//* risc-v code generator */
+/* #define TCC_TARGET_PY      *//* Python code generator (py313-cpython-libpy) */
 
 /* default target is I386 */
 #if !defined(TCC_TARGET_I386) && !defined(TCC_TARGET_ARM) && \
     !defined(TCC_TARGET_ARM64) && !defined(TCC_TARGET_C67) && \
-    !defined(TCC_TARGET_X86_64) && !defined(TCC_TARGET_RISCV64)
+    !defined(TCC_TARGET_X86_64) && !defined(TCC_TARGET_RISCV64) && \
+    !defined(TCC_TARGET_PY)
 # if defined __x86_64__
 #  define TCC_TARGET_X86_64
 # elif defined __arm__
@@ -211,6 +213,9 @@ extern long double strtold (const char *__nptr, char **__endptr);
 #  undef CONFIG_TCC_BCHECK
 #else
 #  define CONFIG_TCC_BCHECK 1 /* enable bound checking code */
+#endif
+#ifdef TCC_TARGET_PY
+#  undef CONFIG_TCC_BCHECK /* memory checks belong to LibPy, not to generated code */
 #endif
 
 #if defined CONFIG_NEW_MACHO && CONFIG_NEW_MACHO==0
@@ -394,6 +399,9 @@ extern long double strtold (const char *__nptr, char **__endptr);
 # include "riscv64-gen.c"
 # include "riscv64-link.c"
 # include "riscv64-asm.c"
+#elif defined(TCC_TARGET_PY)
+# include "py-gen.c"
+# include "py-link.c"
 #else
 #error unknown target
 #endif
@@ -1703,7 +1711,7 @@ ST_FUNC void gen_cvt_ftoi(int t);
 ST_FUNC void gen_cvt_itof(int t);
 ST_FUNC void gen_cvt_ftof(int t);
 ST_FUNC void ggoto(void);
-#ifndef TCC_TARGET_C67
+#if !defined TCC_TARGET_C67 && !defined TCC_TARGET_PY
 ST_FUNC void o(unsigned int c);
 #endif
 ST_FUNC void gen_vla_sp_save(int addr);
@@ -1787,6 +1795,13 @@ ST_FUNC void gen_cvt_sxtw(void);
 ST_FUNC void gen_cvt_csti(int t);
 ST_FUNC void gen_increment_tcov (SValue *sv);
 ST_FUNC void gen_clear_cache(void);
+#endif
+
+/* ------------ py-gen.c ------------ */
+#ifdef TCC_TARGET_PY
+ST_FUNC void gen_cvt_int(int st, int dt);
+ST_FUNC void gen_cvt_sxtw(void);
+ST_FUNC void gen_opl(int op);
 #endif
 
 /* ------------ c67-gen.c ------------ */
@@ -1896,7 +1911,7 @@ ST_FUNC void tcc_debug_typedef(TCCState *s1, Sym *sym);
 ST_FUNC void tcc_debug_stabn(TCCState *s1, int type, int value);
 ST_FUNC void tcc_debug_fix_forw(TCCState *s1, CType *t);
 
-#if !(defined ELF_OBJ_ONLY || defined TCC_TARGET_ARM || defined TARGETOS_BSD)
+#if !(defined ELF_OBJ_ONLY || defined TCC_TARGET_ARM || defined TARGETOS_BSD || defined TCC_TARGET_PY)
 ST_FUNC void tcc_eh_frame_start(TCCState *s1);
 ST_FUNC void tcc_eh_frame_end(TCCState *s1);
 ST_FUNC void tcc_eh_frame_hdr(TCCState *s1, int final);

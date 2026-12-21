@@ -1879,6 +1879,7 @@ ST_FUNC int gv(int rc)
         }
         r = gv(rc);
     } else {
+#ifndef TCC_TARGET_PY /* float constants are IR immediates */
         if (is_float(vtop->type.t) && 
             (vtop->r & (VT_VALMASK | VT_LVAL)) == VT_CONST) {
             /* CPUs usually cannot use float constants, so we store them
@@ -1894,6 +1895,9 @@ ST_FUNC int gv(int rc)
 	    init_putv(&p, &vtop->type, offset);
 	    vtop->r |= VT_LVAL;
         }
+#else
+        (void)size, (void)align;
+#endif
 #ifdef CONFIG_TCC_BCHECK
         if (vtop->r & VT_MUSTBOUND) 
             gbound();
@@ -3246,7 +3250,7 @@ ST_FUNC void gen_op(int op)
         gv(RC_TYPE(vtop->type.t));
 }
 
-#if defined TCC_TARGET_ARM64 || defined TCC_TARGET_RISCV64 || defined TCC_TARGET_ARM
+#if defined TCC_TARGET_ARM64 || defined TCC_TARGET_RISCV64 || defined TCC_TARGET_ARM || defined TCC_TARGET_PY
 #define gen_cvt_itof1 gen_cvt_itof
 #else
 /* generic itof for unsigned long long case */
@@ -3273,7 +3277,7 @@ static void gen_cvt_itof1(int t)
 }
 #endif
 
-#if defined TCC_TARGET_ARM64 || defined TCC_TARGET_RISCV64
+#if defined TCC_TARGET_ARM64 || defined TCC_TARGET_RISCV64 || defined TCC_TARGET_PY
 #define gen_cvt_ftoi1 gen_cvt_ftoi
 #else
 /* generic ftoi for unsigned long long case */
@@ -3488,6 +3492,11 @@ static void gen_cast(CType *type)
             }
         }
         gv(RC_INT);
+#ifdef TCC_TARGET_PY
+        /* one explicit cast op; the materializer emits the cast intrinsic */
+        gen_cvt_int(vtop->type.t, dbt);
+        break;
+#endif
 
         trunc = 0;
 #if PTR_SIZE == 4

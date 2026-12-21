@@ -53,6 +53,9 @@
 #include "riscv64-gen.c"
 #include "riscv64-link.c"
 #include "riscv64-asm.c"
+#elif defined(TCC_TARGET_PY)
+#include "py-gen.c"
+#include "py-link.c"
 #else
 #error unknown target
 #endif
@@ -1810,6 +1813,9 @@ static int set_flag(TCCState *s, const FlagDef *flags, const char *name)
 }
 
 static const char dumpmachine_str[] =
+#ifdef TCC_TARGET_PY
+    "py313-cpython-libpy"
+#else
 /* this is a best guess, please refine as necessary */
 #ifdef TCC_TARGET_I386
     "i386-pc"
@@ -1840,6 +1846,7 @@ static const char dumpmachine_str[] =
 #else
     "linux-gnu"
 #endif
+#endif /* !TCC_TARGET_PY */
 ;
 
 #if defined TCC_TARGET_MACHO
