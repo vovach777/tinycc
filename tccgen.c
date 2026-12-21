@@ -3997,6 +3997,19 @@ static void gen_cast(CType *type)
                 else
                     eff_a = 1;
             }
+#ifdef TCC_TARGET_PY
+            /* a conversion to T* the front end cannot prove is a claim of
+               the programmer: pymat proves, refutes or forks it, so the
+               value is not poisoned here (docs/PYGEN.md, 21.12) */
+            if (!nocode_wanted && dpt_bt != VT_VOID) {
+                CType *upt = pointed_type(type);
+                int nat = type_native_align(upt);
+                if (eff_a < nat && !type_poison(upt)) {
+                    py_claim(nat);
+                    eff_a = nat;
+                }
+            }
+#endif
             set_ptr_effective_align(&vtop->type, eff_a);
         }
     }

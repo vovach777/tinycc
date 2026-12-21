@@ -1819,6 +1819,7 @@ ST_FUNC void gen_cvt_sxtw(void);
 ST_FUNC void gen_opl(int op);
 ST_FUNC void py_mark(const char *m);
 ST_FUNC void py_local(int addr, int size);
+ST_FUNC void py_claim(int align);
 ST_FUNC void gen_struct_copy(int size);
 ST_FUNC void gen_va_start(void);
 #endif

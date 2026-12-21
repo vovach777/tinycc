@@ -13,8 +13,14 @@ in later stages; unsupported IR is rejected with the stage number.
 """
 
 import ast
+import copy
+import os
 import struct
 import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import pyalign  # noqa: E402
+from pyalign import Align  # noqa: E402
 
 if sys.version_info < (3, 13):
     sys.exit("pymat: Python 3.13+ required (py313-cpython-libpy)")
@@ -136,10 +142,11 @@ TYPE_SIZE = {"i8": 1, "u8": 1, "i16": 2, "u16": 2, "i32": 4, "u32": 4, "i64": 8,
 
 
 class Insn:
-    __slots__ = ("addr", "op", "ty", "args", "text", "target")
+    __slots__ = ("addr", "op", "ty", "args", "text", "target", "line")
 
-    def __init__(self, addr, op, ty, args, text):
+    def __init__(self, addr, op, ty, args, text, line=None):
         self.addr, self.op, self.ty, self.args, self.text = addr, op, ty, args, text
+        self.line = line
 
 
 class Func:
@@ -151,12 +158,15 @@ class Func:
         self.locals = []        # [(offset, size)] objects of the frame
         self.vararg = False     # takes `...`: Python *_va
         self.lines = set()      # addresses of every line (a jump may land on a marker)
+        self.file = None        # source position of the function (.file / .line)
+        self.line = None
         self.body = []          # [Insn]
 
 
 def parse_ir(text_bytes, base):
     funcs, cur = [], None
     pos = 0
+    src_line = None
     for raw in text_bytes.split(b"\n"):
         addr = base + pos
         pos += len(raw) + 1
@@ -168,6 +178,7 @@ def parse_ir(text_bytes, base):
         if head == ".func":
             cur = Func(rest, addr)
             funcs.append(cur)
+            src_line = None
             continue
         if cur is None:
             raise PymatError(f"IR outside a function at 0x{addr:x}: {line}")
@@ -177,6 +188,12 @@ def parse_ir(text_bytes, base):
             cur.params.append((slot, ty))
         elif head == ".vararg":
             cur.vararg = True
+        elif head == ".file":
+            cur.file = cur.file or rest
+        elif head == ".line":
+            src_line = int(rest)
+            if cur.line is None:
+                cur.line = src_line
         elif head == ".end":
             cur.frame = int(rest)
             cur = None
@@ -184,10 +201,10 @@ def parse_ir(text_bytes, base):
             off, size = rest.split()
             cur.locals.append((int(off[1:]), int(size)))
         elif head in MARKERS:
-            cur.body.append(Insn(addr, head, "", [], line))
+            cur.body.append(Insn(addr, head, "", [], line, src_line))
         else:
             op, _, ty = head.partition(".")
-            cur.body.append(Insn(addr, op, ty, args, line))
+            cur.body.append(Insn(addr, op, ty, args, line, src_line))
     return funcs
 
 
@@ -287,9 +304,16 @@ class Ctx:
         self.pdom = None
 
 
-class FuncGen:
-    def __init__(self, f, helpers, lp=None, prog=None):
+class FuncGen(Align):
+    def __init__(self, f, helpers, lp=None, prog=None, opts=None):
         self.f = f
+        self.opts = opts or Options()
+        self.sanitize = self.opts.sanitize
+        self.ver_mode = {}
+        self.versioned = set()
+        self.flag_of = {}
+        self.flags_at = {}
+        self.acc_dec = {}
         self.prog = prog
         self.call_args = {}
         self.lp = lp
@@ -336,6 +360,8 @@ class FuncGen:
             pass
         elif ins.op == "copy":
             out += self.regs_in(ins.args[0]) + self.regs_in(ins.args[1])
+        elif ins.op == "claim":
+            out += self.regs_in(ins.args[0])
         else:
             for a in ins.args[1:]:
                 out += self.regs_in(a)
@@ -816,6 +842,21 @@ class FuncGen:
                 ast.While(const(True), tree(0, len(bodies)), [])]
 
     def emit_loop(self, h, outer):
+        if h in self.versioned and h not in self.ver_mode:
+            # one check before the loop; a fast copy without checks and a slow one
+            out = []
+            for mode in ("fast", "slow"):
+                self.ver_mode[h] = mode
+                out.append(self.emit_loop1(h, outer))
+            del self.ver_mode[h]
+            flags = [name(self.flag_of[g]) for g in self.ver_groups[h] if g in self.flag_of]
+            test = flags[0] if len(flags) == 1 else ast.BoolOp(ast.And(), flags)
+            return [ast.If(test, out[0], out[1])]
+        stmts = self.emit_loop1(h, outer)
+        self.loop_nodes[h] = sum(1 for _ in ast.walk(ast.Module(stmts, [])))
+        return stmts
+
+    def emit_loop1(self, h, outer):
         ex = self.loop_exit[h]
         body = self.loops[h]
         ctx = Ctx(h, lambda t: t in body, header=h)
@@ -950,18 +991,49 @@ class FuncGen:
                                                               const(int(slot[1:]))),
                                                         name(slot_var(slot))], stmt=True))
             init = pro + init
-        if heavy:
-            body = init + self.emit_state_machine()
-        else:
-            ctx = Ctx(0, lambda t: True)
-            body = init + self.emit_seq(0, None, ctx, first=True)
+        # alignment: facts, decisions; pass A with every fork slow measures the function
+        # and its loops, then the estimator versions loops within the budget (pass B)
+        self.align_analyze()
+        self.align_decide(self.opts)
+        self.loop_nodes = {}
+        self.avalanche = False
+        self.dup_nodes = 0
+        body = self.emit_body(init, heavy)
+        self.base_nodes = sum(1 for _ in ast.walk(ast.Module(body, [])))
+        if self.groups:
+            self.versioned = set()
+            for h in sorted(self.ver_groups, key=lambda h: -len(self.loops[h])):
+                if h in self.loop_nodes and self.loop_versioned(h, self.loop_nodes[h]):
+                    self.versioned.add(h)
+            if self.avalanche:
+                self.versioned = set()
+                for key in list(self.unit_choice):
+                    if self.unit_choice[key] == "flag":
+                        self.unit_choice[key] = "slow"
+            self.align_flags_needed()
+            if self.flag_of:
+                pinit = []
+                for slot, ty in f.params:
+                    root = ("param", slot)
+                    if self.flags_at.get(root):
+                        pinit += self.flag_stmts(root, name(slot_var(slot)))
+                body = self.emit_body(init + pinit, heavy)
+                grown = sum(1 for _ in ast.walk(ast.Module(body, []))) - self.base_nodes
+                if grown > pyalign.BUDGET * self.base_nodes:
+                    # the avalanche: the function falls back to the slow path, which
+                    # always works (proven accesses stay fast)
+                    self.avalanche = True
+                    self.versioned = set()
+                    self.flag_of, self.flags_at = {}, {}
+                    body = self.emit_body(init, heavy)
+        self.reports = self.align_report(self.opts)
         return ast.FunctionDef(
             name=py_name(f), args=ast.arguments(posonlyargs=[], args=args,
                                                  vararg=ast.arg("_va") if f.vararg else None,
                                                  kwonlyargs=[], kw_defaults=[], defaults=[]),
             body=body or [ast.Pass()], decorator_list=[], returns=None, type_params=[])
 
-    def insn(self, i, ins):
+    def insn1(self, i, ins):
         op, ty, a = ins.op, ins.ty, ins.args
         if op == "mov":
             v = self.operand(a[1])
@@ -980,8 +1052,13 @@ class FuncGen:
                     Val(norm_node(node, ty), ty, frozenset([var]))
                 self.define(i, a[0], v)
             else:
-                addr, op_ = self.mem_ref(base, a[2] if len(a) > 2 else None, ty, "ld")
-                node = self.lp.use(op_, [addr.node])
+                addr, op_ = self.mem_ref(base, a[2] if len(a) > 2 else None, ty, "ld", i)
+                if isinstance(op_, tuple):          # a fork: `fast if ok else slow`
+                    flag, fop, sop = op_
+                    node = ast.IfExp(name(flag), self.lp.use(fop, [copy.deepcopy(addr.node)]),
+                                     self.lp.use(sop, [addr.node]))
+                else:
+                    node = self.lp.use(op_, [addr.node])
                 self.define(i, a[0], Val(node, ty if ty in INT_TYPES else None,
                                          addr.reads | {"mem"}))
         elif op == "st":
@@ -993,10 +1070,21 @@ class FuncGen:
                 self.flush_reads(var)
                 self.stmts.append(ast.Assign([name(var, True)], as_type(v, ty)))
             else:
-                addr, op_ = self.mem_ref(base, a[2] if len(a) > 2 else None, ty, "st")
+                addr, op_ = self.mem_ref(base, a[2] if len(a) > 2 else None, ty, "st", i)
                 v = self.operand(a[1])
                 self.flush_reads("mem")
-                self.stmts.append(self.lp.use(op_, [addr.node, v.node], stmt=True))
+                if isinstance(op_, tuple):
+                    flag, fop, sop = op_
+                    if not isinstance(v.node, (ast.Name, ast.Constant)):
+                        tmp = f"_v{i}"
+                        self.stmts.append(ast.Assign([name(tmp, True)], v.node))
+                        v = Val(name(tmp))
+                    self.stmts.append(ast.If(
+                        name(flag),
+                        [self.lp.use(fop, [copy.deepcopy(addr.node), copy.deepcopy(v.node)], stmt=True)],
+                        [self.lp.use(sop, [addr.node, v.node], stmt=True)]))
+                else:
+                    self.stmts.append(self.lp.use(op_, [addr.node, v.node], stmt=True))
         elif op == "addr":
             ref = a[1]
             if ref.startswith("L"):
@@ -1089,6 +1177,8 @@ class FuncGen:
             self.call_args[int(a[0][1:])] = node
         elif op == "call":
             self.gen_call(i, ins)
+        elif op == "claim":
+            self.define(i, a[0], self.operand(a[0]))
         elif op == "vastart":
             self.helpers.add("_va_pack")
             self.stmts.append(ast.Assign([name(f"_{a[0]}", True)],
@@ -1099,6 +1189,16 @@ class FuncGen:
             unsupported(op, 3)
         else:
             raise PymatError(f"{self.f.name}: unknown IR at 0x{ins.addr:x}: {ins.text}")
+
+    def insn(self, i, ins):
+        self.insn1(i, ins)
+        for root in (("ld", i), ("call", i), ("claim", i)):
+            if self.flags_at.get(root):
+                r = ins.args[0]
+                v = self.regs.get(r)
+                if isinstance(v, Val):
+                    self.materialize(r, v)
+                self.stmts += self.flag_stmts(root, name(self.regs.get(r, f"_{r}")))
 
     def gen_call(self, i, ins):
         ty, a = ins.ty, ins.args
@@ -1126,6 +1226,16 @@ class FuncGen:
             self.stmts.append(ast.Expr(call))
         else:
             self.materialize(a[0], Val(call, norm, frozenset(["mem"])))
+
+    def emit_body(self, init, heavy):
+        self.switches = {}
+        self.slot_widths = {}
+        self.stmts = []
+        self.call_args = {}
+        if heavy:
+            return init + self.emit_state_machine()
+        ctx = Ctx(0, lambda t: True)
+        return init + self.emit_seq(0, None, ctx, first=True)
 
     def overlapped(self, o, n):
         """The object [o, o+n) is accessed through overlapping pieces (a union,
@@ -1158,7 +1268,7 @@ class FuncGen:
         off = int(ref[1:])
         return any(lo <= off < hi for lo, hi in self.mem_objects)
 
-    def mem_ref(self, base, tag, ty, kind):
+    def mem_ref(self, base, tag, ty, kind, i=None):
         """Address Val and intrinsic name for a memory access."""
         size = {"i8": 1, "u8": 1, "i16": 2, "u16": 2, "i32": 4, "u32": 4, "i64": 8,
                 "u64": 8, "f32": 4, "f64": 8}[ty]
@@ -1178,7 +1288,11 @@ class FuncGen:
             addr = self.operand(base)     # pointer arithmetic stays in range (else UB)
             if tag is None or tag[0] not in "au":
                 raise PymatError(f"{self.f.name}: access through {base} without alignment")
-            aligned = tag[0] == "a" and int(tag[1:]) >= size
+            # the alignment of the address decides (pyalign), not only the tag
+            k = self.access_kind(i)
+            if k not in ("fast", "slow"):
+                return addr, (k, f"{kind}.{ty}", f"{kind}u.{ty}")
+            aligned = k == "fast"
         return addr, f"{kind if aligned else kind + 'u'}.{ty}"
 
     def check_slot_width(self, var, ty):
@@ -1220,6 +1334,11 @@ def _va_pack(va):
         a += 8
     return p
 """,
+    "_align_trap": """
+def _align_trap(a, n, where):
+    raise SystemExit(f"pygen: misaligned address 0x{a:x} for a {n}-byte access "
+                     f"(-fsanitize=alignment, cast at {where})")
+""",
     "_srem": """
 def _srem(a, b):
     r = abs(a) % abs(b)
@@ -1230,6 +1349,12 @@ def _srem(a, b):
 
 def py_name(f):
     return f.pyname
+
+
+class Options:
+    """pymat options: -fsanitize=alignment, -Walign, --align-refuted=warn."""
+    def __init__(self, sanitize=False, warn_align=False, refuted_warn=False):
+        self.sanitize, self.warn_align, self.refuted_warn = sanitize, warn_align, refuted_warn
 
 
 CABI_SECTION = ".pycabi"        # the link stub of LibPy's C ABI (tools/pycabi.py)
@@ -1265,7 +1390,7 @@ class Prog:
 STACK_SIZE = 1 << 20
 
 
-def materialize(elf_bytes, libpy_root=None):
+def materialize(elf_bytes, libpy_root=None, opts=None):
     elf = read_elf(elf_bytes)
     lp = LibPy(libpy_root) if libpy_root else None
     funcs = []
@@ -1282,8 +1407,15 @@ def materialize(elf_bytes, libpy_root=None):
     by_addr = {f.addr: f for f in funcs}
     helpers = set()
     prog = Prog(elf, funcs)
-    gens = [FuncGen(f, helpers, lp, prog) for f in funcs]
+    gens = [FuncGen(f, helpers, lp, prog, opts) for f in funcs]
     defs = [g.gen() for g in gens]
+    errors = 0
+    for g in gens:
+        for kind, msg in g.reports:
+            print(f"pymat: {kind}: {msg}", file=sys.stderr)
+            errors += kind == "error"
+    if errors:
+        raise PymatError(f"{errors} refuted alignment claim(s) (--align-refuted=warn to go on)")
     mod = ast.Module(body=[], type_ignores=[])
     if prog.need_cabi and lp is None:
         raise PymatError("this program calls LibPy's C functions: give the LibPy root (--libpy)")
@@ -1345,9 +1477,16 @@ def main(argv):
     ap.add_argument("-o", dest="out", required=True)
     ap.add_argument("--libpy", default=__import__("os").environ.get("LIBPY_ROOT"),
                     help="LibPy root (default: $LIBPY_ROOT)")
+    ap.add_argument("-fsanitize", dest="sanitize", default="",
+                    help="alignment: a fork traps on a misaligned address")
+    ap.add_argument("-Walign", action="store_true",
+                    help="report casts whose alignment the compiler turned into a fork or slow path")
+    ap.add_argument("--align-refuted", choices=("error", "warn"), default="error")
     o = ap.parse_args(argv)
+    opts = Options(sanitize="alignment" in o.sanitize.split(","), warn_align=o.Walign,
+                   refuted_warn=o.align_refuted == "warn")
     try:
-        src = materialize(open(o.elf, "rb").read(), o.libpy)
+        src = materialize(open(o.elf, "rb").read(), o.libpy, opts)
     except PymatError as e:
         sys.exit(f"pymat: {o.elf}: {e}")
     with open(o.out, "w") as fp:

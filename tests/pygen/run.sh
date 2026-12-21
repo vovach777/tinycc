@@ -70,6 +70,41 @@ if [ -n "$LIBPY_ROOT" ]; then
     $PYMAT "$t/call.elf" -o "$t/call.py"
     PYTHONPATH="$LIBPY_ROOT" python3 "$here/grid_check.py" "$t/call.py" "$t/call_ref.txt"
 
+    # alignment (docs/PYGEN.md, 21.12): forks (flag, versioned loops), slow where the
+    # check cannot leave the loop, packed fields, proven addresses — misaligned on
+    # purpose, against gcc on x86-64; then the avalanche (budget 0: every fork slow)
+    python3 "$here/gen_grid_ref.py" align "$t/align_ref.c"
+    $CC -w -O0 -fwrapv -I"$here" "$t/align_ref.c" -o "$t/align_ref"
+    "$t/align_ref" > "$t/align_ref.txt"
+    $PYTCC -nostdlib "$here/align.c" -o "$t/align.elf"
+    $PYMAT "$t/align.elf" -o "$t/align.py"
+    grep -q '_ok' "$t/align.py" || { echo "FAIL align: no fork in the code"; exit 1; }
+    PYTHONPATH="$LIBPY_ROOT" python3 "$here/grid_check.py" "$t/align.py" "$t/align_ref.txt"
+    python3 - "$top/tools" "$t/align.elf" "$t/align_slow.py" "$LIBPY_ROOT" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+import pyalign, pymat
+pyalign.BUDGET = 0.0
+src = pymat.materialize(open(sys.argv[2], "rb").read(), sys.argv[4])
+assert "if _ok" not in src, "avalanche: a loop is still versioned"
+open(sys.argv[3], "w").write(src)
+PY
+    PYTHONPATH="$LIBPY_ROOT" python3 "$here/grid_check.py" "$t/align_slow.py" "$t/align_ref.txt" | sed 's/^/avalanche /'
+    # a cast refuted by its address does not compile; -fsanitize=alignment traps
+    $PYTCC -nostdlib "$here/align_refuted.c" -o "$t/refuted.elf"
+    if $PYMAT "$t/refuted.elf" -o "$t/refuted.py" 2>"$t/refuted.err"; then
+        echo "FAIL align_refuted: compiled"; exit 1
+    fi
+    grep -q "claims alignment 4, but the address 0x[0-9a-f]* is 2 mod 4" "$t/refuted.err" \
+        && echo "PASS align_refuted" || { cat "$t/refuted.err"; exit 1; }
+    $PYTCC -nostdlib "$here/align_trap.c" -o "$t/trap.elf"
+    $PYMAT -fsanitize=alignment "$t/trap.elf" -o "$t/trap.py"
+    if PYTHONPATH="$LIBPY_ROOT" python3 "$t/trap.py" 2>"$t/trap.err"; then
+        echo "FAIL align_trap: no trap"; exit 1
+    fi
+    grep -q "misaligned address .* 4-byte access (-fsanitize=alignment" "$t/trap.err" \
+        && echo "PASS align_trap" || { cat "$t/trap.err"; exit 1; }
+
     # stage 5: tests2 against LibPy's C library (tools/pycabi.py) — every test of
     # tests2.pass must pass; the rest is reported with its reason (stage 6: float, ...)
     if [ -z "$PYGEN_QUICK" ]; then

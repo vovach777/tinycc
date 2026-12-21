@@ -17,6 +17,8 @@
  *                                  bytes of a structure at rS, through `...`)
  *    call.<T> rD, <target>         <target>: $<hex16> | rN; T = void: no value
  *    vastart rD                    rD = address of the packed variadic arguments
+ *    claim rN, #A                  the pointer in rN is claimed A-aligned (a cast)
+ *    .file <name> / .line <n>      source position of the following instructions
  *    .end <frame>                  function end, frame size in bytes
  *    mov.<T> rD, <src>             <src>: rN | #int | #f:<hex bits>
  *    addr rD, <ref>                <ref>: L<off> | $<hex16>
@@ -89,6 +91,39 @@ ST_DATA const int reg_classes[NB_REGS] = {
 /* ------------------------------------------------------------------ */
 /* text emission */
 
+static int py_line = -1;
+static const char *py_file;
+
+static void py_raw(const char *s, int n)
+{
+    if (ind + n > cur_text_section->data_allocated)
+        section_realloc(cur_text_section, ind + n);
+    memcpy(cur_text_section->data + ind, s, n);
+    ind += n;
+}
+
+/* the source position of the next instruction: `.file "name"` / `.line N`
+   (pymat reports alignment diagnostics with it) */
+static void py_position(void)
+{
+    char buf[300];
+    int n;
+    if (!file)
+        return;
+    if (py_file != file->filename) {
+        py_file = file->filename;
+        n = snprintf(buf, sizeof buf, ".file %s\n", file->filename);
+        if (n > 0 && n < (int)sizeof buf)
+            py_raw(buf, n);
+        py_line = -1;
+    }
+    if (py_line != file->line_num) {
+        py_line = file->line_num;
+        n = snprintf(buf, sizeof buf, ".line %d\n", py_line);
+        py_raw(buf, n);
+    }
+}
+
 static void py_emit(const char *fmt, ...)
 {
     char buf[512];
@@ -97,6 +132,8 @@ static void py_emit(const char *fmt, ...)
 
     if (nocode_wanted)
         return;
+    if (fmt[0] != '.')
+        py_position();
     va_start(ap, fmt);
     n = vsnprintf(buf, sizeof buf - 1, fmt, ap);
     va_end(ap);
@@ -179,9 +216,11 @@ static void py_emit_ref(const char *head, int r, int c, Sym *sym, const char *ta
 {
     char ref[64];
     int pos = py_ref(ref, sizeof ref, r, c, sym);
-    int line_start = ind;
+    int line_start;
     if (nocode_wanted)
         return;
+    py_position();
+    line_start = ind;
     py_emit("%s%s%s", head, ref, tail);
     if (pos >= 0)
         greloca(cur_text_section, sym, line_start + (int)strlen(head) + pos, R_PY_HEX64, c);
@@ -470,7 +509,10 @@ static void py_jfield_write(int pos, int v)
 /* emit "<head>@xxxxxxxx" and return the position of the field */
 static int py_emit_jump(const char *head, int v)
 {
-    int pos = ind + (int)strlen(head) + 1;
+    int pos;
+    if (!nocode_wanted)
+        py_position();
+    pos = ind + (int)strlen(head) + 1;
     py_emit("%s@%08x", head, (unsigned)v);
     return pos;
 }
@@ -496,6 +538,7 @@ ST_FUNC void gjmp_addr(int a)
     int pos;
     if (nocode_wanted)
         return;
+    py_position();
     pos = ind + (int)strlen("jmp ") + 1;
     py_emit_jump("jmp ", a - pos);
 }
@@ -667,6 +710,15 @@ ST_FUNC void gfunc_call(int nb_args)
     vtop--;
 }
 
+/* A pointer conversion claims an alignment the front end could not prove
+   (void* or char* from outside, an integer): `claim rN, #A` — pymat proves
+   it, refutes it (an error) or makes it a fork (docs/PYGEN.md). */
+ST_FUNC void py_claim(int align)
+{
+    int r = gv(RC_INT);
+    py_emit("claim r%d, #%d", r & VT_VALMASK, align);
+}
+
 /* va_start: the variadic arguments packed in 8-byte slots of the frame */
 ST_FUNC void gen_va_start(void)
 {
@@ -684,6 +736,7 @@ ST_FUNC void gfunc_prolog(Sym *func_sym)
 
     loc = 0;
     py_emit(".func %s", funcname);
+    py_file = NULL;
     if ((func_vt.t & VT_BTYPE) == VT_STRUCT) {
         /* the hidden structure-return pointer is the first parameter */
         loc -= PTR_SIZE;
