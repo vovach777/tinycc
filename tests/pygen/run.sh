@@ -33,3 +33,11 @@ for line in open(t + "/ref.txt"):
 print(("PASS" if not bad else "FAIL") + f" arith1: {n - bad}/{n}")
 sys.exit(1 if bad else 0)
 PY
+
+# stage 2: ALU gate — every integer type x operator x boundary values vs gcc -fwrapv
+python3 "$here/gen_alu2.py" "$t"
+$CC -w -O0 -fwrapv -I"$t" "$t/alu2_ref.c" -o "$t/alu2_ref"
+"$t/alu2_ref" > "$t/ref.txt"
+$PYTCC -nostdlib "$t/alu2.c" -o "$t/alu2.elf"
+$PYMAT "$t/alu2.elf" -o "$t/alu2.py"
+python3 "$here/alu2_check.py" "$t"
