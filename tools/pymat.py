@@ -1390,7 +1390,9 @@ class Prog:
 STACK_SIZE = 1 << 20
 
 
-def materialize(elf_bytes, libpy_root=None, opts=None):
+def analyze(elf_bytes, libpy_root=None, opts=None):
+    """Read a linked pygen ELF and translate every function: (elf, funcs, gens, defs,
+    prog, lp, helpers).  pyinsights reads the facts of the gens without writing Python."""
     elf = read_elf(elf_bytes)
     lp = LibPy(libpy_root) if libpy_root else None
     funcs = []
@@ -1409,6 +1411,12 @@ def materialize(elf_bytes, libpy_root=None, opts=None):
     prog = Prog(elf, funcs)
     gens = [FuncGen(f, helpers, lp, prog, opts) for f in funcs]
     defs = [g.gen() for g in gens]
+    return elf, funcs, gens, defs, prog, lp, helpers
+
+
+def materialize(elf_bytes, libpy_root=None, opts=None):
+    elf, funcs, gens, defs, prog, lp, helpers = analyze(elf_bytes, libpy_root, opts)
+    by_addr = {f.addr: f for f in funcs}
     errors = 0
     for g in gens:
         for kind, msg in g.reports:
