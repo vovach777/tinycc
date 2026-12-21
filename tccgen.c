@@ -9032,11 +9032,11 @@ static int decl(int l)
                     /* save typedefed type  */
                     /* XXX: test storage specifiers ? */
                     if (ad.a.aligned) {
-                        type.t &= ~VT_ALIGN_MASK;
-                        if (ad.a.aligned <= 7) {
-                            type.t |= ad.a.aligned << VT_ALIGN_SHIFT;
-                            ad.a.aligned = 0;
-                        }
+                        if (ad.a.aligned > 7)
+                            tcc_error("aligned(%d) on a typedef is not supported (maximum 64)",
+                                      1 << (ad.a.aligned - 1));
+                        type.t = (type.t & ~VT_ALIGN_MASK) | ad.a.aligned << VT_ALIGN_SHIFT;
+                        ad.a.aligned = 0;
                     }
                     sym = sym_find(v);
                     if (sym && sym->sym_scope == local_scope) {

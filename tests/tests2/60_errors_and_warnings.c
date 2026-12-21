@@ -716,4 +716,8 @@ void f(int n)
 
 struct { unsigned int b : 1; } s;
 typeof_unqual(s.b) b; /* error */
+
+#elif defined test_typedef_align_too_big
+
+typedef int __attribute__((aligned(128))) i128; /* error */
 #endif
