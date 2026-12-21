@@ -236,6 +236,12 @@
     } __builtin_va_list;
 
 #endif
+#elif defined __PYGEN__
+    /* pygen: va_start packs the Python *_va into 8-byte slots of the frame */
+    typedef char *__builtin_va_list;
+    #define __builtin_va_arg(ap, t) (*(t *)__builtin_assume_aligned( \
+        ((ap) += ((sizeof(t) + 7) & ~7)) - ((sizeof(t) + 7) & ~7), 8))
+
 #elif defined __riscv
     typedef char *__builtin_va_list;
     #define __va_reg_size (__riscv_xlen >> 3)

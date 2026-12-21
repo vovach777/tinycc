@@ -54,12 +54,26 @@ def read_elf(data):
     for i in range(e_shnum):
         (name, typ, flags, addr, off, size, link, info, align, entsize) = \
             struct.unpack_from("<IIQQQQIIQQ", data, e_shoff + i * e_shentsize)
-        secs.append(dict(name=name, type=typ, flags=flags, addr=addr, off=off, size=size))
+        secs.append(dict(name=name, type=typ, flags=flags, addr=addr, off=off, size=size,
+                         link=link))
     strtab = secs[e_shstrndx]
     for s in secs:
         raw = data[strtab["off"] + s["name"]:]
         s["name"] = raw[:raw.index(b"\0")].decode()
-    return dict(type=e_type, entry=e_entry, sections=secs)
+    syms = []
+    for s in secs:
+        if s["type"] != 2:                      # SHT_SYMTAB
+            continue
+        names = secs[s["link"]]
+        for k in range(s["size"] // 24):
+            st_name, st_info, _, st_shndx, st_value, st_size = \
+                struct.unpack_from("<IBBHQQ", data, s["off"] + k * 24)
+            raw = data[names["off"] + st_name:]
+            nm = raw[:raw.index(b"\0")].decode()
+            if nm and st_shndx and st_shndx < len(secs):
+                syms.append(dict(name=nm, value=st_value, bind=st_info >> 4,
+                                 type=st_info & 15, sec=secs[st_shndx]["name"]))
+    return dict(type=e_type, entry=e_entry, sections=secs, syms=syms)
 
 
 # ---------------------------------------------------------------- LibPy intrinsics
@@ -135,6 +149,7 @@ class Func:
         self.sret = None
         self.frame = 0
         self.locals = []        # [(offset, size)] objects of the frame
+        self.vararg = False     # takes `...`: Python *_va
         self.body = []          # [Insn]
 
 
@@ -158,8 +173,8 @@ def parse_ir(text_bytes, base):
         if head == ".param":
             slot, ty = rest.split()
             cur.params.append((slot, ty))
-        elif head == ".sret":
-            cur.sret = rest
+        elif head == ".vararg":
+            cur.vararg = True
         elif head == ".end":
             cur.frame = int(rest)
             cur = None
@@ -271,8 +286,10 @@ class Ctx:
 
 
 class FuncGen:
-    def __init__(self, f, helpers, lp=None):
+    def __init__(self, f, helpers, lp=None, prog=None):
         self.f = f
+        self.prog = prog
+        self.call_args = {}
         self.lp = lp
         self.helpers = helpers
         self.stmts = []
@@ -296,7 +313,7 @@ class FuncGen:
 
     @staticmethod
     def dst(ins):
-        if ins.op in ("st", "ret", "jmp", "bnz", "bz", "copy") or ins.op in MARKERS:
+        if ins.op in ("st", "ret", "jmp", "bnz", "bz", "copy", "arg") or ins.op in MARKERS:
             return None
         return ins.args[0] if ins.args else None
 
@@ -349,6 +366,8 @@ class FuncGen:
 
     def materialize(self, r, v):
         var = f"_{r}"
+        if isinstance(self.regs.get(r), Val):
+            del self.regs[r]            # overwritten: its old value is dead or being emitted
         self.flush_reads(var)
         self.stmts.append(ast.Assign([name(var, True)], v.node))
         self.var_norm[var] = v.norm
@@ -710,7 +729,8 @@ class FuncGen:
         if any(p not in chain for p in b.preds):
             return False
         body = self.f.body
-        return all(body[i].op not in ("st", "ret") for i in range(b.start, b.end))
+        return all(body[i].op not in ("st", "ret", "arg", "call", "vastart", "copy")
+                   for i in range(b.start, b.end))
 
     def emit_state_machine(self):
         """The heavy path for functions with goto: every block is a state of
@@ -867,7 +887,7 @@ class FuncGen:
         self.mem_objects = [(o, o + n) for o, n in objects
                             if any(o <= t < o + n for t in taken) or self.overlapped(o, n)]
         self.uses_memory = bool(self.mem_objects) or any(
-            ins.op == "copy" or (ins.op in ("ld", "st") and not
+            ins.op in ("copy", "vastart") or (ins.op in ("ld", "st") and not
                                  (ins.args[1] if ins.op == "ld" else ins.args[0]).startswith("[L"))
             or (ins.op == "addr" and ins.args[1].startswith("$")) for ins in f.body)
         if self.uses_memory and self.lp is None:
@@ -877,6 +897,8 @@ class FuncGen:
                                                for lo, hi in self.mem_objects)} \
             if self.mem_objects else loaded
         init = [ast.Assign([name(v, True)], const(0)) for v in sorted(loaded - params)]
+        if not self.frame_size and any(ins.op == "vastart" for ins in f.body):
+            self.frame_size = 16            # va_start packs below the frame: restore _sp
         if self.frame_size:
             pro = ast.parse(f"global _sp\n_fb = _sp\n_sp = _fb - {self.frame_size}").body
             for slot, ty in f.params:
@@ -891,8 +913,9 @@ class FuncGen:
             ctx = Ctx(0, lambda t: True)
             body = init + self.emit_seq(0, None, ctx, first=True)
         return ast.FunctionDef(
-            name=py_name(f), args=ast.arguments(posonlyargs=[], args=args, kwonlyargs=[],
-                                                 kw_defaults=[], defaults=[]),
+            name=py_name(f), args=ast.arguments(posonlyargs=[], args=args,
+                                                 vararg=ast.arg("_va") if f.vararg else None,
+                                                 kwonlyargs=[], kw_defaults=[], defaults=[]),
             body=body or [ast.Pass()], decorator_list=[], returns=None, type_params=[])
 
     def insn(self, i, ins):
@@ -1014,10 +1037,48 @@ class FuncGen:
                 self.stmts.append(ast.Return(as_type(x, ty) if ty in INT_TYPES else x.node))
             else:
                 self.stmts.append(ast.Return(None))
-        elif op in ("call", "jmp", "br"):
-            unsupported(op, 3 if op != "call" else 5)
+        elif op == "arg":
+            x = self.operand(a[1])
+            self.call_args[int(a[0][1:])] = as_type(x, ty) if ty in INT_TYPES else x.node
+        elif op == "call":
+            self.gen_call(i, ins)
+        elif op == "vastart":
+            self.helpers.add("_va_pack")
+            self.stmts.append(ast.Assign([name(f"_{a[0]}", True)],
+                                         ast.Call(name("_va_pack"), [name("_va")], [])))
+            self.var_norm[f"_{a[0]}"] = "u64"
+            self.regs[a[0]] = f"_{a[0]}"
+        elif op in ("jmp", "br"):
+            unsupported(op, 3)
         else:
             raise PymatError(f"{self.f.name}: unknown IR at 0x{ins.addr:x}: {ins.text}")
+
+    def gen_call(self, i, ins):
+        ty, a = ins.ty, ins.args
+        args = [self.call_args.pop(k) for k in sorted(self.call_args)]
+        self.call_args = {}
+        tgt = a[1]
+        norm = None
+        if tgt.startswith("$"):
+            addr = int(tgt[1:], 16)
+            callee = self.prog.funcs.get(addr)
+            if callee is not None:
+                fn = name(py_name(callee))
+                norm = ty if ty in INT_TYPES else None     # `ret` normalizes
+            else:
+                fn = self.prog.extern(addr, self.f.name)
+        else:
+            p = self.operand(tgt)
+            fn = ast.Subscript(name("_FN"), p.node, ast.Load())
+            self.prog.need_fn = True
+        call = ast.Call(fn, args, [])
+        self.flush_reads("mem")             # the callee may write memory
+        uses, escapes = self.def_info.get(i, (0, False))
+        if ty == "void" or not (uses or escapes):
+            self.regs.pop(a[0], None)
+            self.stmts.append(ast.Expr(call))
+        else:
+            self.materialize(a[0], Val(call, norm, frozenset(["mem"])))
 
     def overlapped(self, o, n):
         """The object [o, o+n) is accessed through overlapping pieces (a union,
@@ -1093,6 +1154,20 @@ def _sdiv(a, b):
     q = abs(a) // abs(b)
     return -q if (a < 0) != (b < 0) else q
 """,
+    "_va_pack": """
+def _va_pack(va):
+    global _sp
+    p = (_sp - 8 * len(va)) & -16
+    _sp = p
+    a = p
+    for v in va:
+        if isinstance(v, float):
+            _lp.st_f64(a, v)
+        else:
+            _lp.st_u64(a, v & 0xFFFFFFFFFFFFFFFF)
+        a += 8
+    return p
+""",
     "_srem": """
 def _srem(a, b):
     r = abs(a) % abs(b)
@@ -1103,6 +1178,28 @@ def _srem(a, b):
 
 def py_name(f):
     return f.pyname
+
+
+CABI_SECTION = ".pycabi"        # the link stub of LibPy's C ABI (tools/pycabi.py)
+
+
+class Prog:
+    """What the functions of one program see of each other and of LibPy."""
+
+    def __init__(self, elf, funcs):
+        self.funcs = {f.addr: f for f in funcs}
+        self.cabi = {s["value"]: s["name"] for s in elf["syms"]
+                     if s["sec"] == CABI_SECTION and s["bind"] != 0}
+        self.need_fn = False
+        self.need_cabi = False
+
+    def extern(self, addr, caller):
+        nm = self.cabi.get(addr)
+        if nm is None:
+            raise PymatError(f"{caller}: call to 0x{addr:x}, neither a function of the "
+                             f"program nor a LibPy C function")
+        self.need_cabi = True
+        return ast.Attribute(name("_c"), nm, ast.Load())
 
 
 STACK_SIZE = 1 << 20
@@ -1124,7 +1221,8 @@ def materialize(elf_bytes, libpy_root=None):
         f.pyname = n
     by_addr = {f.addr: f for f in funcs}
     helpers = set()
-    gens = [FuncGen(f, helpers, lp) for f in funcs]
+    prog = Prog(elf, funcs)
+    gens = [FuncGen(f, helpers, lp, prog) for f in funcs]
     defs = [g.gen() for g in gens]
     mod = ast.Module(body=[], type_ignores=[])
     if lp is not None and any(g.uses_memory for g in gens):
@@ -1148,6 +1246,14 @@ def materialize(elf_bytes, libpy_root=None):
     for h in sorted(helpers):
         mod.body += ast.parse(HELPERS[h]).body
     mod.body += defs
+    if prog.need_fn:
+        # function pointers: the function's address is its number in the registry
+        items = [f"{f.addr}: {f.pyname}" for f in funcs]
+        if prog.need_cabi:
+            items += [f"{a}: _c.{n}" for a, n in sorted(prog.cabi.items())]
+        mod.body += ast.parse("_FN = {" + ", ".join(items) + "}").body
+        if prog.need_cabi:
+            mod.body += ast.parse("_c.FN.update(_FN)\n_FN = _c.FN").body
     entry = by_addr.get(elf["entry"])
     if entry is not None:
         mod.body += ast.parse(

@@ -9,7 +9,13 @@
  *  IR (one line each):
  *    .func <name>                  function start; its address is the function's address
  *    .param L<off> <T>             parameter i lives in local slot <off>
- *    .sret L<off>                  hidden struct-return pointer slot
+ *                                  (a structure return adds a first u64 parameter:
+ *                                  the hidden pointer; a structure parameter is
+ *                                  passed as the address of the caller's copy)
+ *    .vararg                       the function takes `...` (Python *_va)
+ *    arg.<T> #<i>, rS              argument i of the next call
+ *    call.<T> rD, <target>         <target>: $<hex16> | rN; T = void: no value
+ *    vastart rD                    rD = address of the packed variadic arguments
  *    .end <frame>                  function end, frame size in bytes
  *    mov.<T> rD, <src>             <src>: rN | #int | #f:<hex bits>
  *    addr rD, <ref>                <ref>: L<off> | $<hex16>
@@ -544,10 +550,124 @@ ST_FUNC int gfunc_sret(CType *vt, int variadic, CType *ret, int *align, int *reg
     return 0; /* structures are returned through the hidden pointer */
 }
 
+/* The call writes register r: values on the stack that live in it move to
+   another register (a Python variable; no spill to memory). */
+static void py_move_out(int r)
+{
+    SValue *p;
+    int n = -1;
+    for (p = vstack; p <= vtop; p++) {
+        if ((p->r & VT_VALMASK) != r && p->r2 != r)
+            continue;
+        if (n < 0) {
+            int i;
+            for (i = 2; i < NB_REGS; i++) {
+                SValue *q;
+                for (q = vstack; q <= vtop; q++)
+                    if ((q->r & VT_VALMASK) == i || q->r2 == i)
+                        break;
+                if (q > vtop)
+                    break;
+            }
+            if (i == NB_REGS) {
+                save_reg(r);
+                return;
+            }
+            n = i;
+            py_emit("mov.u64 r%d, r%d", n, r);
+        }
+        if ((p->r & VT_VALMASK) == r)
+            p->r = (p->r & ~VT_VALMASK) | n;
+        if (p->r2 == r)
+            p->r2 = n;
+    }
+}
+
+/* A call:
+     arg.<T> #<i>, <src>         argument i (struct arguments: address of a copy)
+     call.<T> rD, <target>       <target>: $<hex16> (direct) | rN (pointer); T = void
+                                 for no value
+   Registers are Python variables: nothing is spilled around a call, only the
+   return registers are freed.  Structures by value are copied into the
+   caller's frame and passed by address (the callee owns the copy). */
 ST_FUNC void gfunc_call(int nb_args)
 {
-    (void)nb_args;
-    py_unimpl("function calls", 5);
+    SValue *fn = vtop - nb_args;
+    Sym *fs = fn->type.ref;
+    int i, sret = (fs->type.t & VT_BTYPE) == VT_STRUCT, size, align, d;
+    const char *rt;
+
+    py_move_out(REG_IRET);
+    py_move_out(REG_FRET);
+    /* structures by value: a copy in the frame, its address is the argument */
+    for (i = 0; i < nb_args; i++) {
+        SValue *a = fn + 1 + i;
+        if ((a->type.t & VT_BTYPE) != VT_STRUCT)
+            continue;
+        if (fs->f.func_type == FUNC_ELLIPSIS || fs->f.func_type == FUNC_OLD) {
+            Sym *p; int k = sret;
+            for (p = fs->next; p; p = p->next)
+                k++;
+            if (i >= k)
+                py_unimpl("a structure through `...`", 5);
+        }
+        size = type_size(&a->type, &align);
+        if (align < 8)
+            align = 8;
+        loc = (loc - size) & -align;
+        py_local(loc, size);
+        vset(&a->type, VT_LOCAL | VT_LVAL, loc);
+        vpushv(a);
+        vstore();
+        vpop();
+        a->type = char_pointer_type;
+        a->r = VT_LOCAL;
+        a->r2 = VT_CONST;
+        a->c.i = loc;
+        a->sym = NULL;
+    }
+    for (i = nb_args - 1; i >= 0; i--) {
+        int t = vtop->type.t, r;
+        const char *ty;
+        if (sret && i == 0) {
+            ty = "u64";             /* hidden structure-return pointer */
+            r = gv(RC_INT);
+        } else if (is_float(t)) {
+            ty = py_ty(t);
+            r = gv(RC_FLOAT);
+        } else {
+            ty = py_ty(t);
+            r = gv(RC_INT);
+        }
+        py_emit("arg.%s #%d, r%d", ty, i, r & VT_VALMASK);
+        vtop--;
+    }
+    if (sret || (fs->type.t & VT_BTYPE) == VT_VOID) {
+        rt = "void";
+        d = REG_IRET;
+    } else {
+        rt = py_ty(fs->type.t);
+        d = is_float(fs->type.t) ? REG_FRET : REG_IRET;
+    }
+    if ((vtop->r & (VT_VALMASK | VT_LVAL | VT_SYM)) == (VT_CONST | VT_SYM)) {
+        char head[48];
+        snprintf(head, sizeof head, "call.%s r%d, ", rt, d);
+        py_emit_ref(head, vtop->r, vtop->c.i, vtop->sym, "");
+    } else {
+        int r = gv(RC_INT);
+        py_emit("call.%s r%d, r%d", rt, d, r & VT_VALMASK);
+    }
+    vtop--;
+}
+
+/* va_start: the variadic arguments packed in 8-byte slots of the frame */
+ST_FUNC void gen_va_start(void)
+{
+    int r;
+    vtop--;
+    r = get_reg(RC_INT);
+    py_emit("vastart r%d", r);
+    vset(&char_pointer_type, r, 0);
 }
 
 ST_FUNC void gfunc_prolog(Sym *func_sym)
@@ -558,13 +678,19 @@ ST_FUNC void gfunc_prolog(Sym *func_sym)
     loc = 0;
     py_emit(".func %s", funcname);
     if ((func_vt.t & VT_BTYPE) == VT_STRUCT) {
+        /* the hidden structure-return pointer is the first parameter */
         loc -= PTR_SIZE;
         func_vc = loc;
-        py_emit(".sret L%d", func_vc);
+        py_emit(".param L%d u64", func_vc);
     }
     for (sym = func_sym->type.ref->next; sym; sym = sym->next) {
-        if ((sym->type.t & VT_BTYPE) == VT_STRUCT)
-            py_unimpl("structure parameters", 5);
+        if ((sym->type.t & VT_BTYPE) == VT_STRUCT) {
+            /* by value: the caller's copy, passed by address */
+            loc -= PTR_SIZE;
+            py_emit(".param L%d u64", loc);
+            gfunc_set_param(sym, loc, 1);
+            continue;
+        }
         size = type_size(&sym->type, &align);
         if (size < 8)
             size = 8;
@@ -573,7 +699,7 @@ ST_FUNC void gfunc_prolog(Sym *func_sym)
         gfunc_set_param(sym, loc, 0);
     }
     if (func_var)
-        py_unimpl("variadic functions", 5);
+        py_emit(".vararg");
 }
 
 ST_FUNC void gfunc_epilog(void)

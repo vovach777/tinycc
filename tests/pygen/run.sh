@@ -60,6 +60,15 @@ if [ -n "$LIBPY_ROOT" ]; then
     $PYTCC -nostdlib "$here/mem.c" -o "$t/mem.elf"
     $PYMAT "$t/mem.elf" -o "$t/mem.py"
     PYTHONPATH="$LIBPY_ROOT" python3 "$here/grid_check.py" "$t/mem.py" "$t/mem_ref.txt"
+
+    # stage 5: calls (recursion, every parameter/result width, structures by
+    # value and as results, `...` with va_list, function pointers)
+    python3 "$here/gen_grid_ref.py" call "$t/call_ref.c"
+    $CC -w -O0 -fwrapv -I"$here" "$t/call_ref.c" -o "$t/call_ref"
+    "$t/call_ref" > "$t/call_ref.txt"
+    $PYTCC -nostdlib "$here/call.c" -o "$t/call.elf"
+    $PYMAT "$t/call.elf" -o "$t/call.py"
+    PYTHONPATH="$LIBPY_ROOT" python3 "$here/grid_check.py" "$t/call.py" "$t/call_ref.txt"
 else
-    echo "SKIP mem: set LIBPY_ROOT"
+    echo "SKIP mem, call: set LIBPY_ROOT"
 fi

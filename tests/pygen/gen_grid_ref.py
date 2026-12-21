@@ -8,7 +8,7 @@ import sys
 here = os.path.dirname(os.path.abspath(__file__))
 stem = sys.argv[1]
 src = open(os.path.join(here, stem + ".c")).read()
-fns = re.findall(r"^(?:int|long long) ([cgm]_\w+)\(int a, int b\)", src, re.M)
+fns = re.findall(r"^(?:int|long long) ([cgmk]_\w+)\(int a, int b\)", src, re.M)
 vals = [0, 1, -1, 2, 3, 5, 7, 8, 15, 16, 17, 31, 42, 100, 255, -7, -100, 1000, 65536,
         -100000, 2147483647, -2147483648]
 lits = ", ".join(str(v) if v != -2147483648 else "(-2147483647-1)" for v in vals)
