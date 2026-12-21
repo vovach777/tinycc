@@ -755,7 +755,7 @@ version_add (TCCState *s1)
 	    verdef_section = new_section(s1, ".gnu.version_d",
                                          SHT_GNU_verdef, SHF_ALLOC);
 	    verdef_section->link = s1->dynsym->link;
-            vd = section_ptr_add(verdef_section, sizeof(*vd));
+            vd = TCC_HINT_ALIGNED(section_ptr_add(verdef_section, sizeof(*vd)), 4); /* .gnu.version_d holds only Verdef (20) / Verdaux (8): offsets stay multiples of 4 */
 	    vd->vd_version = VER_DEF_CURRENT;
 	    vd->vd_flags = VER_FLG_BASE;
 	    vd->vd_ndx = ++dt_verdefnum;
@@ -763,11 +763,11 @@ version_add (TCCState *s1)
 	    vd->vd_hash = elf_hash((const unsigned char *)soname);
 	    vd->vd_aux = sizeof(*vd);
 	    vd->vd_next = sizeof(*vd) + vd->vd_cnt * sizeof(*va);
-	    va = section_ptr_add(verdef_section, sizeof(*va));
+	    va = TCC_HINT_ALIGNED(section_ptr_add(verdef_section, sizeof(*va)), 4); /* see Verdef above */
 	    va->vda_name = put_elf_str(verdef_section->link, soname);
 	    va->vda_next = 0;
 	    while (def) {
-                vd = section_ptr_add(verdef_section, sizeof(*vd));
+                vd = TCC_HINT_ALIGNED(section_ptr_add(verdef_section, sizeof(*vd)), 4); /* .gnu.version_d holds only Verdef (20) / Verdaux (8): offsets stay multiples of 4 */
 	        vd->vd_version = VER_DEF_CURRENT;
 	        vd->vd_flags = 0;
 	        vd->vd_ndx = def->index = ++dt_verdefnum;
@@ -779,13 +779,13 @@ version_add (TCCState *s1)
 	        vd->vd_next =
 		    def->next ? sizeof(*vd) + vd->vd_cnt * sizeof(*va) : 0;
 		if (def->version) {
-		    va = section_ptr_add(verdef_section, sizeof(*va));
+		    va = TCC_HINT_ALIGNED(section_ptr_add(verdef_section, sizeof(*va)), 4); /* see Verdef above */
 		    va->vda_name =
 			put_elf_str(verdef_section->link, def->version);
 		    va->vda_next = def->version_depend ? sizeof(*va): 0;
 		}
 		if (def->version_depend) {
-		    va = section_ptr_add(verdef_section, sizeof(*va));
+		    va = TCC_HINT_ALIGNED(section_ptr_add(verdef_section, sizeof(*va)), 4); /* see Verdef above */
 		    va->vda_name =
 			put_elf_str(verdef_section->link, def->version_depend);
 		    va->vda_next = 0;
