@@ -8287,6 +8287,10 @@ static void block(int flags)
             skip(')');
             sw->sv = *vtop--; /* save switch value */
             a = 0;
+#ifdef TCC_TARGET_PY
+            if (!sw->nocode_wanted)
+                py_mark(".switch");
+#endif
             b = gjmp(0); /* jump to first case */
             lblock(&a, NULL);
             a = gjmp(a); /* add implicit break */
@@ -8294,6 +8298,9 @@ static void block(int flags)
             gsym(b);
             prev_scope_s(&o);
             if (!sw->nocode_wanted) {
+#ifdef TCC_TARGET_PY
+                py_mark(".swdisp");
+#endif
                 case_sort(sw);
                 sw->bsym = NULL; /* marker for 32bit:gen_opl() */
                 vpushv(&sw->sv);
@@ -8307,6 +8314,10 @@ static void block(int flags)
             }
             /* break label */
             gsym(a);
+#ifdef TCC_TARGET_PY
+            if (!sw->nocode_wanted)
+                py_mark(".endswitch");
+#endif
             end_switch();
 
         } else if (t == TOK_CASE) {
@@ -8340,6 +8351,9 @@ static void block(int flags)
             after_label = 1;
 
         } else if (t == TOK_GOTO) {
+#ifdef TCC_TARGET_PY
+            py_mark(".goto");
+#endif
             vla_restore(cur_scope->vla.locorig);
             if (tok == '*' && gnu_ext) {
                 /* computed jump */

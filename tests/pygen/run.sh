@@ -41,3 +41,11 @@ $CC -w -O0 -fwrapv -I"$t" "$t/alu2_ref.c" -o "$t/alu2_ref"
 $PYTCC -nostdlib "$t/alu2.c" -o "$t/alu2.elf"
 $PYMAT "$t/alu2.elf" -o "$t/alu2.py"
 python3 "$here/alu2_check.py" "$t"
+
+# stage 3: control flow (if/loops/switch/&&/||/?:/break/continue, goto via the
+# state machine) — every function over a value grid against gcc -fwrapv
+$CC -w -O0 -fwrapv -I"$here" "$here/ctl_ref.c" -o "$t/ctl_ref"
+"$t/ctl_ref" > "$t/ctl_ref.txt"
+$PYTCC -nostdlib "$here/ctl.c" -o "$t/ctl.elf"
+$PYMAT "$t/ctl.elf" -o "$t/ctl.py"
+python3 "$here/ctl_check.py" "$t/ctl.py" "$t/ctl_ref.txt"

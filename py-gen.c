@@ -19,6 +19,10 @@
  *    <op>.<W> rD, a, b             W = 32|64 (int) or f32|f64; a, b: rN | #imm
  *    cvt.<S>.<T> rD, rS
  *    ret[.<T> rS]
+ *    jmp @<rel>                    rel: signed 32-bit hex distance from the field to the target
+ *    bnz rC, @<rel> / bz rC, @<rel>
+ *    .switch / .swdisp / .endswitch   switch: entry jump, dispatch start, break target
+ *    .goto                         the function uses goto (heavy path in pymat)
  *
  *  <T> = i8 u8 i16 u16 i32 u32 i64 u64 f32 f64.  Register values are not
  *  normalized to their width: pymat normalizes where the width is observed
@@ -212,7 +216,13 @@ ST_FUNC void load(int r, SValue *sv)
         else
             tcc_error("pygen: unexpected compare op %d", sv->cmp_op);
     } else if (v == VT_JMP || v == VT_JMPI) {
-        py_unimpl("a condition as a value (&&, ||)", 3);
+        /* fallthrough gives t, the jump chain gives !t */
+        int t = v & 1, j;
+        py_emit("mov.i32 r%d, #%d", r, t);
+        j = gjmp(0);
+        gsym(fc);
+        py_emit("mov.i32 r%d, #%d", r, t ^ 1);
+        gsym(j);
     } else if (v < VT_CONST) {
         if (v != r)
             py_emit("mov.%s r%d, r%d", py_ty(ft), r, v);
@@ -395,44 +405,95 @@ ST_FUNC void gen_cvt_ftof(int t)
 }
 
 /* ------------------------------------------------------------------ */
-/* control flow: stage 3 (the structuring model is still to be agreed) */
+/* control flow: real jumps.  A jump carries an 8-hex-digit field: while the
+   jump is pending it holds the next link of tcc's jump chain (an `ind`),
+   once resolved the signed distance from the field to the target. */
+
+#define PY_JFIELD 8
+
+static int py_jfield_read(int pos)
+{
+    char buf[PY_JFIELD + 1];
+    memcpy(buf, cur_text_section->data + pos, PY_JFIELD);
+    buf[PY_JFIELD] = 0;
+    return (int)strtoul(buf, NULL, 16);
+}
+
+static void py_jfield_write(int pos, int v)
+{
+    char buf[PY_JFIELD + 1];
+    snprintf(buf, sizeof buf, "%08x", (unsigned)v);
+    memcpy(cur_text_section->data + pos, buf, PY_JFIELD);
+}
+
+/* emit "<head>@xxxxxxxx" and return the position of the field */
+static int py_emit_jump(const char *head, int v)
+{
+    int pos = ind + (int)strlen(head) + 1;
+    py_emit("%s@%08x", head, (unsigned)v);
+    return pos;
+}
 
 ST_FUNC void gsym_addr(int t, int a)
 {
-    (void)a;
-    if (t)
-        py_unimpl("control flow", 3);
+    while (t) {
+        int n = py_jfield_read(t);
+        py_jfield_write(t, a - t);
+        t = n;
+    }
 }
 
 ST_FUNC int gjmp(int t)
 {
     if (nocode_wanted)
         return t;
-    py_unimpl("control flow", 3);
-    return t;
+    return py_emit_jump("jmp ", t);
 }
 
 ST_FUNC void gjmp_addr(int a)
 {
-    (void)a;
-    if (!nocode_wanted)
-        py_unimpl("control flow", 3);
+    int pos;
+    if (nocode_wanted)
+        return;
+    pos = ind + (int)strlen("jmp ") + 1;
+    py_emit_jump("jmp ", a - pos);
 }
 
 ST_FUNC int gjmp_cond(int op, int t)
 {
-    (void)op;
+    char head[32];
     if (nocode_wanted)
         return t;
-    py_unimpl("control flow", 3);
-    return t;
+    if (op != TOK_NE && op != TOK_EQ)
+        tcc_error("pygen: unexpected branch op %d", op);
+    snprintf(head, sizeof head, "%s r%d, ", op == TOK_NE ? "bnz" : "bz", vtop->cmp_r & 0xff);
+    return py_emit_jump(head, t);
 }
 
 ST_FUNC int gjmp_append(int n, int t)
 {
-    if (n)
-        py_unimpl("control flow", 3);
+    int p, lp;
+    if (n) {
+        for (p = n; (lp = py_jfield_read(p)) != 0; p = lp)
+            ;
+        py_jfield_write(p, t);
+        t = n;
+    }
     return t;
+}
+
+/* structural marker: written even in code that is unreachable (CODE_OFF),
+   but not when no code is generated at all */
+ST_FUNC void py_mark(const char *m)
+{
+    int n = (int)strlen(m);
+    if (nocode_wanted & ~0x20000000)
+        return;
+    if (ind + n + 1 > cur_text_section->data_allocated)
+        section_realloc(cur_text_section, ind + n + 1);
+    memcpy(cur_text_section->data + ind, m, n);
+    cur_text_section->data[ind + n] = '\n';
+    ind += n + 1;
 }
 
 ST_FUNC void ggoto(void)

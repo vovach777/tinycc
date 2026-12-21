@@ -29,6 +29,9 @@ INT_TYPES = {
 FLOAT_TYPES = ("f32", "f64")
 
 
+MARKERS = (".switch", ".swdisp", ".endswitch", ".goto")
+
+
 class PymatError(Exception):
     pass
 
@@ -62,7 +65,7 @@ def read_elf(data):
 # ---------------------------------------------------------------- IR parsing
 
 class Insn:
-    __slots__ = ("addr", "op", "ty", "args", "text")
+    __slots__ = ("addr", "op", "ty", "args", "text", "target")
 
     def __init__(self, addr, op, ty, args, text):
         self.addr, self.op, self.ty, self.args, self.text = addr, op, ty, args, text
@@ -102,6 +105,8 @@ def parse_ir(text_bytes, base):
         elif head == ".end":
             cur.frame = int(rest)
             cur = None
+        elif head in MARKERS:
+            cur.body.append(Insn(addr, head, "", [], line))
         else:
             op, _, ty = head.partition(".")
             cur.body.append(Insn(addr, op, ty, args, line))
@@ -185,6 +190,25 @@ def slot_var(slot):
     return f"v{-off}" if off < 0 else f"vp{off}"
 
 
+class Block:
+    def __init__(self, idx, start, end):
+        self.idx, self.start, self.end = idx, start, end
+        self.succ, self.preds = [], []
+        self.term = "fall"
+        self.switch = False
+
+
+class Ctx:
+    """A structured region: its entry, which blocks belong to it, and the
+    blocks that are left by a fixed statement (continue/break/assignment)."""
+    def __init__(self, entry, inside, header=None, switch_block=None):
+        self.entry, self.inside = entry, inside
+        self.header, self.switch_block = header, switch_block
+        self.special = {}
+        self.escape = None
+        self.pdom = None
+
+
 class FuncGen:
     def __init__(self, f, helpers):
         self.f = f
@@ -210,7 +234,7 @@ class FuncGen:
 
     @staticmethod
     def dst(ins):
-        if ins.op in ("st", "ret"):
+        if ins.op in ("st", "ret", "jmp", "bnz", "bz") or ins.op in MARKERS:
             return None
         return ins.args[0] if ins.args else None
 
@@ -225,6 +249,10 @@ class FuncGen:
             out += self.regs_in(ins.args[0]) + self.regs_in(ins.args[1])
         elif ins.op == "ret":
             out += self.regs_in(ins.args[0]) if ins.args else []
+        elif ins.op in ("bnz", "bz"):
+            out += self.regs_in(ins.args[0])
+        elif ins.op == "jmp" or ins.op in MARKERS:
+            pass
         else:
             for a in ins.args[1:]:
                 out += self.regs_in(a)
@@ -233,8 +261,8 @@ class FuncGen:
     def operand(self, a):
         if a.startswith("r"):
             v = self.regs.pop(a, None)
-            if v is None:
-                raise PymatError(f"{self.f.name}: register {a} used before definition")
+            if v is None:               # defined in another block: its variable
+                v = f"_{a}"
             if isinstance(v, str):      # materialized into a variable
                 self.regs[a] = v
                 return Val(name(v), self.var_norm.get(v), frozenset([v]))
@@ -263,31 +291,521 @@ class FuncGen:
         self.regs[r] = var
 
     def define(self, idx, r, v):
-        uses = self.def_uses.get(idx, 0)
-        if uses == 1:
+        uses, escapes = self.def_info.get(idx, (0, False))
+        if uses == 1 and not escapes:
             self.regs[r] = v            # inlined into its single use
-        elif uses > 1:
+        elif uses or escapes:
             self.materialize(r, v)
         else:
             self.regs.pop(r, None)      # dead value (IR values have no side effects)
 
+    # ------------------------------------------------------------ CFG
+
+    @staticmethod
+    def jump_target(ins):
+        at = ins.text.index("@")
+        rel = int(ins.text[at + 1:at + 9], 16)
+        if rel >= 0x80000000:
+            rel -= 1 << 32
+        return ins.addr + at + 1 + rel
+
+    def build_cfg(self):
+        body = self.f.body
+        by_addr = {ins.addr: i for i, ins in enumerate(body)}
+        leaders = {0}
+        for i, ins in enumerate(body):
+            if ins.op in ("jmp", "bnz", "bz"):
+                t = self.jump_target(ins)
+                if t not in by_addr:
+                    raise PymatError(f"{self.f.name}: jump to 0x{t:x} lands inside a line")
+                ins.target = by_addr[t]
+                leaders.add(ins.target)
+                leaders.add(i + 1)
+            elif ins.op == "ret":
+                leaders.add(i + 1)
+            elif ins.op in (".switch", ".swdisp", ".endswitch"):
+                leaders.add(i)
+        starts = sorted(x for x in leaders if x < len(body))
+        self.blocks = []
+        self.block_of = {}
+        for k, st in enumerate(starts):
+            en = starts[k + 1] if k + 1 < len(starts) else len(body)
+            blk = Block(k, st, en)
+            self.blocks.append(blk)
+            for i in range(st, en):
+                self.block_of[i] = k
+        for blk in self.blocks:
+            last = body[blk.end - 1] if blk.end > blk.start else None
+            nxt = blk.idx + 1 if blk.idx + 1 < len(self.blocks) else None
+            if last is not None and last.op == "jmp":
+                blk.term, blk.succ = "jmp", [self.block_of[last.target]]
+            elif last is not None and last.op in ("bnz", "bz"):
+                blk.term = "br"
+                blk.succ = [self.block_of[last.target], nxt]   # taken, fallthrough
+            elif last is not None and last.op == "ret":
+                blk.term, blk.succ = "ret", []
+            else:
+                blk.term, blk.succ = "fall", [nxt] if nxt is not None else []
+            blk.switch = any(body[i].op == ".switch" for i in range(blk.start, blk.end))
+        # thread jumps through blocks that are a bare `jmp` (break/continue
+        # trampolines), so loops and branches see their real targets
+        def bare(k):
+            b = self.blocks[k]
+            return b.term == "jmp" and all(body[i].op in ("jmp", ".goto")
+                                           for i in range(b.start, b.end))
+        def final(t):
+            seen = set()
+            while t is not None and bare(t) and t not in seen:
+                seen.add(t)
+                t = self.blocks[t].succ[0]
+            return t
+        # case entries must stay where the dispatch points (a `case X: continue;`
+        # entry is itself a bare jump)
+        in_disp, disp_blocks = False, set()
+        for blk in self.blocks:
+            ops = [body[i].op for i in range(blk.start, blk.end)]
+            if ".swdisp" in ops:
+                in_disp = True
+            if ".endswitch" in ops:
+                in_disp = False
+            if in_disp:
+                disp_blocks.add(blk.idx)
+        for blk in self.blocks:
+            if blk.idx not in disp_blocks:
+                blk.succ = [final(t) for t in blk.succ]
+        for blk in self.blocks:
+            for t in blk.succ:
+                if t is not None:
+                    self.blocks[t].preds.append(blk.idx)
+
+    def liveness(self):
+        body = self.f.body
+        for blk in self.blocks:
+            use, defs = set(), set()
+            for i in range(blk.start, blk.end):
+                ins = body[i]
+                for r in self.src_operands(ins):
+                    if r not in defs:
+                        use.add(r)
+                d = self.dst(ins)
+                if d and d.startswith("r"):
+                    defs.add(d)
+            blk.use, blk.defs = use, defs
+            blk.live_in, blk.live_out = set(), set()
+        changed = True
+        while changed:
+            changed = False
+            for blk in reversed(self.blocks):
+                out = set()
+                for t in blk.succ:
+                    out |= self.blocks[t].live_in
+                inn = blk.use | (out - blk.defs)
+                if out != blk.live_out or inn != blk.live_in:
+                    blk.live_out, blk.live_in = out, inn
+                    changed = True
+        # per definition: in-block uses before redefinition, and whether it escapes
+        self.def_info = {}
+        for blk in self.blocks:
+            for i in range(blk.start, blk.end):
+                d = self.dst(body[i])
+                if not (d and d.startswith("r")):
+                    continue
+                uses, redefined = 0, False
+                for j in range(i + 1, blk.end):
+                    uses += self.src_operands(body[j]).count(d)
+                    if self.dst(body[j]) == d:
+                        redefined = True
+                        break
+                self.def_info[i] = (uses, not redefined and d in blk.live_out)
+
+    def find_loops(self):
+        """Natural loops from DFS back edges: header -> body set."""
+        n = len(self.blocks)
+        state = [0] * n          # 0 new, 1 on stack, 2 done
+        back = []
+        stack = [(0, 0)]
+        state[0] = 1
+        while stack:
+            u, k = stack.pop()
+            succ = self.blocks[u].succ
+            if k < len(succ):
+                stack.append((u, k + 1))
+                v = succ[k]
+                if state[v] == 0:
+                    state[v] = 1
+                    stack.append((v, 0))
+                elif state[v] == 1:
+                    back.append((u, v))
+            else:
+                state[u] = 2
+        self.loops = {}
+        for u, h in back:
+            body = self.loops.setdefault(h, {h})
+            work = [u]
+            while work:
+                x = work.pop()
+                if x not in body:
+                    body.add(x)
+                    work += self.blocks[x].preds
+        self.loop_exit = {}
+        for h, body in self.loops.items():
+            exits = set()
+            for x in body:
+                for t in self.blocks[x].succ:
+                    if t is not None and t not in body and not self.returns(t):
+                        exits.add(t)
+            if len(exits) > 1:
+                raise PymatError(f"{self.f.name}: loop at block {h} has {len(exits)} exits")
+            self.loop_exit[h] = exits.pop() if exits else None
+
+    def returns(self, k):
+        """Block k leads straight (no branch, no construct) to a return."""
+        seen = set()
+        while k is not None and k not in seen:
+            seen.add(k)
+            b = self.blocks[k]
+            if b.term == "ret":
+                return True
+            if b.term == "br" or b.switch or k in getattr(self, "loops", {}):
+                return False
+            k = b.succ[0] if b.succ else None
+        return False
+
+    def emit_return_path(self, k):
+        out = []
+        while True:
+            code, _ = self.block_code(k)
+            out += code
+            b = self.blocks[k]
+            if b.term == "ret":
+                return out
+            k = b.succ[0]
+
+    # ------------------------------------------------------------ block code
+
+    def block_code(self, k):
+        """Statements of block k (without its terminating jump) and, for a
+        conditional branch, the condition as (Val, branch-if-nonzero)."""
+        blk = self.blocks[k]
+        body = self.f.body
+        saved, self.stmts = self.stmts, []
+        self.regs = {}
+        self.var_norm = dict(self.slot_norm)
+        cond = None
+        for i in range(blk.start, blk.end):
+            ins = body[i]
+            if ins.op in MARKERS or ins.op == "jmp":
+                continue
+            if ins.op in ("bnz", "bz"):
+                cond = (self.operand(ins.args[0]), ins.op == "bnz")
+                continue
+            self.insn(i, ins)
+        out, self.stmts = self.stmts, saved
+        return out, cond
+
+    # ------------------------------------------------------------ structuring
+
+    def construct_exit(self, n, ctx):
+        """If block n starts a construct nested in ctx (loop, switch), the
+        block where control continues after it; else None."""
+        if n in self.loops and n != ctx.header:
+            return ("loop", self.loop_exit[n])
+        if self.blocks[n].switch and n != ctx.switch_block:
+            return ("switch", self.switch_info(n)["exit"])
+        return None
+
+    def region_pdom(self, ctx):
+        """Immediate post-dominators of the region graph of ctx."""
+        if ctx.pdom is not None:
+            return ctx.pdom
+        SINK = -1
+        succ = {}
+        work = [ctx.entry]
+        while work:
+            n = work.pop()
+            if n in succ:
+                continue
+            ce = self.construct_exit(n, ctx)
+            if ce is not None:
+                tg = [ce[1]] if ce[1] is not None else []
+            else:
+                tg = list(self.blocks[n].succ)
+            out = []
+            for t in tg:
+                if t is None or (t in ctx.special and t != ctx.entry) or not ctx.inside(t):
+                    out.append(SINK)
+                else:
+                    out.append(t)
+                    work.append(t)
+            succ[n] = out or [SINK]
+        nodes = list(succ)
+        pdom = {n: set(nodes) | {SINK} for n in nodes}
+        pdom[SINK] = {SINK}
+        changed = True
+        while changed:
+            changed = False
+            for n in nodes:
+                new = set.intersection(*[pdom[t] for t in succ[n]]) | {n}
+                if new != pdom[n]:
+                    pdom[n] = new
+                    changed = True
+        ipdom = {}
+        for n in nodes:
+            cand = pdom[n] - {n}
+            best = None
+            for c in cand:
+                if all(o == c or o in pdom[c] for o in cand):
+                    best = c
+                    break
+            ipdom[n] = best
+        ctx.pdom = ipdom
+        return ipdom
+
+    def emit_seq(self, n, stop, ctx, first=False):
+        out = []
+        while True:
+            if n is None or (n == stop and not first):
+                return out
+            if not first and n in ctx.special:
+                return out + ctx.special[n]()
+            if not first and not ctx.inside(n):
+                if self.returns(n):
+                    return out + self.emit_return_path(n)
+                if ctx.escape is not None:
+                    return out + ctx.escape(n)
+                raise PymatError(f"{self.f.name}: jump out of a structured region (block {n})")
+            first = False
+            ce = self.construct_exit(n, ctx)
+            if ce is not None:
+                kind, ex = ce
+                out += self.emit_loop(n, ctx) if kind == "loop" else self.emit_switch(n, ctx)
+                if ex is None:
+                    return out
+                n = ex
+                continue
+            code, cond = self.block_code(n)
+            out += code
+            blk = self.blocks[n]
+            if blk.term == "ret":
+                return out
+            if blk.term in ("fall", "jmp"):
+                if not blk.succ:
+                    return out
+                n = blk.succ[0]
+                continue
+            taken, fall = blk.succ
+            m = self.region_pdom(ctx).get(n)
+            m = None if m == -1 else m
+            test, yes, no = self.short_circuit(n, cond, ctx)
+            then = self.emit_seq(yes, m, ctx) or [ast.Pass()]
+            orelse = self.emit_seq(no, m, ctx)
+            out.append(ast.If(test, then, orelse))
+            if m is None:
+                return out
+            n = m
+
+    def short_circuit(self, n, cond, ctx):
+        """Fold the condition blocks that tcc chains for && and || behind the
+        branch of block n into one test: (test, yes-block, no-block)."""
+        val, nz = cond
+        taken, fall = self.blocks[n].succ
+        yes, no = (taken, fall) if nz else (fall, taken)
+        test, yes, no, _ = self.fold(val.node, yes, no, {n}, ctx)
+        return test, yes, no
+
+    def fold(self, test, yes, no, chain, ctx):
+        while True:
+            for y, is_and in ((yes, True), (no, False)):
+                if not self.pure_branch(y, chain, ctx):
+                    continue
+                code, ycond = self.block_code(y)
+                if code:
+                    continue
+                yv, ynz = ycond
+                yt, yf = self.blocks[y].succ
+                y_yes, y_no = (yt, yf) if ynz else (yf, yt)
+                ytest, y_yes, y_no, sub = self.fold(yv.node, y_yes, y_no, chain | {y}, ctx)
+                if is_and and y_no == no:
+                    test, yes = ast.BoolOp(ast.And(), [test, ytest]), y_yes
+                elif not is_and and y_yes == yes:
+                    test, no = ast.BoolOp(ast.Or(), [test, ytest]), y_no
+                else:
+                    continue
+                chain = sub
+                break
+            else:
+                return test, yes, no, chain
+
+    def pure_branch(self, y, chain, ctx):
+        """Block y is a bare condition reached only from the chain."""
+        if y is None or y in ctx.special or not ctx.inside(y):
+            return False
+        b = self.blocks[y]
+        if b.term != "br" or b.switch or y in self.loops:
+            return False
+        if any(p not in chain for p in b.preds):
+            return False
+        body = self.f.body
+        return all(body[i].op not in ("st", "ret") for i in range(b.start, b.end))
+
+    def emit_state_machine(self):
+        """The heavy path for functions with goto: every block is a state of
+        one loop, dispatched by a balanced binary tree of comparisons."""
+        self.loops = {}
+        reach, work = set(), [0]
+        while work:
+            k = work.pop()
+            if k is None or k in reach:
+                continue
+            reach.add(k)
+            work += self.blocks[k].succ
+        states = sorted(reach)
+        index = {k: i for i, k in enumerate(states)}
+        go = lambda k: [ast.Assign([name("_st", True)], const(index[k])), ast.Continue()]
+        bodies = []
+        for k in states:
+            code, cond = self.block_code(k)
+            blk = self.blocks[k]
+            if blk.term == "ret":
+                pass
+            elif blk.term == "br":
+                val, nz = cond
+                taken, fall = blk.succ
+                yes, no = (taken, fall) if nz else (fall, taken)
+                code.append(ast.If(val.node, go(yes), go(no)))
+            elif blk.succ and blk.succ[0] is not None:
+                code += go(blk.succ[0])
+            else:
+                code.append(ast.Return(None))
+            bodies.append(code)
+
+        def tree(lo, hi):
+            if hi - lo == 1:
+                return bodies[lo]
+            mid = (lo + hi) // 2
+            return [ast.If(ast.Compare(name("_st"), [ast.Lt()], [const(mid)]),
+                           tree(lo, mid), tree(mid, hi))]
+        return [ast.Assign([name("_st", True)], const(0)),
+                ast.While(const(True), tree(0, len(bodies)), [])]
+
+    def emit_loop(self, h, outer):
+        ex = self.loop_exit[h]
+        body = self.loops[h]
+        ctx = Ctx(h, lambda t: t in body, header=h)
+        ctx.special = {h: lambda: [ast.Continue()]}
+        if ex is not None:
+            ctx.special[ex] = lambda: [ast.Break()]
+        stmts = self.emit_seq(h, None, ctx, first=True)
+        while stmts and isinstance(stmts[-1], ast.Continue):
+            stmts.pop()
+        return [ast.While(const(True), stmts or [ast.Pass()], [])]
+
+    def switch_info(self, n):
+        if n in self.switches:
+            return self.switches[n]
+        body = self.f.body
+        blk = self.blocks[n]
+        jmp = body[blk.end - 1]
+        if jmp.op != "jmp":
+            raise PymatError(f"{self.f.name}: .switch is not followed by its jump")
+        disp = self.block_of[jmp.target]
+        ex = min(self.block_of[i] for i in range(jmp.target, len(body))
+                 if body[i].op == ".endswitch")
+        entries = set()
+        for k in range(disp, ex):
+            for t in self.blocks[k].succ:
+                if t is not None and not (disp <= t < ex):
+                    entries.add(t)
+        cases = sorted(t for t in entries if n < t < disp)
+        info = {"disp": disp, "exit": ex, "cases": cases, "var": f"_sw{n}",
+                "cont": f"_swc{n}", "used_cont": False}
+        self.switches[n] = info
+        return info
+
+    def emit_switch(self, n, outer):
+        info = self.switch_info(n)
+        disp, ex, cases, var = info["disp"], info["exit"], info["cases"], info["var"]
+        out, _ = self.block_code(n)                 # code before the entry jump
+        # dispatch: a DAG whose exits are the case entries (their index) or the exit
+        dctx = Ctx(disp, lambda t: disp <= t < ex)
+        for k, c in enumerate(cases):
+            dctx.special[c] = (lambda k=k: [ast.Assign([name(var, True)], const(k))])
+        dctx.special[ex] = lambda: [ast.Assign([name(var, True)], const(len(cases)))]
+        out += self.emit_seq(disp, None, dctx, first=True)
+        # body: segments guarded by `if _sw <= k`, in a one-shot loop for break
+        bctx = Ctx(None, lambda t: n < t < disp, switch_block=n)
+        bctx.special[ex] = lambda: [ast.Break()]
+        # leaving the switch elsewhere (continue of the enclosing loop): remember
+        # where, break out, and go there after the switch
+        escapes = []
+        def escape(t):
+            if t not in escapes:
+                escapes.append(t)
+            return [ast.Assign([name(info["cont"], True)], const(escapes.index(t) + 1)), ast.Break()]
+        bctx.escape = escape
+        loop = []
+        for k, c in enumerate(cases):
+            stop = cases[k + 1] if k + 1 < len(cases) else None
+            bctx.entry, bctx.pdom = c, None
+            seg = self.emit_seq(c, stop, bctx, first=True) or [ast.Pass()]
+            loop.append(ast.If(ast.Compare(name(var), [ast.LtE()], [const(k)]), seg, []))
+        loop.append(ast.Break())
+        if escapes:
+            out.append(ast.Assign([name(info["cont"], True)], const(0)))
+        out.append(ast.While(const(True), loop, []))
+        for k, t in enumerate(escapes):
+            go = self.emit_seq(t, None, outer) or [ast.Pass()]
+            out.append(ast.If(ast.Compare(name(info["cont"]), [ast.Eq()], [const(k + 1)]), go, []))
+        return out
+
     def gen(self):
         f = self.f
-        self.var_norm = {}
-        self.count_uses()
+        heavy = any(ins.op == ".goto" for ins in f.body)
+        self.build_cfg()
+        self.liveness()
+        if not heavy:
+            self.find_loops()
+        self.switches = {}
+        self.stmts = []
         args = []
+        stored, loaded = {}, set()
+        for ins in f.body:
+            if ins.op == "st" and ins.args[0].startswith("[L"):
+                stored.setdefault(slot_var(ins.args[0].strip("[]")), set()).add(ins.ty)
+            if ins.op == "ld" and ins.args[1].startswith("[L"):
+                loaded.add(slot_var(ins.args[1].strip("[]")))
+        params = set()
         for slot, ty in f.params:
             var = slot_var(slot)
+            params.add(var)
             args.append(ast.arg(var))
-            self.slot_types[var] = ty
-            self.var_norm[var] = ty
-        for i, ins in enumerate(f.body):
-            self.insn(i, ins)
-        body = self.stmts or [ast.Pass()]
+            stored.setdefault(var, set()).add(ty)
+        # a slot always stored with one type keeps that normalization everywhere
+        self.slot_norm = {v: next(iter(t)) for v, t in stored.items() if len(t) == 1}
+        self.slot_types = {v: (next(iter(t)) if len(t) == 1 else None) for v, t in stored.items()}
+        widths = {}
+        for ins in f.body:
+            for arg in (ins.args[:1] if ins.op == "st" else ins.args[1:2] if ins.op == "ld" else []):
+                if arg.startswith("[L"):
+                    widths.setdefault(slot_var(arg.strip("[]")), set()).add(
+                        INT_TYPES.get(ins.ty, (64,))[0])
+        for v, tys in stored.items():
+            for ty in tys:
+                widths.setdefault(v, set()).add(INT_TYPES.get(ty, (64,))[0])
+        # a slot read at a width wider than some store would see other memory
+        self.slot_mixed = {v for v, ws in widths.items() if len(ws) > 1 and
+                           max(ws) > min(INT_TYPES.get(t, (64,))[0] for t in stored.get(v, {"u64"}))}
+        self.slot_widths = {}
+        init = [ast.Assign([name(v, True)], const(0)) for v in sorted(loaded - params)]
+        if heavy:
+            body = init + self.emit_state_machine()
+        else:
+            ctx = Ctx(0, lambda t: True)
+            body = init + self.emit_seq(0, None, ctx, first=True)
         return ast.FunctionDef(
             name=py_name(f), args=ast.arguments(posonlyargs=[], args=args, kwonlyargs=[],
                                                  kw_defaults=[], defaults=[]),
-            body=body, decorator_list=[], returns=None, type_params=[])
+            body=body or [ast.Pass()], decorator_list=[], returns=None, type_params=[])
 
     def insn(self, i, ins):
         op, ty, a = ins.op, ins.ty, ins.args
@@ -300,14 +818,12 @@ class FuncGen:
             base = a[1].strip("[]")
             if base.startswith("L"):
                 var = slot_var(base)
+                self.check_slot_width(var, ty)
                 stored = self.slot_types.get(var)
                 node = name(var)
-                if stored is None:
-                    raise PymatError(f"{self.f.name}: local {base} read before any store")
-                # subtype access: a narrower or differently signed view of the slot
-                v = Val(node, stored, frozenset([var]))
-                if stored != ty:
-                    v = Val(norm_node(node, ty), ty, frozenset([var]))
+                # a view of the slot at its stored type, or renormalized
+                v = Val(node, ty, frozenset([var])) if stored == ty else \
+                    Val(norm_node(node, ty), ty, frozenset([var]))
                 self.define(i, a[0], v)
             else:
                 unsupported("memory loads", 4)
@@ -316,13 +832,10 @@ class FuncGen:
             if not base.startswith("L"):
                 unsupported("memory stores", 4)
             var = slot_var(base)
+            self.check_slot_width(var, ty)
             v = self.operand(a[1])
-            prev = self.slot_types.get(var)
-            if prev is not None and INT_TYPES.get(prev, (0,))[0] > INT_TYPES.get(ty, (0,))[0]:
-                unsupported("partial store into a wider local", 4)
             self.flush_reads(var)
             self.stmts.append(ast.Assign([name(var, True)], as_type(v, ty)))
-            self.slot_types[var] = ty
         elif op in WRAP_OPS or op == "shl":
             x, y = self.operand(a[1]), self.operand(a[2])
             w = int(ty)
@@ -394,6 +907,14 @@ class FuncGen:
             unsupported(op, 3 if op != "call" else 5)
         else:
             raise PymatError(f"{self.f.name}: unknown IR at 0x{ins.addr:x}: {ins.text}")
+
+    def check_slot_width(self, var, ty):
+        """A slot kept as a Python variable must be accessed at one width."""
+        w = INT_TYPES.get(ty, (64,))[0]
+        ws = self.slot_widths.setdefault(var, set())
+        ws.add(w)
+        if len(ws) > 1 and max(ws) > min(ws) and var in self.slot_mixed:
+            unsupported("a local accessed at different widths", 4)
 
     def shift_count(self, y, w):
         if isinstance(y.node, ast.Constant):
