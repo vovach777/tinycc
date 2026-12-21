@@ -12,6 +12,8 @@ typedef __builtin_va_list va_list;
 
 struct pt { int x, y; };
 struct big { long long a; int v[5]; char tag; short h; };
+static struct pt mkpt(int x, int y);
+static struct big mkbig(int a, int b);
 struct wrap { struct pt p; struct big b; unsigned char c; };
 
 static int iabs(int x) { return x < 0 ? -x : x; }
@@ -127,6 +129,8 @@ static long long vsum(const char *fmt, va_list ap)
         case 'l': t = t * 7 + va_arg(ap, long long); break;
         case 'c': t = t * 11 + (char)va_arg(ap, int); break;
         case 'p': t = t * 13 + *va_arg(ap, int *); break;
+        case 's': { struct pt q = va_arg(ap, struct pt); t = t * 17 + q.x - 3 * q.y; break; }
+        case 'B': { struct big g = va_arg(ap, struct big); t = t * 19 + g.a + g.v[4] + g.h; break; }
         }
     }
     return t;
@@ -159,6 +163,7 @@ int k_varargs(int a, int b)
     int x = a ^ b;
     long long r = fsum("iulcp", a, (unsigned)b, (long long)a * b, a + 1, &x);
     r += fsum("") + fsum("ll", (long long)b << 40, (long long)a);
+    r += fsum("sBi", mkpt(a, b), mkbig(b, a), 5) + fsum("isi", 1, mkpt(b, -a), 2);
     return (int)(r ^ (r >> 29)) + count(0) + count(3, a, b, 7) + count(1, (char)a);
 }
 

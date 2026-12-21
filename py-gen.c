@@ -13,7 +13,8 @@
  *                                  the hidden pointer; a structure parameter is
  *                                  passed as the address of the caller's copy)
  *    .vararg                       the function takes `...` (Python *_va)
- *    arg.<T> #<i>, rS              argument i of the next call
+ *    arg.<T> #<i>, rS              argument i of the next call (T = b<size>: the
+ *                                  bytes of a structure at rS, through `...`)
  *    call.<T> rD, <target>         <target>: $<hex16> | rN; T = void: no value
  *    vastart rD                    rD = address of the packed variadic arguments
  *    .end <frame>                  function end, frame size in bytes
@@ -593,25 +594,25 @@ static void py_move_out(int r)
 ST_FUNC void gfunc_call(int nb_args)
 {
     SValue *fn = vtop - nb_args;
-    Sym *fs = fn->type.ref;
-    int i, sret = (fs->type.t & VT_BTYPE) == VT_STRUCT, size, align, d;
+    Sym *fs = fn->type.ref, *p;
+    int i, sret = (fs->type.t & VT_BTYPE) == VT_STRUCT, size, align, d, nfixed, *vsz;
     const char *rt;
 
     py_move_out(REG_IRET);
     py_move_out(REG_FRET);
-    /* structures by value: a copy in the frame, its address is the argument */
+    /* structures by value: a copy in the frame, its address is the argument;
+       through `...` the bytes of the copy go into the variadic slots */
+    nfixed = sret;
+    for (p = fs->next; p; p = p->next)
+        nfixed++;
+    vsz = tcc_mallocz(sizeof(int) * (nb_args + 1));
     for (i = 0; i < nb_args; i++) {
         SValue *a = fn + 1 + i;
         if ((a->type.t & VT_BTYPE) != VT_STRUCT)
             continue;
-        if (fs->f.func_type == FUNC_ELLIPSIS || fs->f.func_type == FUNC_OLD) {
-            Sym *p; int k = sret;
-            for (p = fs->next; p; p = p->next)
-                k++;
-            if (i >= k)
-                py_unimpl("a structure through `...`", 5);
-        }
         size = type_size(&a->type, &align);
+        if ((fs->f.func_type == FUNC_ELLIPSIS || fs->f.func_type == FUNC_OLD) && i >= nfixed)
+            vsz[i] = size;
         if (align < 8)
             align = 8;
         loc = (loc - size) & -align;
@@ -629,8 +630,13 @@ ST_FUNC void gfunc_call(int nb_args)
     for (i = nb_args - 1; i >= 0; i--) {
         int t = vtop->type.t, r;
         const char *ty;
+        char bty[16];
         if (sret && i == 0) {
             ty = "u64";             /* hidden structure-return pointer */
+            r = gv(RC_INT);
+        } else if (vsz[i]) {
+            snprintf(bty, sizeof bty, "b%d", vsz[i]);
+            ty = bty;               /* the bytes of a structure, through `...` */
             r = gv(RC_INT);
         } else if (is_float(t)) {
             ty = py_ty(t);
@@ -642,6 +648,7 @@ ST_FUNC void gfunc_call(int nb_args)
         py_emit("arg.%s #%d, r%d", ty, i, r & VT_VALMASK);
         vtop--;
     }
+    tcc_free(vsz);
     if (sret || (fs->type.t & VT_BTYPE) == VT_VOID) {
         rt = "void";
         d = REG_IRET;

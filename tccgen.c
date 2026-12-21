@@ -1889,6 +1889,14 @@ static int adjust_bf(SValue *sv, int bit_pos, int bit_size)
     if (t != -1 && t != VT_STRUCT) {
         sv->type.t = (sv->type.t & ~(VT_BTYPE | VT_LONG)) | t;
         sv->r |= VT_LVAL;
+        if (sv->eff_align > 0) {
+            /* the field is reached through a wider container: it is poisoned
+               when the container is less aligned than its natural alignment
+               (a packed struct), exactly as a field of that type would be */
+            int a = 1, n = type_size(&sv->type, &a);
+            if (n > 0 && sv->eff_align < a)
+                sv->r |= VT_UNALIGNED;
+        }
     }
     return t;
 }

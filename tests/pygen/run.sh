@@ -69,6 +69,13 @@ if [ -n "$LIBPY_ROOT" ]; then
     $PYTCC -nostdlib "$here/call.c" -o "$t/call.elf"
     $PYMAT "$t/call.elf" -o "$t/call.py"
     PYTHONPATH="$LIBPY_ROOT" python3 "$here/grid_check.py" "$t/call.py" "$t/call_ref.txt"
+
+    # stage 5: tests2 against LibPy's C library (tools/pycabi.py) — every test of
+    # tests2.pass must pass; the rest is reported with its reason (stage 6: float, ...)
+    if [ -z "$PYGEN_QUICK" ]; then
+        python3 "$here/tests2.py" --py-tcc "$PYTCC" --libpy "$LIBPY_ROOT" \
+            --gate "$here/tests2.pass" | tail -3
+    fi
 else
     echo "SKIP mem, call: set LIBPY_ROOT"
 fi

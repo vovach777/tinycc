@@ -73,7 +73,7 @@ def read_elf(data):
             if nm and st_shndx and st_shndx < len(secs):
                 syms.append(dict(name=nm, value=st_value, bind=st_info >> 4,
                                  type=st_info & 15, sec=secs[st_shndx]["name"]))
-    return dict(type=e_type, entry=e_entry, sections=secs, syms=syms)
+    return dict(type=e_type, entry=e_entry, sections=secs, syms=syms, data=data)
 
 
 # ---------------------------------------------------------------- LibPy intrinsics
@@ -150,6 +150,7 @@ class Func:
         self.frame = 0
         self.locals = []        # [(offset, size)] objects of the frame
         self.vararg = False     # takes `...`: Python *_va
+        self.lines = set()      # addresses of every line (a jump may land on a marker)
         self.body = []          # [Insn]
 
 
@@ -170,6 +171,7 @@ def parse_ir(text_bytes, base):
             continue
         if cur is None:
             raise PymatError(f"IR outside a function at 0x{addr:x}: {line}")
+        cur.lines.add(addr)
         if head == ".param":
             slot, ty = rest.split()
             cur.params.append((slot, ty))
@@ -394,14 +396,17 @@ class FuncGen:
 
     def build_cfg(self):
         body = self.f.body
+        import bisect
         by_addr = {ins.addr: i for i, ins in enumerate(body)}
+        addrs = [ins.addr for ins in body]
         leaders = {0}
         for i, ins in enumerate(body):
             if ins.op in ("jmp", "bnz", "bz"):
                 t = self.jump_target(ins)
-                if t not in by_addr:
+                if t not in by_addr and t not in self.f.lines:
                     raise PymatError(f"{self.f.name}: jump to 0x{t:x} lands inside a line")
-                ins.target = by_addr[t]
+                # a marker line (.local) is no instruction: the next one is the target
+                ins.target = by_addr.get(t, bisect.bisect_left(addrs, t))
                 leaders.add(ins.target)
                 leaders.add(i + 1)
             elif ins.op == "ret":
@@ -531,15 +536,53 @@ class FuncGen:
                     body.add(x)
                     work += self.blocks[x].preds
         self.loop_exit = {}
+        live, work = set(), [0]
+        while work:
+            k = work.pop()
+            if k is not None and k not in live:
+                live.add(k)
+                work += self.blocks[k].succ
         for h, body in self.loops.items():
-            exits = set()
-            for x in body:
-                for t in self.blocks[x].succ:
-                    if t is not None and t not in body and not self.returns(t):
-                        exits.add(t)
+            exits = self.loop_exits(body)
+            # a region entered only from the loop that never comes back and ends in
+            # returns (a `case` that returns after loops of its own) belongs to the
+            # loop: it is structured inside it, its returns leave the function
+            grown = True
+            while len(exits) > 1 and grown:
+                grown = False
+                for t in sorted(exits):
+                    reg, work = set(), [t]
+                    while work:
+                        k = work.pop()
+                        if k is None or k in reg or k in body or self.returns(k):
+                            continue
+                        reg.add(k)
+                        work += self.blocks[k].succ
+                    if h in reg or not all(p in body or p in reg or p not in live
+                                           for k in reg for p in self.blocks[k].preds):
+                        continue
+                    if any(self.reaches_out(k, body | reg) for k in reg):
+                        continue
+                    body |= reg
+                    exits = self.loop_exits(body)
+                    grown = True
+                    break
             if len(exits) > 1:
                 raise PymatError(f"{self.f.name}: loop at block {h} has {len(exits)} exits")
             self.loop_exit[h] = exits.pop() if exits else None
+
+    def loop_exits(self, body):
+        exits = set()
+        for x in body:
+            for t in self.blocks[x].succ:
+                if t is not None and t not in body and not self.returns(t):
+                    exits.add(t)
+        return exits
+
+    def reaches_out(self, k, region):
+        """Block k has a successor outside region that is not a plain return."""
+        return any(t is not None and t not in region and not self.returns(t)
+                   for t in self.blocks[k].succ)
 
     def returns(self, k):
         """Block k leads straight (no branch, no construct) to a return."""
@@ -1039,7 +1082,11 @@ class FuncGen:
                 self.stmts.append(ast.Return(None))
         elif op == "arg":
             x = self.operand(a[1])
-            self.call_args[int(a[0][1:])] = as_type(x, ty) if ty in INT_TYPES else x.node
+            if ty.startswith("b"):          # a structure through `...`: its bytes
+                node = self.lp.use("mem.slice", [x.node, const(int(ty[1:]))])
+            else:
+                node = as_type(x, ty) if ty in INT_TYPES else x.node
+            self.call_args[int(a[0][1:])] = node
         elif op == "call":
             self.gen_call(i, ins)
         elif op == "vastart":
@@ -1157,12 +1204,17 @@ def _sdiv(a, b):
     "_va_pack": """
 def _va_pack(va):
     global _sp
-    p = (_sp - 8 * len(va)) & -16
+    n = sum((len(v) + 7) & -8 if isinstance(v, bytes) else 8 for v in va)
+    p = (_sp - n) & -16
     _sp = p
     a = p
     for v in va:
         if isinstance(v, float):
             _lp.st_f64(a, v)
+        elif isinstance(v, bytes):          # a structure: its bytes, 8-aligned
+            _lp.mem_put_bytes(a, a + len(v), v)
+            a += (len(v) + 7) & -8
+            continue
         else:
             _lp.st_u64(a, v & 0xFFFFFFFFFFFFFFFF)
         a += 8
@@ -1188,8 +1240,16 @@ class Prog:
 
     def __init__(self, elf, funcs):
         self.funcs = {f.addr: f for f in funcs}
-        self.cabi = {s["value"]: s["name"] for s in elf["syms"]
-                     if s["sec"] == CABI_SECTION and s["bind"] != 0}
+        # the stub section holds the names of LibPy's C functions: each one's address
+        self.cabi = {}
+        for sec in elf["sections"]:
+            if sec["name"] == CABI_SECTION:
+                raw = elf["data"][sec["off"]:sec["off"] + sec["size"]]
+                pos = 0
+                for nm in raw.split(b"\0"):
+                    if nm:
+                        self.cabi[sec["addr"] + pos] = nm.decode()
+                    pos += len(nm) + 1
         self.need_fn = False
         self.need_cabi = False
 
@@ -1225,7 +1285,9 @@ def materialize(elf_bytes, libpy_root=None):
     gens = [FuncGen(f, helpers, lp, prog) for f in funcs]
     defs = [g.gen() for g in gens]
     mod = ast.Module(body=[], type_ignores=[])
-    if lp is not None and any(g.uses_memory for g in gens):
+    if prog.need_cabi and lp is None:
+        raise PymatError("this program calls LibPy's C functions: give the LibPy root (--libpy)")
+    if lp is not None and (prog.need_cabi or any(g.uses_memory for g in gens)):
         # the memory image: allocated data sections at their addresses, a stack above
         image, end = [], 0
         for s in elf["sections"]:
@@ -1235,10 +1297,16 @@ def materialize(elf_bytes, libpy_root=None):
                 if s["type"] == 1 and s["size"]:          # PROGBITS (NOBITS is zero)
                     image.append((s["addr"], elf_bytes[s["off"]:s["off"] + s["size"]]))
         top = ((end + 0xFFFF) & -0x10000) + STACK_SIZE
-        pre = ["from libpy import memops as _lp",
-               "from libpy.process import FlatMemory as _FlatMemory",
-               f"M = _FlatMemory({top})",
-               "_lp.bind(M)"]
+        if prog.need_cabi:
+            # the process runtime of LibPy: its heap starts above the stack
+            pre = ["from libpy import memops as _lp",
+                   "from libpy import cabi as _c",
+                   f"M = _c.memory({top})"]
+        else:
+            pre = ["from libpy import memops as _lp",
+                   "from libpy.process import FlatMemory as _FlatMemory",
+                   f"M = _FlatMemory({top})",
+                   "_lp.bind(M)"]
         for a, data in image:
             pre.append(f"M.buf[{a}:{a + len(data)}] = {bytes(data)!r}")
         pre.append(f"_sp = {top}")
@@ -1246,7 +1314,7 @@ def materialize(elf_bytes, libpy_root=None):
     for h in sorted(helpers):
         mod.body += ast.parse(HELPERS[h]).body
     mod.body += defs
-    if prog.need_fn:
+    if prog.need_fn or prog.need_cabi:
         # function pointers: the function's address is its number in the registry
         items = [f"{f.addr}: {f.pyname}" for f in funcs]
         if prog.need_cabi:
@@ -1255,7 +1323,13 @@ def materialize(elf_bytes, libpy_root=None):
         if prog.need_cabi:
             mod.body += ast.parse("_c.FN.update(_FN)\n_FN = _c.FN").body
     entry = by_addr.get(elf["entry"])
-    if entry is not None:
+    if entry is not None and prog.need_cabi:
+        mod.body += ast.parse(
+            "if __name__ == '__main__':\n"
+            "    import sys\n"
+            "    sys.setrecursionlimit(20000)\n"
+            f"    sys.exit(_c.start({entry.pyname}, {len(entry.params)}, sys.argv))\n").body
+    elif entry is not None:
         mod.body += ast.parse(
             "if __name__ == '__main__':\n"
             "    import sys\n"

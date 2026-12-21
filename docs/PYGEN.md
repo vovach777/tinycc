@@ -107,6 +107,18 @@
    раскладывает `_va` по 8-байтовым слотам под кадром (как в ASTIR), `va_list` = `char*`,
    `va_arg` — макрос с `__builtin_assume_aligned(…, 8)`. Указатель на функцию — её адрес в
    ELF; вызов через указатель — `_FN[p](…)`, реестр `{адрес: функция}` строит pymat.
-   Гейт: `tests/pygen/call.c`, 10 функций на сетке против gcc.
+   Гейт: `tests/pygen/call.c`, 10 функций на сетке против gcc. Структура через `...` —
+   `arg.b<size>`: её байты (`mem.slice`) ложатся в слоты `va_start` с выравниванием 8.
+   Сделано (5b, 21.12): libc — `libpy/cabi.py` в LibPy (ветка `pygen-cabi`), функции
+   `@cfunc`, имя функции Python = символ C. `tools/pycabi.py` читает его AST и пишет
+   заглушку `libpy.a`: секция `.pycabi` хранит имена функций, адрес функции — её имя в
+   образе (ELF сам себя описывает, `.symtab` не нужен). pymat: вызов по адресу в `.pycabi`
+   → `_c.<имя>(…)`; память — рантайм процесса LibPy (`_c.memory(top)`, куча над стеком);
+   запуск — `_c.start(main, nparams, argv)` (argv в куче, `exit`/`atexit`, сброс stdio).
+   Реестр `_FN` регистрируется в `_c.FN` (через него `qsort`, `atexit`). Заголовки —
+   из LibPy (`-nostdinc -I libpy/include -I include`).
+   Гейт: `tests/pygen/tests2.py --gate tests2.pass` — 93 теста tests2 проходят (вывод
+   сравнивается с `.expect`, как `diff -b`), остальные с причиной: float и `libm` — этап 6,
+   VLA (этап 4 не закрыт), атомики (`__atomic_*` в LibPy ещё нет), computed goto.
 6. float, `setjmp`, остальное → tcc-в-Python побайтово.
 7. Самохостинг.
