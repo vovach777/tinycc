@@ -9038,6 +9038,16 @@ static int decl(int l)
                         type.t = (type.t & ~VT_ALIGN_MASK) | ad.a.aligned << VT_ALIGN_SHIFT;
                         ad.a.aligned = 0;
                     }
+                    if (ad.a.packed && (type.t & VT_BTYPE) != VT_STRUCT) {
+                        /* packed on a scalar/pointer/array typedef: a tcc
+                           extension (alignment 1 carried by the type), or
+                           ignored like gcc with -fno-packed-scalar-typedef */
+                        if (!tcc_state->packed_scalar_typedef)
+                            tcc_warning("'packed' attribute ignored");
+                        else if (!(type.t & VT_ALIGN_MASK))
+                            type.t |= 1 << VT_ALIGN_SHIFT;
+                        ad.a.packed = 0;
+                    }
                     sym = sym_find(v);
                     if (sym && sym->sym_scope == local_scope) {
                         if (!is_compatible_types(&sym->type, &type)

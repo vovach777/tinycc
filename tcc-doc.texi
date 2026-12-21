@@ -286,6 +286,13 @@ Allow a MS C compiler extensions to the language. Currently this
 assumes a nested named structure declaration without an identifier
 behaves like an unnamed one.
 
+@item -fno-packed-scalar-typedef
+By default @code{__attribute__((packed))} on a typedef of a non-struct type
+(a scalar, a pointer or an array) lowers the alignment of that type to 1, so
+@code{_Alignof} and the layout of structures using it agree.  With
+@option{-fno-packed-scalar-typedef} the attribute is ignored with a warning,
+like gcc and clang do.
+
 @item -fdollars-in-identifiers
 Allow dollar signs in identifiers
 

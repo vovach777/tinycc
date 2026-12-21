@@ -122,6 +122,7 @@ static const char help2[] =
     "  common                        use common section instead of bss\n"
     "  leading-underscore            decorate extern symbols\n"
     "  ms-extensions                 allow anonymous struct in struct\n"
+    "  packed-scalar-typedef         packed on a non-struct typedef aligns it to 1 [on]\n"
     "  dollars-in-identifiers        allow '$' in C symbols\n"
     "  reverse-funcargs              evaluate function arguments right to left\n"
     "  gnu89-inline                  'extern inline' is like 'static inline'\n"

@@ -118,6 +118,7 @@ endif
 
 # These tests run several snippets from the same file one by one
 60_errors_and_warnings.test : FLAGS += -dt
+163_packed_scalar_typedef_gcc.test : FLAGS += -fno-packed-scalar-typedef
 96_nodata_wanted.test : FLAGS += -dt
 139_arm64_errors.test : FLAGS += -dt
 158_const_member_assignment.test : FLAGS += -dt
