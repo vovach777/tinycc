@@ -3515,21 +3515,21 @@ error:
     }
 done:
     vtop->type = *type;
-    vtop->type.t &= ~ ( VT_QUAL | VT_ARRAY | VT_TLS );
+    vtop->type.t &= ~ ( VT_QUAL | VT_ARRAY | VT_TLS | VT_ALIGN_MASK );
 }
 
 /* return type size as known at compile time. Put alignment at 'a' */
 ST_FUNC int type_size(CType *type, int *a)
 {
     Sym *s;
-    int bt;
+    int bt, sz;
 
     bt = type->t & VT_BTYPE;
     if (bt == VT_STRUCT) {
         /* struct/union */
         s = type->ref;
         *a = s->r;
-        return s->c;
+        sz = s->c;
     } else if (bt == VT_PTR) {
         if (type->t & VT_ARRAY) {
             int ts;
@@ -3537,17 +3537,17 @@ ST_FUNC int type_size(CType *type, int *a)
             ts = type_size(&s->type, a);
             if (s->c < 0)
                 return s->c;
-            return ts * s->c;
+            sz = ts * s->c;
         } else {
             *a = PTR_SIZE;
-            return PTR_SIZE;
+            sz = PTR_SIZE;
         }
     } else if (IS_ENUM(type->t) && type->ref->c < 0) {
         *a = 0;
         return -1; /* incomplete enum */
     } else if (bt == VT_LDOUBLE) {
         *a = LDOUBLE_ALIGN;
-        return LDOUBLE_SIZE;
+        sz = LDOUBLE_SIZE;
     } else if (bt == VT_DOUBLE || bt == VT_LLONG) {
 #if (defined TCC_TARGET_I386 && !defined TCC_TARGET_PE) \
  || (defined TCC_TARGET_ARM && !defined TCC_ARM_EABI)
@@ -3555,21 +3555,24 @@ ST_FUNC int type_size(CType *type, int *a)
 #else
         *a = 8;
 #endif
-        return 8;
+        sz = 8;
     } else if (bt == VT_INT || bt == VT_FLOAT) {
         *a = 4;
-        return 4;
+        sz = 4;
     } else if (bt == VT_SHORT) {
         *a = 2;
-        return 2;
+        sz = 2;
     } else if (bt == VT_QLONG || bt == VT_QFLOAT) {
         *a = 8;
-        return 16;
+        sz = 16;
     } else {
         /* char, void, function, _Bool */
         *a = 1;
-        return 1;
+        sz = 1;
     }
+    if (type->t & VT_ALIGN_MASK)
+        *a = 1 << (((type->t & VT_ALIGN_MASK) >> VT_ALIGN_SHIFT) - 1);
+    return sz;
 }
 
 /* push type size as known at runtime time on top of value stack. Put
@@ -9028,6 +9031,13 @@ static int decl(int l)
 		} else if (type.t & VT_TYPEDEF) {
                     /* save typedefed type  */
                     /* XXX: test storage specifiers ? */
+                    if (ad.a.aligned) {
+                        type.t &= ~VT_ALIGN_MASK;
+                        if (ad.a.aligned <= 7) {
+                            type.t |= ad.a.aligned << VT_ALIGN_SHIFT;
+                            ad.a.aligned = 0;
+                        }
+                    }
                     sym = sym_find(v);
                     if (sym && sym->sym_scope == local_scope) {
                         if (!is_compatible_types(&sym->type, &type)

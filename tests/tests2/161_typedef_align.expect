@@ -1,0 +1,5 @@
+lower: alignof=4 L1=12/4/4 L2=20/4/4 elem=4 var=4 ptr_target=4
+lower1: alignof=1 L3=3/1/1 var=1
+raise: alignof=16 R1=32/16/16 field=16 var=16
+packed: alignof=4 P1=5/1/1
+compat: 1 1

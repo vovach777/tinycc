@@ -1082,7 +1082,8 @@ struct filespec {
 #define VT_TYPEDEF 0x00004000  /* typedef definition */
 #define VT_INLINE  0x00008000  /* inline definition */
 #define VT_TLS     0x00010000  /* thread-local storage */
-/* currently unused: 0x000[248]0000  */
+#define VT_ALIGN_SHIFT 17      /* shift for typedef aligned(N) override (1..7 -> 1..64) */
+#define VT_ALIGN_MASK  (7 << VT_ALIGN_SHIFT)
 
 #define VT_STRUCT_SHIFT 20     /* shift for bitfield shift values (32 - 2*6) */
 #define VT_STRUCT_MASK (((1U << (6+6)) - 1) << VT_STRUCT_SHIFT | VT_BITFIELD)
@@ -1101,7 +1102,7 @@ struct filespec {
 
 /* type mask (except storage) */
 #define VT_STORAGE (VT_EXTERN | VT_STATIC | VT_TYPEDEF | VT_INLINE | VT_TLS)
-#define VT_TYPE (~(VT_STORAGE|VT_STRUCT_MASK))
+#define VT_TYPE (~(VT_STORAGE|VT_STRUCT_MASK|VT_ALIGN_MASK))
 
 /* symbol was created by tccasm.c first */
 #define VT_ASM (VT_VOID | 4 << VT_STRUCT_SHIFT)
