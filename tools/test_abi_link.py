@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
-"""ABI contract and link-time validation tests for tools/pccir_to_py.py."""
+"""Contract and link-time validation tests for tools/pccir_to_py.py.
+
+The single contract source is tools/crt0.py: CRT0_ABI_VERSION, CRT0_INIT,
+CRT0_SYMS / CRT0_FNS tables, and @intrinsic / @pure / @const decorators.
+"""
 from __future__ import annotations
 
-import os
 import re
 import subprocess
 import sys
@@ -15,7 +18,6 @@ sys.path.insert(0, str(ROOT / "tools"))
 import pccir_to_py as m  # noqa: E402
 
 TCC = str(ROOT / "pccir-tcc")
-ABI_H = ROOT / "include" / "libpy_abi.h"
 
 
 def compile_c(src: str, tmp: Path, name: str = "t") -> Path:
@@ -45,65 +47,97 @@ def test_unresolved_external_symbol(tmp: Path) -> None:
 
 def test_missing_op_template(tmp: Path) -> None:
     o = compile_c("int g; int main(void) { g = 42; return g; }\n", tmp, "missop")
-    stripped = "\n".join(
-        ln for ln in ABI_H.read_text(encoding="utf-8").splitlines()
-        if not ln.startswith("#pragma pyabi op st.i32")
-    )
-    bad_abi = tmp / "no_st_i32.h"
-    bad_abi.write_text(stripped + "\n", encoding="utf-8")
-    abi = m.load_abi(str(bad_abi))
-    expect_abi_error(lambda: m.materialize_file(str(o), abi=abi), "st.i32", "missing op template")
+    spec = m.load_crt0()
+    del spec.ops["st.i32"]
+    expect_abi_error(lambda: m.materialize_file(str(o), abi=spec), "st.i32", "missing op template")
 
 
-def test_format_rejections(tmp: Path) -> None:
+def _mock_crt0(version: str = "CRT0_ABI_VERSION = 3", inits: str = 'CRT0_INIT = ["import os"]',
+               syms: str = "CRT0_SYMS = {}", extra: str = "") -> str:
+    return "\n".join(line for line in (version, inits, syms, extra) if line) + "\n"
+
+
+def test_contract_format_rejections(tmp: Path) -> None:
     cases = [
-        ("multiline", '#pragma pyabi version 1\n#pragma pyabi op st.i32 "a = 1\\nb = 2"\n', "single-line"),
-        ("indented", '#pragma pyabi version 1\n#pragma pyabi op st.i32 "  a = 1"\n', "leading indentation"),
-        ("no_version", '#pragma pyabi op st.i32 "a = 1"\n', "missing '#pragma pyabi version"),
-        ("malformed", '#pragma pyabi version 1\n#pragma pyabi bogus foo "bar"\n', "malformed #pragma pyabi"),
+        ("no_version", _mock_crt0(version=""), "missing CRT0_ABI_VERSION"),
+        ("bad_init", _mock_crt0(inits='CRT0_INIT = "not-a-list"'), "CRT0_INIT must be a list of strings"),
+        ("bad_syms", _mock_crt0(syms='CRT0_SYMS = ["not", "a", "dict"]'), "CRT0_SYMS must be a dict"),
+        ("bad_mode", _mock_crt0(extra='@intrinsic("ld.i32", mode="sideways")\ndef ld_i32(a):\n    return a\n'), "invalid mode"),
+        ("multi_stmt_inline", _mock_crt0(extra='@intrinsic("ld.i32")\ndef ld_i32(a):\n    x = a\n    return x\n'), "single statement"),
     ]
     for name, text, expected in cases:
-        p = tmp / f"{name}.h"
+        p = tmp / f"{name}.py"
         p.write_text(text, encoding="utf-8")
-        expect_abi_error(lambda path=str(p): m.load_abi(path), expected, name)
+        expect_abi_error(lambda path=str(p): m.load_crt0(path), expected, name)
 
 
-def test_materializer_purity_and_store_contract() -> None:
+def test_materializer_purity_and_contract_completeness() -> None:
     src = (ROOT / "tools" / "pccir_to_py.py").read_text(encoding="utf-8")
     for forbidden in (r"\b_lrt\b", r"\bM\.", r"\b_heap\b", r"\b_io\b", r"\b_lc\b", r"\b_lm\b"):
         assert not re.search(forbidden, src), f"Forbidden LibPy token {forbidden} found in tools/pccir_to_py.py"
 
-    for lineno, ln in enumerate(ABI_H.read_text(encoding="utf-8").splitlines(), 1):
-        s = ln.strip()
-        if s.startswith("#pragma pyabi op ") and any(k in s for k in (" st.", " stu.", " asg.")):
-            assert "&" not in s and "%" not in s.replace("%a", "").replace("%v", ""), (
-                f"Masking found in store op at libpy_abi.h:{lineno}: {s}"
-            )
+    spec = m.load_crt0()
+    assert spec.version > 0 and spec.source_path.endswith("crt0.py")
+    assert spec.syms and spec.fns, "crt0.py must provide CRT0_SYMS / CRT0_FNS tables"
+    types = ("i8", "u8", "i16", "u16", "i32", "u32", "i64", "u64", "f32", "f64")
+    required = {f"{prefix}.{t}" for prefix in ("ld", "st", "ldu", "stu", "asg") for t in types}
+    required |= {
+        "mem.alloc", "mem.free", "mem.copy", "mem.put_bytes", "mem.put_raw", "mem.close", "mem.mkargv",
+        "fn.to_addr", "fn.from_addr", "fn.resolve", "flt.f32", "int.tdiv", "int.tmod", "sj.exc",
+    }
+    missing = required - set(spec.ops)
+    assert not missing, f"crt0.py contract is missing ops: {sorted(missing)}"
 
 
-def test_mock_non_libpy_abi(tmp: Path) -> None:
-    """Prove pccir_to_py.py works with a completely foreign (non-LibPy) ABI resource."""
-    mock_abi = tmp / "mock_abi.h"
-    mock_abi.write_text(
-        '\n'.join([
-            '#pragma pyabi version 1',
-            '#pragma pyabi init "import struct as _st"',
-            '#pragma pyabi init "_MEM = bytearray(65536)"',
-            '#pragma pyabi op ld.i32 "_st.unpack_from(\'<i\', _MEM, %a)[0]"',
-            '#pragma pyabi op st.i32 "_st.pack_into(\'<i\', _MEM, %a, %v)"',
-            '#pragma pyabi op ldu.i32 "_st.unpack_from(\'<i\', _MEM, %a)[0]"',
-            '#pragma pyabi op stu.i32 "_st.pack_into(\'<i\', _MEM, %a, %v)"',
-            '#pragma pyabi op asg.i32 "(lambda a, v: (_st.pack_into(\'<i\', _MEM, a, v), v)[1])(%a, %v)"',
-            '#pragma pyabi op mem.reserve "None"',
-            '#pragma pyabi op mem.set_brk "None"',
-            '#pragma pyabi op mem.alloc "0"',
-            '#pragma pyabi op mem.free "None"',
-            '#pragma pyabi op mem.put_bytes "_MEM[%a:%b] = %v"',
-            '#pragma pyabi op mem.put_raw "_MEM[%a:%b] = bytes(%v)"',
-            '#pragma pyabi op mem.close "None"',
-        ]) + '\n',
-        encoding="utf-8",
-    )
+def test_mock_foreign_crt0(tmp: Path) -> None:
+    """Prove the materializer works with a completely foreign (non-LibPy) crt0 contract."""
+    mock = tmp / "mock_crt0.py"
+    mock.write_text("\n".join([
+        "CRT0_ABI_VERSION = 3",
+        'CRT0_INIT = ["import struct as _st", "_MEM = bytearray(65536)"]',
+        "CRT0_SYMS = {}",
+        "CRT0_FNS = {}",
+        'def intrinsic(op, *, mode="inline", pure=False, const=False):',
+        "    def deco(fn):",
+        "        return fn",
+        "    return deco",
+        '@intrinsic("ld.i32")',
+        "def ld_i32(a):",
+        "    return _st.unpack_from('<i', _MEM, a)[0]",
+        '@intrinsic("st.i32")',
+        "def st_i32(a, v):",
+        "    _st.pack_into('<i', _MEM, a, v)",
+        '@intrinsic("ldu.i32")',
+        "def ldu_i32(a):",
+        "    return _st.unpack_from('<i', _MEM, a)[0]",
+        '@intrinsic("stu.i32")',
+        "def stu_i32(a, v):",
+        "    _st.pack_into('<i', _MEM, a, v)",
+        '@intrinsic("asg.i32")',
+        "def asg_i32(a, v):",
+        "    return _st.pack_into('<i', _MEM, a, v) or v",
+        '@intrinsic("mem.reserve")',
+        "def mem_reserve(n):",
+        "    return None",
+        '@intrinsic("mem.set_brk")',
+        "def mem_set_brk(n):",
+        "    return None",
+        '@intrinsic("mem.alloc")',
+        "def mem_alloc(n):",
+        "    return 0",
+        '@intrinsic("mem.free")',
+        "def mem_free(a):",
+        "    return None",
+        '@intrinsic("mem.put_bytes")',
+        "def mem_put_bytes(a, b, v):",
+        "    _MEM[a:b] = v",
+        '@intrinsic("mem.put_raw")',
+        "def mem_put_raw(a, b, v):",
+        "    _MEM[a:b] = bytes(v)",
+        '@intrinsic("mem.close")',
+        "def mem_close():",
+        "    return None",
+    ]) + "\n", encoding="utf-8")
     o = compile_c(
         "int arr[4] = {10, 20, 30, 40};\n"
         "int main(void) { int s = 0, i; for (i = 0; i < 4; i++) s += arr[i]; return s; }\n",
@@ -111,9 +145,9 @@ def test_mock_non_libpy_abi(tmp: Path) -> None:
         "mock",
     )
     py_path = tmp / "mock.py"
-    py_path.write_text(m.materialize_file(str(o), abi=m.load_abi(str(mock_abi))), encoding="utf-8")
+    py_path.write_text(m.materialize_file(str(o), abi=m.load_crt0(str(mock))), encoding="utf-8")
     r = subprocess.run([sys.executable, str(py_path)], capture_output=True, text=True)
-    assert r.returncode == 100, f"expected rc=100 from mock ABI, got rc={r.returncode} stderr={r.stderr!r}"
+    assert r.returncode == 100, f"expected rc=100 from mock crt0, got rc={r.returncode} stderr={r.stderr!r}"
 
 
 def main() -> None:
@@ -121,10 +155,10 @@ def main() -> None:
         tmp = Path(td)
         test_unresolved_external_symbol(tmp)
         test_missing_op_template(tmp)
-        test_format_rejections(tmp)
-        test_materializer_purity_and_store_contract()
-        test_mock_non_libpy_abi(tmp)
-    print("test_abi_link: 8/8 PASS")
+        test_contract_format_rejections(tmp)
+        test_materializer_purity_and_contract_completeness()
+        test_mock_foreign_crt0(tmp)
+    print("test_abi_link: 5/5 PASS")
 
 
 if __name__ == "__main__":
