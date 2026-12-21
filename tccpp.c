@@ -2018,7 +2018,7 @@ ST_FUNC void preprocess(int is_bof)
 /* evaluate escape codes in a string. */
 static void parse_escape_string(CString *outstr, const uint8_t *buf, int is_long)
 {
-    int c, n, i;
+    int c, n, i, hex;
     const uint8_t *p;
 
     p = buf;
@@ -2056,6 +2056,7 @@ static void parse_escape_string(CString *outstr, const uint8_t *buf, int is_long
                 i = c == 'x' ? 0 : c == 'u' ? 4 : 8;
                 p++;
                 n = 0;
+                hex = 0;
                 for (;;) {
                     c = *p;
                     if (c >= 'a' && c <= 'f')
@@ -2066,14 +2067,16 @@ static void parse_escape_string(CString *outstr, const uint8_t *buf, int is_long
                         c = c - '0';
                     else if (i >= 0)
                         expect("more hex digits in universal-character-name");
-                    else
+                    else {
+                        hex = 1; /* \x: the value is the char itself, not a UCN */
                         break;
+                    }
                     n = (unsigned) n * 16 + c;
                     p++;
                     if (--i == 0)
                         break;
                 }
-                if (is_long) {
+                if (is_long || hex) {
                     c = n;
                     advance = 0;
                     break;
