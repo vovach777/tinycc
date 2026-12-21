@@ -499,6 +499,8 @@ typedef struct SValue {
     unsigned short r;      /* register + flags */
     unsigned short r2;     /* second register, used for 'long long'
                               type. If not used, set to VT_CONST */
+    unsigned short eff_align; /* effective alignment of lvalue (field/aligned var), 0=type default */
+    unsigned char int_tz;     /* proven trailing zero bits of integer rvalue (0..63, 64=exact 0) */
     union {
       struct { int jtrue, jfalse; }; /* forward jmps */
       CValue c;         /* constant, if VT_CONST */
@@ -707,6 +709,7 @@ typedef struct AttributeDef {
     int asm_label; /* associated asm label */
     char attr_mode; /* __attribute__((__mode__(...))) */
     char new_section; /* section is new */
+    unsigned short typedef_aligned; /* alignment from typedef'd element type */
 } AttributeDef;
 
 /* inline functions */
@@ -1074,6 +1077,7 @@ struct filespec {
                                 char/short stored in integer registers) */
 #define VT_NONCONST  0x1000  /* VT_CONST, but not an (C standard) integer
                                 constant expression */
+#define VT_UNALIGNED 0x2000  /* lvalue may be unaligned (packed / aligned(1)) */
 #define VT_MUSTBOUND 0x4000  /* bound checking must be done before
                                 dereferencing value */
 #define VT_BOUNDED   0x8000  /* value is bounded. The address of the
@@ -1113,7 +1117,13 @@ struct filespec {
 #define VT_TYPEDEF 0x00004000  /* typedef definition */
 #define VT_INLINE  0x00008000  /* inline definition */
 #define VT_TLS     0x00010000  /* thread-local storage */
-/* currently unused: 0x000[248]0000  */
+#define VT_RALIGN_SHIFT 17     /* poisoned/unaligned qualifier: 0=aligned, 1=1B, 2=2B, 3=4B */
+#define VT_RALIGN_MASK  (3 << VT_RALIGN_SHIFT)
+#define VT_RALIGN_1     (1 << VT_RALIGN_SHIFT)
+#define VT_RALIGN_2     (2 << VT_RALIGN_SHIFT)
+#define VT_RALIGN_4     (3 << VT_RALIGN_SHIFT)
+#define VT_RALIGN_CODE(t)  (((t) & VT_RALIGN_MASK) >> VT_RALIGN_SHIFT)
+#define VT_RALIGN_BYTES(t) (VT_RALIGN_CODE(t) ? (1 << (VT_RALIGN_CODE(t) - 1)) : 0)
 
 #define VT_STRUCT_SHIFT 20     /* shift for bitfield shift values (32 - 2*6) */
 #define VT_STRUCT_MASK (((1U << (6+6)) - 1) << VT_STRUCT_SHIFT | VT_BITFIELD)

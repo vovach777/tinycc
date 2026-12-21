@@ -26,6 +26,7 @@
      DEF(TOK_VOLATILE1, "volatile")
      DEF(TOK_VOLATILE2, "__volatile") /* gcc keyword */
      DEF(TOK_VOLATILE3, "__volatile__") /* gcc keyword */
+     DEF(TOK___unaligned, "__unaligned") /* reduced-alignment qualifier */
      DEF(TOK_REGISTER, "register")
      DEF(TOK_SIGNED1, "signed")
      DEF(TOK_SIGNED2, "__signed") /* gcc keyword */
@@ -174,6 +175,9 @@
      DEF(TOK_builtin_return_address, "__builtin_return_address")
      DEF(TOK_builtin_expect, "__builtin_expect")
      DEF(TOK_builtin_unreachable, "__builtin_unreachable")
+     DEF(TOK_builtin_assume_aligned, "__builtin_assume_aligned")
+     DEF(TOK_builtin_require_aligned, "__builtin_require_aligned")
+     DEF(TOK_builtin_is_aligned, "__builtin_is_aligned")
      /*DEF(TOK_builtin_va_list, "__builtin_va_list")*/
 #if defined TCC_TARGET_PE && defined TCC_TARGET_X86_64
      DEF(TOK_builtin_va_start, "__builtin_va_start")
@@ -222,6 +226,8 @@
      DEF(TOK_option, "option")
 
 /* builtin functions or variables */
+     DEF(TOK___tcc_align_check, "__tcc_align_check")
+     DEF(TOK___tcc_align_cast, "__tcc_align_cast")
 #ifndef TCC_ARM_EABI
      DEF(TOK_memcpy, "memcpy")
      DEF(TOK_memmove, "memmove")
