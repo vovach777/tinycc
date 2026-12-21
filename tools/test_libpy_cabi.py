@@ -52,6 +52,20 @@ int main(void) {
             assert r.returncode == 42 and r.stdout == "ok\n", f"{mode}: rc={r.returncode} out={r.stdout!r} err={r.stderr[-400:]!r}"
             print(f"PASS libpy {mode}: qsort/snprintf/strcmp/atoi/strstr/strchr/strncmp/memchr rc=42")
 
+        # LibPy inline intrinsics: substituted at link from libpy's .pyabi, stamped with its
+        # hash; a runtime with other intrinsics must refuse the program.
+        raw = open(elf, "rb").read()
+        i = raw.find(b"__pyabi__ = '")
+        assert i >= 0 and b"M.i32[" in raw, "expected inlined LibPy intrinsics and a __pyabi__ stamp"
+        j = raw.index(b"'", i + 13)
+        bad = raw[:i + 13] + b"0" * (j - i - 13) + raw[j:]
+        badelf = os.path.join(d, "t_badabi.elf")
+        open(badelf, "wb").write(bad)
+        r = subprocess.run([sys.executable, os.path.join(ROOT, "tools", "elf_run.py"), badelf],
+                           capture_output=True, text=True)
+        assert r.returncode != 0 and "relink" in r.stderr, f"ABI mismatch not detected: {r.stderr[-300:]!r}"
+        print("PASS .pyabi stamp: program linked against other LibPy intrinsics is refused")
+
 
 if __name__ == "__main__":
     main()

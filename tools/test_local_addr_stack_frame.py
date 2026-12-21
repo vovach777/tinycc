@@ -36,7 +36,7 @@ def compile_astir(src: str, tmp: Path, name: str, extra_flags=None) -> Path:
     c = tmp / f"{name}.c"
     elf = tmp / f"{name}.elf"
     c.write_text(src, encoding="utf-8")
-    cmd = [str(ASTIR_TCC), str(c), "-o", str(elf)]
+    cmd = [str(ASTIR_TCC), "-fno-astir-inline", str(c), "-o", str(elf)]
     if extra_flags:
         cmd[1:1] = list(extra_flags)
     subprocess.check_call(cmd)

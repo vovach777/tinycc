@@ -102,7 +102,8 @@ def test_dlclose_clears_fn_registry(tmp: Path) -> None:
 
 
 def test_crt0_decorator_inline_vs_call_and_purity(tmp: Path) -> None:
-    """Materializer reads @intrinsic(mode=...) and @pure/@const from crt0.py to switch inline vs call."""
+    """Materializer reads @intrinsic(mode=...) and @pure/@const (memory ops: from the memory
+    owner libpy/memops.py; others: from crt0.py) to switch inline vs call."""
     spec_default = pccir_to_py.load_crt0()
     assert spec_default.intrinsics["ld.i32"].mode == "inline"
     assert spec_default.intrinsics["ld.i32"].pure is True
@@ -113,16 +114,17 @@ def test_crt0_decorator_inline_vs_call_and_purity(tmp: Path) -> None:
     assert spec_default.intrinsics["int.tdiv"].const is True
     assert spec_default.intrinsics["int.tdiv"].pure is True
 
-    # Flip ld.i32 and st.i32 from mode="inline" to mode="call" in a temporary copy of crt0.py
-    crt0_src = (ROOT / "tools" / "crt0.py").read_text(encoding="utf-8")
+    # Flip ld.i32 and st.i32 from mode="inline" to mode="call" in a temporary copy of the
+    # memory owner's intrinsics (libpy/memops.py)
+    memops_src = Path(crt0._memops.__file__).read_text(encoding="utf-8")
     flipped_src = (
-        crt0_src
+        memops_src
         .replace('@intrinsic("ld.i32", mode="inline")', '@intrinsic("ld.i32", mode="call")', 1)
         .replace('@intrinsic("st.i32", mode="inline")', '@intrinsic("st.i32", mode="call")', 1)
     )
-    crt0_call = tmp / "crt0_call.py"
-    crt0_call.write_text(flipped_src, encoding="utf-8")
-    spec_call = pccir_to_py.load_crt0(str(crt0_call))
+    memops_call = tmp / "memops_call.py"
+    memops_call.write_text(flipped_src, encoding="utf-8")
+    spec_call = pccir_to_py.load_crt0(memops_path=str(memops_call))
     assert spec_call.intrinsics["ld.i32"].mode == "call"
     assert spec_call.intrinsics["st.i32"].mode == "call"
 

@@ -200,5 +200,6 @@ make test
 - `tools/py2o.py` — упаковщик `.py` → ELF64 `ET_REL` `.o` (`.pycode` + `.symtab`).
 - `tools/libpy_cabi.py` — libc целевой платформы: тонкий слой над рантаймом LibPy, по одной функции Python под `@_crt0.cfunc` на каждую функцию C; без C и без `__asm__`.
 - `tools/gen_libpy.py` — сборщик `libpy.so` / `libpy.a` из `tools/libpy_cabi.py` (`py2o.py` → `astir-tcc -shared` / `tcc_ar.py`).
+- Память и её типизированные вьюхи принадлежат LibPy (`libpy/memops.py`): интринсики `ld_*`/`st_*`/`ldu_*`/`stu_*` объявлены там с `@intrinsic(..., mode="inline")`. LibPy публикует таблицу их тел (`libpy.abi.abi_text()`), `gen_libpy.py` кладёт её в секцию `.pyabi` библиотеки, а материализатор ASTIR при линковке подставляет тела вместо вызовов (`-fno-astir-inline` — оставить вызовы). Программа помечается `__pyabi__ = '<hash>'`; `elf_run.py` отказывается запускать её с LibPy с другими интринсиками.
 - `tools/elf_ir.py` — ридер ELF64-секций и декодер `AIR\x01`/`PIR\x01`.
 - `tools/test_elf_ir.py` — сквозной тест-сьют (`make test`).

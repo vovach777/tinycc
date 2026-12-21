@@ -123,7 +123,7 @@ def _check_cross_chain_shared_memory() -> None:
             "int main(void) { return 0; }\n",
             encoding="utf-8",
         )
-        subprocess.check_call([str(TINYCC_DIR / "astir-tcc"), str(astir_c), "-o", str(astir_elf)])
+        subprocess.check_call([str(TINYCC_DIR / "astir-tcc"), "-fno-astir-inline", str(astir_c), "-o", str(astir_elf)])
 
         pccir_c = tmp / "reader.c"
         pccir_o = tmp / "reader.o"
@@ -164,11 +164,12 @@ def _check_astir_unaligned() -> None:
         src = tmp / "u.c"
         elf = tmp / "u.elf"
         src.write_text(ASTIR_UNALIGNED_C, encoding="utf-8")
-        subprocess.check_call([str(TINYCC_DIR / "astir-tcc"), str(src), "-o", str(elf)])
+        subprocess.check_call([str(TINYCC_DIR / "astir-tcc"), "-fno-astir-inline", str(src), "-o", str(elf)])
         py = elf_ir.read_elf64_sections(elf.read_bytes())[".pycode"].decode("utf-8")
-        assert "ldu_i32(" in py, f"Expected ldu_i32 in ASTIR .pycode:\n{py}"
-        assert "stu_i32(" in py, f"Expected stu_i32 in ASTIR .pycode:\n{py}"
-        assert "ld_i32(" not in py, f"Unexpected aligned ld_i32 in __unaligned code:\n{py}"
+        # The unaligned intrinsics may appear as calls or as LibPy's inline bodies (.pyabi).
+        assert "ldu_i32(" in py or "M.rd_u_i32(" in py, f"Expected ldu_i32 in ASTIR .pycode:\n{py}"
+        assert "stu_i32(" in py or "M.wr_u_i32(" in py, f"Expected stu_i32 in ASTIR .pycode:\n{py}"
+        assert "ld_i32(" not in py and "M.i32[" not in py, f"Unexpected aligned ld_i32 in __unaligned code:\n{py}"
         assert "st_i32(" not in py, f"Unexpected aligned st_i32 in __unaligned code:\n{py}"
         rc = subprocess.call([sys.executable, str(TOOLS_DIR / "elf_run.py"), str(elf)])
         assert rc == 5, f"ASTIR __unaligned + packed test expected rc=5, got {rc}"
@@ -212,7 +213,7 @@ def _check_voidptr_roundtrip_and_no_read_masks() -> None:
         print("PASS Item5: no redundant wrap/mask on param/load in PCCIR a4_imm")
 
         # ASTIR must match identically
-        subprocess.check_call([str(TINYCC_DIR / "astir-tcc"), str(src), "-o", str(elf)])
+        subprocess.check_call([str(TINYCC_DIR / "astir-tcc"), "-fno-astir-inline", str(src), "-o", str(elf)])
         apy = elf_ir.read_elf64_sections(elf.read_bytes())[".pycode"].decode("utf-8")
         assert "ld_i32(" in _fn_body(apy, "a4_imm") and "ldu_i32(" not in _fn_body(apy, "a4_imm")
         assert "ld_i64(" in _fn_body(apy, "a8_imm") and "ldu_i64(" not in _fn_body(apy, "a8_imm")

@@ -76,6 +76,7 @@ pyz: static-packed
 test: pccir-tcc astir-tcc libpy.so libpy.a
 	$(PYTHON) tools/test_elf_ir.py
 	$(PYTHON) tools/test_libpy_cabi.py
+	$(PYTHON) tools/test_overalign.py
 	$(PYTHON) tools/test_vt_unaligned.py
 	$(PYTHON) tools/test_abi_link.py
 	$(PYTHON) tools/test_defects_v2.py

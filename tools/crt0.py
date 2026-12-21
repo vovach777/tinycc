@@ -2,15 +2,16 @@
 """Process-wide C runtime (crt0) for Python-targeted TinyCC (ASTIR & PCCIR).
 
 Provides:
-  1. Process-wide linear memory (backed by LibPy when available, or built-in
-     FlatMemory fallback for standalone ASTIR / elf_run execution).
+  1. Binding to the process-wide LibPy runtime (`crt0._lrt`): memory `M`, heap, stdio,
+     libc, libm. LibPy is required: crt0 keeps no private memory of its own.
   2. Process-wide function-pointer registry `_FN` with two-representation helpers
      (Python callable <-> integer `id(f)`), `CInvalidFnPtrError` on miss, and
      module cleanup on `dlclose`.
-  3. All compiler intrinsics as regular Python functions decorated with
-     `@intrinsic(op, mode="inline"|"call", pure=..., const=...)`, `@pure`,
-     and `@const`. Materializers inspect these decorators statically (via AST)
-     to decide whether to inline the body or emit a call into `crt0`.
+  3. Compiler intrinsics (fn.*, flt.*, int.*, align.*, mem.alloc/free/...) as regular
+     Python functions decorated with `@intrinsic(op, mode="inline"|"call", ...)`.
+     Memory access intrinsics (ld/st/ldu/stu/asg and raw byte ranges) belong to the
+     memory owner and are re-exported from `libpy.memops`; the decorators themselves
+     come from `libpy.abi`. Materializers inspect the decorators statically (via AST).
 
 Store-range contract: NO masking in `st_*`, `stu_*`, or `asg_*`; the compiler
 wraps/converts values to the target C type range at the store site.
@@ -25,7 +26,7 @@ import types as _types
 from math import copysign as _copysign, inf as _inf, nan as _nan
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-CRT0_ABI_VERSION = 2
+CRT0_ABI_VERSION = 3
 
 # Module-level prologue lines read statically (via AST) by the materializer.
 CRT0_INIT = [
@@ -37,213 +38,45 @@ CRT0_INIT = [
     "_LongJmp = _crt0.LongJmp",
 ]
 
-# ---------- Intrinsic metadata decorators ----------
-
-
-def intrinsic(
-    op: str,
-    *,
-    mode: str = "inline",
-    pure: bool = False,
-    const: bool = False,
-) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
-    """Declare a crt0 function as a compiler intrinsic.
-
-    Args:
-        op: Canonical compiler intrinsic key (e.g. 'ld.i32', 'st.i32', 'int.tdiv').
-        mode: 'inline' to substitute the function body at the call site, or
-              'call' to emit a call to `_crt0.<func_name>(...)`.
-        pure: Like GCC `__attribute__((pure))` (reads memory, no side effects).
-        const: Like GCC `__attribute__((const))` (depends only on arguments).
-    """
-    if mode not in ("inline", "call"):
-        raise ValueError(f"Unsupported intrinsic mode {mode!r} for {op!r}")
-
-    def _wrap(fn: Callable[..., Any]) -> Callable[..., Any]:
-        meta = getattr(fn, "__intrinsic__", {})
-        meta.update({"op": op, "mode": mode, "pure": bool(pure or const), "const": bool(const)})
-        fn.__intrinsic__ = meta
-        return fn
-
-    return _wrap
-
-
-def pure(fn: Callable[..., Any]) -> Callable[..., Any]:
-    """GCC-style __attribute__((pure)) marker."""
-    meta = getattr(fn, "__intrinsic__", {})
-    meta["pure"] = True
-    fn.__intrinsic__ = meta
-    return fn
-
-
-def const(fn: Callable[..., Any]) -> Callable[..., Any]:
-    """GCC-style __attribute__((const)) marker (implies pure)."""
-    meta = getattr(fn, "__intrinsic__", {})
-    meta["pure"] = True
-    meta["const"] = True
-    fn.__intrinsic__ = meta
-    return fn
-
-
-def cfunc(fn: Optional[Callable[..., Any]] = None, *,
-          mode: str = "call", pure: bool = False, const: bool = False) -> Any:
-    """Mark a Python function as a C-callable library function (C ABI export).
-
-    Library modules (e.g. the libpy C layer) are plain Python: each exported C
-    function is a `def` decorated with `@cfunc` / `@cfunc(pure=..., const=...)`.
-    Tools read the decorator statically (via AST): `py2o.py` exports exactly the
-    decorated functions as STT_FUNC symbols, and a materializer may later inline
-    `mode="inline"` bodies at call sites. At run time the decorator only records
-    metadata in `fn.__cfunc__`.
-
-    The Python function name IS the C symbol: the same module source works both
-    as a shared object (elf_run publishes the module's definitions) and when statically linked
-    into one namespace (callers reach the function as a plain global).
-    """
-    if mode not in ("inline", "call"):
-        raise ValueError(f"Unsupported cfunc mode {mode!r}")
-
-    def _wrap(f: Callable[..., Any]) -> Callable[..., Any]:
-        f.__cfunc__ = {"name": f.__name__, "mode": mode,
-                       "pure": bool(pure or const), "const": bool(const)}
-        return f
-
-    return _wrap(fn) if fn is not None else _wrap
-
-
-# ---------- Fallback flat memory (when LibPy is not installed) ----------
-
-
-class _FallbackMem:
-    """Minimal bytearray-backed memory matching the LibPy M.* interface."""
-
-    def __init__(self, initial_size: int = 1 << 20) -> None:
-        self.buf = bytearray(initial_size)
-        self._views()
-
-    def _views(self) -> None:
-        mv = memoryview(self.buf)
-        self.i8 = mv.cast("b")
-        self.u8 = mv.cast("B")
-        self.i16 = mv.cast("h")
-        self.u16 = mv.cast("H")
-        self.i32 = mv.cast("i")
-        self.u32 = mv.cast("I")
-        self.i64 = mv.cast("q")
-        self.u64 = mv.cast("Q")
-        self.f32 = mv.cast("f")
-        self.f64 = mv.cast("d")
-
-    def reserve(self, n: int) -> None:
-        if n > len(self.buf):
-            new_len = max(len(self.buf), 65536)
-            while new_len < n:
-                new_len *= 2
-            # Release views before resizing bytearray
-            self.i8 = self.u8 = self.i16 = self.u16 = None
-            self.i32 = self.u32 = self.i64 = self.u64 = None
-            self.f32 = self.f64 = None
-            self.buf.extend(b"\x00" * (new_len - len(self.buf)))
-            self._views()
-
-    def write_bytes(self, addr: int, data: bytes) -> None:
-        self.reserve(addr + len(data))
-        self.buf[addr : addr + len(data)] = data
-
-    def rd_u_i8(self, a: int) -> int: return _struct.unpack_from("<b", self.buf, a)[0]
-    def rd_u_u8(self, a: int) -> int: return self.buf[a]
-    def rd_u_i16(self, a: int) -> int: return _struct.unpack_from("<h", self.buf, a)[0]
-    def rd_u_u16(self, a: int) -> int: return _struct.unpack_from("<H", self.buf, a)[0]
-    def rd_u_i32(self, a: int) -> int: return _struct.unpack_from("<i", self.buf, a)[0]
-    def rd_u_u32(self, a: int) -> int: return _struct.unpack_from("<I", self.buf, a)[0]
-    def rd_u_i64(self, a: int) -> int: return _struct.unpack_from("<q", self.buf, a)[0]
-    def rd_u_u64(self, a: int) -> int: return _struct.unpack_from("<Q", self.buf, a)[0]
-    def rd_u_f32(self, a: int) -> float: return _struct.unpack_from("<f", self.buf, a)[0]
-    def rd_u_f64(self, a: int) -> float: return _struct.unpack_from("<d", self.buf, a)[0]
-
-    def wr_u_i8(self, a: int, v: int) -> None: _struct.pack_into("<b", self.buf, a, v)
-    def wr_u_u8(self, a: int, v: int) -> None: self.buf[a] = v
-    def wr_u_i16(self, a: int, v: int) -> None: _struct.pack_into("<h", self.buf, a, v)
-    def wr_u_u16(self, a: int, v: int) -> None: _struct.pack_into("<H", self.buf, a, v)
-    def wr_u_i32(self, a: int, v: int) -> None: _struct.pack_into("<i", self.buf, a, v)
-    def wr_u_u32(self, a: int, v: int) -> None: _struct.pack_into("<I", self.buf, a, v)
-    def wr_u_i64(self, a: int, v: int) -> None: _struct.pack_into("<q", self.buf, a, v)
-    def wr_u_u64(self, a: int, v: int) -> None: _struct.pack_into("<Q", self.buf, a, v)
-    def wr_u_f32(self, a: int, v: float) -> None: _struct.pack_into("<f", self.buf, a, v)
-    def wr_u_f64(self, a: int, v: float) -> None: _struct.pack_into("<d", self.buf, a, v)
-
-
-class _FallbackHeap:
-    def __init__(self, mem: _FallbackMem) -> None:
-        self.mem = mem
-        self.brk = 64
-        self.blocks: Dict[int, int] = {}
-
-    def set_brk(self, n: int) -> None:
-        self.brk = max(self.brk, int(n))
-
-    def malloc(self, size: int) -> int:
-        n = max(16, (int(size) + 15) & ~15)
-        ptr = (self.brk + 15) & ~15
-        self.mem.reserve(ptr + n)
-        self.brk = ptr + n
-        self.blocks[ptr] = n
-        return ptr
-
-    def free(self, ptr: int) -> None:
-        self.blocks.pop(int(ptr), None)
-
-    def realloc(self, ptr: int, new_size: int) -> int:
-        ptr = int(ptr)
-        if ptr == 0:
-            return self.malloc(new_size)
-        if new_size <= 0:
-            self.free(ptr)
-            return 0
-        old_sz = self.blocks.get(ptr, 0)
-        if new_size <= old_sz:
-            return ptr
-        new_ptr = self.malloc(new_size)
-        self.mem.buf[new_ptr : new_ptr + old_sz] = self.mem.buf[ptr : ptr + old_sz]
-        self.free(ptr)
-        return new_ptr
-
-
-class _FallbackIO:
-    def close_files(self) -> None:
-        pass
-
-
-class LongJmp(Exception):
-    def __init__(self, buf: int, val: int) -> None:
-        self.buf = buf
-        self.val = val
-
-
-# Initialize process-wide LibPy runtime if available, otherwise fallback
-_libpy = None
 _lrt = None
 _lc = None
 _lm = None
-try:
-    try:
-        import libpy as _libpy  # type: ignore
-    except ImportError:
-        import sys as _sys
-        _here = _os.path.dirname(_os.path.abspath(__file__))
-        _cands = []
-        if _os.environ.get("LIBPY_ROOT"):
-            _cands.append(_os.path.abspath(_os.environ["LIBPY_ROOT"]))
-        _cands.extend([
-            _os.path.abspath(_os.path.join(_here, "..", "..", "libpy_repo")),
-            _os.path.abspath(_os.path.join(_here, "..", "..", "libpy")),
-        ])
-        for _c in _cands:
-            if _os.path.isdir(_os.path.join(_c, "libpy")) and _c not in _sys.path:
-                _sys.path.insert(0, _c)
-                break
-        import libpy as _libpy  # type: ignore
 
+
+def _import_libpy():
+    """Import the LibPy *package*. A file named libpy.so (the target's C library, an
+    ASTIR ELF) in a directory on sys.path must never be taken for it: CPython would try
+    to load it as an extension module. Search order: sys.path, then $LIBPY_ROOT and the
+    sibling checkouts ../../libpy_repo, ../../libpy."""
+    import importlib.machinery as _ilm
+    import importlib.util as _ilu
+    import sys as _sys
+    mod = _sys.modules.get("libpy")
+    if mod is not None and getattr(mod, "__path__", None) is not None:
+        return mod
+    here = _os.path.dirname(_os.path.abspath(__file__))
+    extra = []
+    if _os.environ.get("LIBPY_ROOT"):
+        extra.append(_os.path.abspath(_os.environ["LIBPY_ROOT"]))
+    extra += [_os.path.abspath(_os.path.join(here, "..", "..", "libpy_repo")),
+              _os.path.abspath(_os.path.join(here, "..", "..", "libpy"))]
+    for entry in list(_sys.path) + extra:
+        spec = _ilm.PathFinder.find_spec("libpy", [entry or _os.getcwd()])
+        if spec is None or spec.submodule_search_locations is None:
+            continue  # not found here, or a non-package (e.g. libpy.so) -> skip
+        mod = _ilu.module_from_spec(spec)
+        _sys.modules["libpy"] = mod
+        try:
+            spec.loader.exec_module(mod)
+        except BaseException:
+            _sys.modules.pop("libpy", None)
+            raise
+        return mod
+    raise ImportError("libpy package not found")
+
+
+try:
+    _libpy = _import_libpy()
     _lrt = _libpy.get_runtime(
         line_buffered=True if _os.environ.get("PCC_LINE_BUFFERED") else None
     )
@@ -251,16 +84,32 @@ try:
     _heap = _lrt.heap
     _io, _lc, _lm = _lrt.stdio, _lrt.libc, _lrt.libm
     LongJmp = _libpy.LongJmp
-except Exception:
-    M = _FallbackMem()
-    _heap = _FallbackHeap(M)
-    _io = _FallbackIO()
+except ImportError as _e:  # no second, private memory: LibPy owns memory, views and heap
+    raise ImportError(
+        "crt0: the LibPy runtime is not importable (put the libpy package on PYTHONPATH "
+        "or set LIBPY_ROOT)"
+    ) from _e
+
+# ABI vocabulary and memory intrinsics belong to the memory owner (LibPy).
+from libpy.abi import cfunc, const, intrinsic, pure  # noqa: E402
+from libpy import memops as _memops  # noqa: E402
+from libpy.memops import (  # noqa: E402,F401
+    ld_bool, ld_i8, ld_u8, ld_i16, ld_u16, ld_i32, ld_u32, ld_i64, ld_u64, ld_ptr, ld_f32, ld_f64,
+    st_bool, st_i8, st_u8, st_i16, st_u16, st_i32, st_u32, st_i64, st_u64, st_ptr, st_f32, st_f64,
+    ldu_bool, ldu_i8, ldu_u8, ldu_i16, ldu_u16, ldu_i32, ldu_u32, ldu_i64, ldu_u64, ldu_ptr,
+    ldu_f32, ldu_f64,
+    stu_bool, stu_i8, stu_u8, stu_i16, stu_u16, stu_i32, stu_u32, stu_i64, stu_u64, stu_ptr,
+    stu_f32, stu_f64,
+    asg_i8, asg_u8, asg_i16, asg_u16, asg_i32, asg_u32, asg_i64, asg_u64, asg_f32, asg_f64,
+    mem_copy, mem_slice, mem_put_bytes, mem_put_raw,
+)
 
 
 def bind_memory(mem_obj: Any, heap_obj: Any = None) -> None:
     """Attach an external memory/heap backend (e.g. from elf_run.ElfLoader)."""
     global M, _heap
     M = mem_obj
+    _memops.bind(mem_obj)
     if heap_obj is not None:
         _heap = heap_obj
 
@@ -436,295 +285,6 @@ def int_tmod(a: int, b: int) -> int:
     return -(abs(a) % abs(b)) if a < 0 else (abs(a) % abs(b))
 
 
-# ---------- Aligned memory loads & stores (NO masking in stores) ----------
-
-
-@pure
-@intrinsic("ld.i8", mode="inline")
-def ld_i8(a: int) -> int:
-    return M.i8[a]
-
-
-@pure
-@intrinsic("ld.u8", mode="inline")
-def ld_u8(a: int) -> int:
-    return M.buf[a]
-
-
-@pure
-@intrinsic("ld.i16", mode="inline")
-def ld_i16(a: int) -> int:
-    return M.i16[a >> 1]
-
-
-@pure
-@intrinsic("ld.u16", mode="inline")
-def ld_u16(a: int) -> int:
-    return M.u16[a >> 1]
-
-
-@pure
-@intrinsic("ld.i32", mode="inline")
-def ld_i32(a: int) -> int:
-    return M.i32[a >> 2]
-
-
-@pure
-@intrinsic("ld.u32", mode="inline")
-def ld_u32(a: int) -> int:
-    return M.u32[a >> 2]
-
-
-@pure
-@intrinsic("ld.i64", mode="inline")
-def ld_i64(a: int) -> int:
-    return M.i64[a >> 3]
-
-
-@pure
-@intrinsic("ld.u64", mode="inline")
-def ld_u64(a: int) -> int:
-    return M.u64[a >> 3]
-
-
-@pure
-@intrinsic("ld.f32", mode="inline")
-def ld_f32(a: int) -> float:
-    return M.f32[a >> 2]
-
-
-@pure
-@intrinsic("ld.f64", mode="inline")
-def ld_f64(a: int) -> float:
-    return M.f64[a >> 3]
-
-
-@intrinsic("st.i8", mode="inline")
-def st_i8(a: int, v: int) -> None:
-    M.i8[a] = ((v + 0x80) & 0xFF) - 0x80
-
-
-@intrinsic("st.u8", mode="inline")
-def st_u8(a: int, v: int) -> None:
-    M.buf[a] = v & 0xFF
-
-
-@intrinsic("st.i16", mode="inline")
-def st_i16(a: int, v: int) -> None:
-    M.i16[a >> 1] = ((v + 0x8000) & 0xFFFF) - 0x8000
-
-
-@intrinsic("st.u16", mode="inline")
-def st_u16(a: int, v: int) -> None:
-    M.u16[a >> 1] = v & 0xFFFF
-
-
-@intrinsic("st.i32", mode="inline")
-def st_i32(a: int, v: int) -> None:
-    M.i32[a >> 2] = ((v + 0x80000000) & 0xFFFFFFFF) - 0x80000000
-
-
-@intrinsic("st.u32", mode="inline")
-def st_u32(a: int, v: int) -> None:
-    M.u32[a >> 2] = v & 0xFFFFFFFF
-
-
-@intrinsic("st.i64", mode="inline")
-def st_i64(a: int, v: int) -> None:
-    M.i64[a >> 3] = ((v + 0x8000000000000000) & 0xFFFFFFFFFFFFFFFF) - 0x8000000000000000
-
-
-@intrinsic("st.u64", mode="inline")
-def st_u64(a: int, v: int) -> None:
-    M.u64[a >> 3] = v & 0xFFFFFFFFFFFFFFFF
-
-
-@intrinsic("st.f32", mode="inline")
-def st_f32(a: int, v: float) -> None:
-    M.f32[a >> 2] = v
-
-
-@intrinsic("st.f64", mode="inline")
-def st_f64(a: int, v: float) -> None:
-    M.f64[a >> 3] = v
-
-
-# ---------- Unaligned memory loads & stores (NO masking in stores) ----------
-
-
-@pure
-@intrinsic("ldu.i8", mode="inline")
-def ldu_i8(a: int) -> int:
-    return M.rd_u_i8(a)
-
-
-@pure
-@intrinsic("ldu.u8", mode="inline")
-def ldu_u8(a: int) -> int:
-    return M.rd_u_u8(a)
-
-
-@pure
-@intrinsic("ldu.i16", mode="inline")
-def ldu_i16(a: int) -> int:
-    return M.rd_u_i16(a)
-
-
-@pure
-@intrinsic("ldu.u16", mode="inline")
-def ldu_u16(a: int) -> int:
-    return M.rd_u_u16(a)
-
-
-@pure
-@intrinsic("ldu.i32", mode="inline")
-def ldu_i32(a: int) -> int:
-    return M.rd_u_i32(a)
-
-
-@pure
-@intrinsic("ldu.u32", mode="inline")
-def ldu_u32(a: int) -> int:
-    return M.rd_u_u32(a)
-
-
-@pure
-@intrinsic("ldu.i64", mode="inline")
-def ldu_i64(a: int) -> int:
-    return M.rd_u_i64(a)
-
-
-@pure
-@intrinsic("ldu.u64", mode="inline")
-def ldu_u64(a: int) -> int:
-    return M.rd_u_u64(a)
-
-
-@pure
-@intrinsic("ldu.f32", mode="inline")
-def ldu_f32(a: int) -> float:
-    return M.rd_u_f32(a)
-
-
-@pure
-@intrinsic("ldu.f64", mode="inline")
-def ldu_f64(a: int) -> float:
-    return M.rd_u_f64(a)
-
-
-@intrinsic("stu.i8", mode="inline")
-def stu_i8(a: int, v: int) -> None:
-    M.wr_u_i8(a, ((v + 0x80) & 0xFF) - 0x80)
-
-
-@intrinsic("stu.u8", mode="inline")
-def stu_u8(a: int, v: int) -> None:
-    M.wr_u_u8(a, v & 0xFF)
-
-
-@intrinsic("stu.i16", mode="inline")
-def stu_i16(a: int, v: int) -> None:
-    M.wr_u_i16(a, ((v + 0x8000) & 0xFFFF) - 0x8000)
-
-
-@intrinsic("stu.u16", mode="inline")
-def stu_u16(a: int, v: int) -> None:
-    M.wr_u_u16(a, v & 0xFFFF)
-
-
-@intrinsic("stu.i32", mode="inline")
-def stu_i32(a: int, v: int) -> None:
-    M.wr_u_i32(a, ((v + 0x80000000) & 0xFFFFFFFF) - 0x80000000)
-
-
-@intrinsic("stu.u32", mode="inline")
-def stu_u32(a: int, v: int) -> None:
-    M.wr_u_u32(a, v & 0xFFFFFFFF)
-
-
-@intrinsic("stu.i64", mode="inline")
-def stu_i64(a: int, v: int) -> None:
-    M.wr_u_i64(a, ((v + 0x8000000000000000) & 0xFFFFFFFFFFFFFFFF) - 0x8000000000000000)
-
-
-@intrinsic("stu.u64", mode="inline")
-def stu_u64(a: int, v: int) -> None:
-    M.wr_u_u64(a, v & 0xFFFFFFFFFFFFFFFF)
-
-
-@intrinsic("stu.f32", mode="inline")
-def stu_f32(a: int, v: float) -> None:
-    M.wr_u_f32(a, v)
-
-
-@intrinsic("stu.f64", mode="inline")
-def stu_f64(a: int, v: float) -> None:
-    M.wr_u_f64(a, v)
-
-
-# ---------- Assignment-as-expression (returns wrapped value, NO masking) ----------
-
-
-@intrinsic("asg.i8", mode="call")
-def asg_i8(a: int, v: int) -> int:
-    M.wr_u_i8(a, v)
-    return v
-
-
-@intrinsic("asg.u8", mode="call")
-def asg_u8(a: int, v: int) -> int:
-    M.wr_u_u8(a, v)
-    return v
-
-
-@intrinsic("asg.i16", mode="call")
-def asg_i16(a: int, v: int) -> int:
-    M.wr_u_i16(a, v)
-    return v
-
-
-@intrinsic("asg.u16", mode="call")
-def asg_u16(a: int, v: int) -> int:
-    M.wr_u_u16(a, v)
-    return v
-
-
-@intrinsic("asg.i32", mode="call")
-def asg_i32(a: int, v: int) -> int:
-    M.wr_u_i32(a, v)
-    return v
-
-
-@intrinsic("asg.u32", mode="call")
-def asg_u32(a: int, v: int) -> int:
-    M.wr_u_u32(a, v)
-    return v
-
-
-@intrinsic("asg.i64", mode="call")
-def asg_i64(a: int, v: int) -> int:
-    M.wr_u_i64(a, v)
-    return v
-
-
-@intrinsic("asg.u64", mode="call")
-def asg_u64(a: int, v: int) -> int:
-    M.wr_u_u64(a, v)
-    return v
-
-
-@intrinsic("asg.f32", mode="call")
-def asg_f32(a: int, v: float) -> float:
-    M.wr_u_f32(a, v)
-    return v
-
-
-@intrinsic("asg.f64", mode="call")
-def asg_f64(a: int, v: float) -> float:
-    M.wr_u_f64(a, v)
-    return v
-
-
 # ---------- Memory, heap, static init, and process lifecycle ----------
 
 
@@ -748,26 +308,12 @@ def mem_free(a: int) -> None:
     _heap.free(a)
 
 
-@intrinsic("mem.copy", mode="call")
-def mem_copy(d: int, s: int, k: int) -> int:
-    M.buf[d : d + k] = M.buf[s : s + k]
-    return d
 
 
-@pure
-@intrinsic("mem.slice", mode="inline")
-def mem_slice(a: int, k: int) -> bytes:
-    return bytes(M.buf[a : a + k])
 
 
-@intrinsic("mem.put_bytes", mode="inline")
-def mem_put_bytes(a: int, b: int, v: bytes) -> None:
-    M.buf[a:b] = v
 
 
-@intrinsic("mem.put_raw", mode="inline")
-def mem_put_raw(a: int, b: int, v: Any) -> None:
-    M.buf[a:b] = bytes(v)
 
 
 @intrinsic("mem.close", mode="inline")

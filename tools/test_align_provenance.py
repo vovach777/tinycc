@@ -49,7 +49,7 @@ def compile_and_get_py(
 
     elf = tmp / f"{name}.elf"
     r_a = subprocess.run(
-        [str(TINYCC_DIR / "astir-tcc"), *flags, str(src), "-o", str(elf)],
+        [str(TINYCC_DIR / "astir-tcc"), "-fno-astir-inline", *flags, str(src), "-o", str(elf)],
         capture_output=True, text=True,
     )
     assert r_a.returncode == 0, f"ASTIR compile failed for {name}:\n{r_a.stderr}"

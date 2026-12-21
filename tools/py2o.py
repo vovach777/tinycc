@@ -69,7 +69,7 @@ def extract_exports(src: str) -> List[str]:
     return [name for name in defs if not name.startswith("_")]
 
 
-def build_elf64_obj(py_src: str, exports: List[str]) -> bytes:
+def build_elf64_obj(py_src: str, exports: List[str], extra_sections: List[Tuple[str, bytes]] = ()) -> bytes:
     # Ensure trailing newline so tccelf.c section concatenation never fuses lines
     pycode_bytes = (py_src.rstrip("\n") + "\n\n").encode("utf-8")
     # 1 dummy byte per exported symbol in .text so each STT_FUNC has a distinct non-zero offset/size
@@ -99,7 +99,7 @@ def build_elf64_obj(py_src: str, exports: List[str]) -> bytes:
         )
 
     # Build .shstrtab
-    sec_names = ["", ".text", ".pycode", ".symtab", ".strtab", ".shstrtab"]
+    sec_names = ["", ".text", ".pycode", ".symtab", ".strtab", ".shstrtab"] + [n for n, _ in extra_sections]
     shstrtab = bytearray()
     sh_name_offs: List[int] = []
     for sn in sec_names:
@@ -116,6 +116,10 @@ def build_elf64_obj(py_src: str, exports: List[str]) -> bytes:
         (sh_name_offs[4], SHT_STRTAB, 0, bytes(strtab), 0, 0, 1, 0),
         (sh_name_offs[5], SHT_STRTAB, 0, bytes(shstrtab), 0, 0, 1, 0),
     ]
+    # Extra read-only resources (e.g. .pyabi: the LibPy inline-intrinsic table); SHF_ALLOC so
+    # that the linker keeps them in .so / exe outputs
+    for k, (_, data) in enumerate(extra_sections):
+        sections_data.append((sh_name_offs[6 + k], SHT_PROGBITS, SHF_ALLOC, data, 0, 0, 1, 0))
 
     body = bytearray()
     offsets: List[int] = []
@@ -179,16 +183,22 @@ def build_elf64_obj(py_src: str, exports: List[str]) -> bytes:
 
 
 def main() -> None:
-    if len(sys.argv) < 3:
-        sys.stderr.write("Usage: py2o.py <input.py> <output.o> [extra_export_sym ...]\n")
+    args = sys.argv[1:]
+    extra_sections: List[Tuple[str, bytes]] = []
+    while len(args) >= 2 and args[0] == "--section":
+        name, _, path = args[1].partition("=")
+        extra_sections.append((name, open(path, "rb").read()))
+        args = args[2:]
+    if len(args) < 2:
+        sys.stderr.write("Usage: py2o.py [--section NAME=FILE ...] <input.py> <output.o> [extra_export_sym ...]\n")
         sys.exit(2)
-    in_path, out_path = sys.argv[1], sys.argv[2]
+    in_path, out_path = args[0], args[1]
     src = open(in_path, "r", encoding="utf-8").read()
     exports = extract_exports(src)
-    for extra in sys.argv[3:]:
+    for extra in args[2:]:
         if extra not in exports:
             exports.append(extra)
-    obj = build_elf64_obj(src, exports)
+    obj = build_elf64_obj(src, exports, extra_sections)
     open(out_path, "wb").write(obj)
 
 

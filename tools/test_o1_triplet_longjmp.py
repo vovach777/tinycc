@@ -70,7 +70,7 @@ def check_flag_matrix(tmp: Path):
 
     for idx, (flags, exp_eval, exp_ff, exp_sm) in enumerate(cases):
         elf = tmp / f"probe_{idx}.elf"
-        run([str(ASTIR), *flags, str(src), "-o", str(elf)], cwd=ROOT)
+        run([str(ASTIR), "-fno-astir-inline", *flags, str(src), "-o", str(elf)], cwd=ROOT)
         rr = run([sys.executable, str(ELF_RUN), str(elf)], cwd=ROOT, check=False)
         assert rr.returncode == exp_eval, (
             f"flags={flags}: __FLT_EVAL_METHOD__ returned {rr.returncode}, expected {exp_eval}"

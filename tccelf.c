@@ -4128,6 +4128,34 @@ ST_FUNC int tcc_load_dll(TCCState *s1, int fd, const char *filename, int level)
         }
     }
 
+#ifdef TCC_TARGET_ASTIR
+    /* Keep the LibPy ABI resource (.pyabi: inline-intrinsic table) of a linked .so */
+    if (ehdr.e_shstrndx && ehdr.e_shstrndx < ehdr.e_shnum) {
+        char *shstr = (char *)load_data(fd, shdr[ehdr.e_shstrndx].sh_offset, shdr[ehdr.e_shstrndx].sh_size);
+        for (i = 0, sh = shdr; i < ehdr.e_shnum; i++, sh++) {
+            if (sh->sh_name < shdr[ehdr.e_shstrndx].sh_size
+                && !strcmp(shstr + sh->sh_name, ".pyabi") && sh->sh_size > 0) {
+                char *abi = (char *)load_data(fd, sh->sh_offset, sh->sh_size);
+                if (!s1->astir_pyabi) {
+                    s1->astir_pyabi = tcc_realloc(abi, sh->sh_size + 1);
+                    s1->astir_pyabi[sh->sh_size] = 0;
+                    s1->astir_pyabi_len = sh->sh_size;
+                } else {
+                    int same = s1->astir_pyabi_len == (int)sh->sh_size
+                        && !memcmp(s1->astir_pyabi, abi, sh->sh_size);
+                    tcc_free(abi);
+                    if (!same) {
+                        tcc_free(shstr);
+                        tcc_error_noabort("'%s': conflicting LibPy ABI (.pyabi) in linked libraries", filename);
+                        goto the_end; /* ret == -1 */
+                    }
+                }
+                break;
+            }
+        }
+        tcc_free(shstr);
+    }
+#endif
     if (!dynamic)
         goto the_end;
 

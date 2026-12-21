@@ -63,7 +63,7 @@ def run_all_three(name: str, c_src: str) -> tuple[int, int, int, str]:
         # 2. ASTIR
         ast_elf = work / f"{name}_ast.elf"
         r = subprocess.run(
-            [str(ASTIR_TCC), "-nostdinc", f"-I{TCC_INC}", str(c_file), "-o", str(ast_elf)],
+            [str(ASTIR_TCC), "-fno-astir-inline", "-nostdinc", f"-I{TCC_INC}", str(c_file), "-o", str(ast_elf)],
             capture_output=True, text=True, timeout=10,
         )
         assert r.returncode == 0, f"[{name}] astir-tcc compile failed:\n{r.stderr}"

@@ -27,7 +27,7 @@ def compile_astir_py(tmp, name, code, extra_args=None):
     epath = os.path.join(tmp, f"{name}_astir.elf")
     with open(cpath, "w") as f:
         f.write(code)
-    cmd = [ASTIR_TCC, "-I", INC_DIR, cpath, "-o", epath] + (extra_args or [])
+    cmd = [ASTIR_TCC, "-fno-astir-inline", "-I", INC_DIR, cpath, "-o", epath] + (extra_args or [])
     r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode != 0:
         return r, ""
@@ -66,7 +66,7 @@ def run_astir(tmp, name, code, use_libc=False):
     epath = os.path.join(tmp, f"{name}_arun.elf")
     with open(cpath, "w") as f:
         f.write(code)
-    cmd = [ASTIR_TCC, "-I", INC_DIR, cpath, "-o", epath]
+    cmd = [ASTIR_TCC, "-fno-astir-inline", "-I", INC_DIR, cpath, "-o", epath]
     if not use_libc:
         cmd.append("-nostdlib")
     r = subprocess.run(cmd, capture_output=True, text=True)

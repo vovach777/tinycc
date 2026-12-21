@@ -35,7 +35,7 @@ def run_both(name, code, expected_rc=0, expected_out=None):
         # ASTIR compile + run
         aelf = tmp / "a.elf"
         r = run_cmd([
-            str(ASTIR), "-w", "-nostdinc",
+            str(ASTIR), "-fno-astir-inline", "-w", "-nostdinc",
             f"-I{ROOT / 'include'}", f"-I{LIBPY_ROOT / 'libpy' / 'include'}",
             str(src), "-o", str(aelf),
         ])
@@ -250,7 +250,7 @@ int main(void) {
         efile = os.path.join(td, "wrap.elf")
         with open(cfile, "w") as f:
             f.write(wrap_src)
-        subprocess.run([str(ASTIR), "-D__x86_64__", "-Iinclude", "-I/usr/include/x86_64-linux-gnu", "-o", efile, cfile], check=True)
+        subprocess.run([str(ASTIR), "-fno-astir-inline", "-D__x86_64__", "-Iinclude", "-I/usr/include/x86_64-linux-gnu", "-o", efile, cfile], check=True)
         with open(efile, "rb") as f:
             data = f.read()
         import struct, re

@@ -13,6 +13,7 @@ import posixpath
 import marshal
 import math
 import os
+import re
 import struct
 import sys
 
@@ -120,6 +121,9 @@ def load_or_compile_pycode(pycode: bytes, name: str) -> Tuple[types.CodeType, st
     return code_obj, status, (time.perf_counter() - t0) * 1000.0
 
 
+_PYABI_RE = re.compile(rb"^__pyabi__ = '([0-9a-f]+)'$", re.M)
+
+
 def read_dt_needed(secs: Dict[str, bytes]) -> List[str]:
     dyn = secs.get(".dynamic")
     dynstr = secs.get(".dynstr")
@@ -198,6 +202,7 @@ class ElfLoader:
             "_heap": crt0._heap,
             "builtin_mem": crt0.M.buf,
             "builtin_malloc": crt0._heap.malloc,
+            "builtin_memalign": crt0._heap.memalign,
             "builtin_free": crt0._heap.free,
             "builtin_realloc": crt0._heap.realloc,
             # Dynamic linker API
@@ -217,7 +222,7 @@ class ElfLoader:
             "_addr_to_fn": crt0.addr_to_fn,
             "_fn_call": crt0.fn_call,
             "_fn_eq": crt0.fn_eq,
-            "ld_bool": lambda a: 1 if crt0.ld_u8(a) else 0,
+            "ld_bool": crt0.ld_bool,
             "ld_i8": crt0.ld_i8,
             "ld_u8": crt0.ld_u8,
             "ld_i16": crt0.ld_i16,
@@ -229,7 +234,7 @@ class ElfLoader:
             "ld_ptr": crt0.ld_u64,
             "ld_f32": crt0.ld_f32,
             "ld_f64": crt0.ld_f64,
-            "st_bool": lambda a, v: crt0.st_u8(a, 1 if v else 0),
+            "st_bool": crt0.st_bool,
             "st_i8": crt0.st_i8,
             "st_u8": crt0.st_u8,
             "st_i16": crt0.st_i16,
@@ -241,7 +246,7 @@ class ElfLoader:
             "st_ptr": crt0.st_u64,
             "st_f32": crt0.st_f32,
             "st_f64": crt0.st_f64,
-            "ldu_bool": lambda a: 1 if crt0.ldu_u8(a) else 0,
+            "ldu_bool": crt0.ldu_bool,
             "ldu_i8": crt0.ldu_i8,
             "ldu_u8": crt0.ldu_u8,
             "ldu_i16": crt0.ldu_i16,
@@ -253,7 +258,7 @@ class ElfLoader:
             "ldu_ptr": crt0.ldu_u64,
             "ldu_f32": crt0.ldu_f32,
             "ldu_f64": crt0.ldu_f64,
-            "stu_bool": lambda a, v: crt0.stu_u8(a, 1 if v else 0),
+            "stu_bool": crt0.stu_bool,
             "stu_i8": crt0.stu_i8,
             "stu_u8": crt0.stu_u8,
             "stu_i16": crt0.stu_i16,
@@ -362,6 +367,18 @@ class ElfLoader:
         pycode = secs.get(".pycode")
         if not pycode:
             raise ValueError(f"ELF file {name} has no materialized .pycode section")
+
+        # Inline LibPy intrinsics were substituted at link time from the .pyabi of the
+        # LibPy linked against; refuse to run them on a runtime with different intrinsics.
+        m_abi = _PYABI_RE.search(pycode)
+        if m_abi is not None:
+            want = m_abi.group(1).decode("ascii")
+            have = crt0._memops.abi_hash()
+            if want != have:
+                raise RuntimeError(
+                    f"{name}: materialized against LibPy ABI {want}, but the runtime LibPy "
+                    f"is {have} ({crt0._memops.__file__}); relink the program"
+                )
 
         stack_sz = read_elf64_stack_size(raw) or FAST_STACK_BYTES
         mod_ns: Dict[str, Any] = dict(self.ns)

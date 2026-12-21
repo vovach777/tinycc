@@ -310,8 +310,10 @@ def _ast_inline_template(fn_node: ast.FunctionDef, params: List[str], path: str)
     return tmpl
 
 
-def load_crt0(crt0_path: Optional[str] = None, sym_abi_path: Optional[str] = None) -> AbiSpec:
-    """Load intrinsics statically from crt0.py decorators (@intrinsic, @pure, @const) via AST."""
+def load_crt0(crt0_path: Optional[str] = None, sym_abi_path: Optional[str] = None,
+              memops_path: Optional[str] = None) -> AbiSpec:
+    """Load intrinsics statically (via AST) from the @intrinsic/@pure/@const decorators of
+    the memory owner (libpy/memops.py, or `memops_path`) and of crt0.py."""
     cpath = Path(crt0_path) if crt0_path else find_default_crt0()
     if not cpath.is_file():
         raise AbiLinkError(f"crt0 resource not found: {cpath}")
@@ -334,8 +336,16 @@ def load_crt0(crt0_path: Optional[str] = None, sym_abi_path: Optional[str] = Non
     if spec.version <= 0:
         raise AbiLinkError(f"{cpath}: missing CRT0_ABI_VERSION")
 
-    # Inspect @intrinsic / @pure / @const decorators on top-level functions
-    for node in tree.body:
+    # Inspect @intrinsic / @pure / @const decorators on top-level functions of crt0 and of
+    # the memory owner (LibPy memops: ld/st/ldu/stu/asg/mem.* live with FlatMemory).
+    if memops_path:
+        mpath = Path(memops_path)
+    else:
+        import crt0 as _crt0_mod  # resolves LibPy exactly as the runtime does
+        mpath = Path(_crt0_mod._memops.__file__)
+    mtree = ast.parse(mpath.read_text(encoding="utf-8"), filename=str(mpath))
+    # (memops first, so that a crt0 given with --crt0 can override an op.)
+    for node, cpath in [(n, mpath) for n in mtree.body] + [(n, cpath) for n in tree.body]:
         if not isinstance(node, ast.FunctionDef):
             continue
         op_key: Optional[str] = None

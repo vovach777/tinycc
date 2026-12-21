@@ -409,12 +409,13 @@ static int lookup_slot_is_const(long long off)
     return 0;
 }
 
-ST_FUNC void astir_record_local(long long off, const char *name, CType *type)
+ST_FUNC void astir_record_local(long long off, const char *name, CType *type, int decl_align)
 {
     int al = 1;
     int sz = type_size(type, &al);
     int is_agg = ((type->t & VT_BTYPE) == VT_STRUCT || (type->t & VT_ARRAY));
     int is_const = (type->t & VT_CONSTANT) != 0;
+    if (decl_align > al) al = decl_align; /* _Alignas / __attribute__((aligned(N))) */
     if (al < 1) al = 1;
     if (sz < 1) sz = 1;
     register_slot_ex(off, name, astir_ty(type), 0, sz, al, is_agg, is_const);
@@ -4051,6 +4052,290 @@ static void py_close_sj_frames(AStrBuf *out, int *depth, PySjFrame *sj_stk, int 
     }
 }
 
+/* ---------- LibPy inline intrinsics (.pyabi) ----------
+ * The memory owner (LibPy) publishes, in the .pyabi resource of the library linked
+ * against, one line per inlinable intrinsic:
+ *     <name> TAB <e|s> TAB <nparams> TAB <template with $0..$N-1>
+ * preceded by "#pyabi <hash>". The materializer replaces calls `name(a0, ...)` in the
+ * generated Python with the template, each `$i` becoming "(<ai>)". It knows nothing about
+ * the memory layout: whatever LibPy changes in its intrinsics is picked up at the next link.
+ * 'e' templates are expressions (emitted parenthesized, anywhere); 's' templates are
+ * statements (only when the call is a whole line). Calls that do not fit stay calls. */
+
+typedef struct {
+    char *name;
+    int name_len;
+    char kind;
+    int nparams;
+    char *tmpl;
+} PyAbiEnt;
+
+static PyAbiEnt *pyabi_tab;
+static int pyabi_n;
+static char pyabi_hash[64];
+
+static void pyabi_free(void)
+{
+    int i;
+    for (i = 0; i < pyabi_n; i++) {
+        tcc_free(pyabi_tab[i].name);
+        tcc_free(pyabi_tab[i].tmpl);
+    }
+    tcc_free(pyabi_tab);
+    pyabi_tab = NULL;
+    pyabi_n = 0;
+    pyabi_hash[0] = 0;
+}
+
+static char *pyabi_strndup(const char *s, int n)
+{
+    char *r = tcc_malloc(n + 1);
+    memcpy(r, s, n);
+    r[n] = 0;
+    return r;
+}
+
+/* Parse "#pyabi <hash>\n<name>\t<k>\t<n>\t<tmpl>\n..." */
+static void pyabi_parse(const char *txt, int len)
+{
+    int pos = 0;
+    pyabi_free();
+    while (pos < len) {
+        int eol = pos, t1, t2, t3;
+        while (eol < len && txt[eol] != '\n')
+            eol++;
+        if (eol - pos > 7 && !memcmp(txt + pos, "#pyabi ", 7)) {
+            int hl = eol - pos - 7;
+            if (hl > (int)sizeof(pyabi_hash) - 1)
+                hl = (int)sizeof(pyabi_hash) - 1;
+            memcpy(pyabi_hash, txt + pos + 7, hl);
+            pyabi_hash[hl] = 0;
+        } else if (eol > pos && txt[pos] != '#') {
+            t1 = pos;
+            while (t1 < eol && txt[t1] != '\t') t1++;
+            t2 = t1 + 1;
+            while (t2 < eol && txt[t2] != '\t') t2++;
+            t3 = t2 + 1;
+            while (t3 < eol && txt[t3] != '\t') t3++;
+            if (t3 < eol && t1 > pos && t2 == t1 + 2) {
+                PyAbiEnt *e;
+                pyabi_tab = tcc_realloc(pyabi_tab, (pyabi_n + 1) * sizeof(PyAbiEnt));
+                e = &pyabi_tab[pyabi_n++];
+                e->name = pyabi_strndup(txt + pos, t1 - pos);
+                e->name_len = t1 - pos;
+                e->kind = txt[t1 + 1];
+                e->nparams = atoi(txt + t2 + 1);
+                e->tmpl = pyabi_strndup(txt + t3 + 1, eol - t3 - 1);
+            }
+        }
+        pos = eol + 1;
+    }
+}
+
+static PyAbiEnt *pyabi_lookup(const char *s, int n)
+{
+    int i;
+    for (i = 0; i < pyabi_n; i++)
+        if (pyabi_tab[i].name_len == n && !memcmp(pyabi_tab[i].name, s, n))
+            return &pyabi_tab[i];
+    return NULL;
+}
+
+static int py_is_idch(int c)
+{
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+}
+
+/* End (exclusive) of the Python string literal starting with a quote at s[i]. */
+static int py_skip_string(const char *s, int i, int n)
+{
+    char q = s[i];
+    if (i + 2 < n && s[i + 1] == q && s[i + 2] == q) {
+        i += 3;
+        while (i < n) {
+            if (s[i] == '\\') {
+                i += 2;
+            } else if (i + 2 < n && s[i] == q && s[i + 1] == q && s[i + 2] == q) {
+                return i + 3;
+            } else {
+                i++;
+            }
+        }
+        return n;
+    }
+    i++;
+    while (i < n && s[i] != q && s[i] != '\n') {
+        if (s[i] == '\\')
+            i++;
+        i++;
+    }
+    return i < n ? i + 1 : n;
+}
+
+/* Index of the ')' matching the '(' at s[i] (or -1); argument split points (top-level
+ * commas) are written to commas[] (at most maxc). */
+static int py_match_paren(const char *s, int i, int n, int *commas, int maxc, int *ncommas)
+{
+    int depth = 0;
+    *ncommas = 0;
+    while (i < n) {
+        char c = s[i];
+        if (c == '\'' || c == '"') {
+            i = py_skip_string(s, i, n);
+            continue;
+        }
+        if (c == '#') {
+            while (i < n && s[i] != '\n') i++;
+            continue;
+        }
+        if (c == '(' || c == '[' || c == '{') {
+            depth++;
+        } else if (c == ')' || c == ']' || c == '}') {
+            depth--;
+            if (depth == 0)
+                return c == ')' ? i : -1;
+        } else if (c == ',' && depth == 1) {
+            if (*ncommas < maxc)
+                commas[*ncommas] = i;
+            (*ncommas)++;
+        }
+        i++;
+    }
+    return -1;
+}
+
+static void pyabi_rewrite(AStrBuf *out, const char *s, int n, int *count);
+
+static void pyabi_emit(AStrBuf *out, PyAbiEnt *e, const char *s, int *ab, int *ae, int *count)
+{
+    const char *t = e->tmpl;
+    while (*t) {
+        if (*t == '$' && t[1] >= '0' && t[1] <= '9') {
+            int k = 0;
+            t++;
+            while (*t >= '0' && *t <= '9')
+                k = k * 10 + (*t++ - '0');
+            asb_append(out, "(", 1);
+            if (k < e->nparams)
+                pyabi_rewrite(out, s + ab[k], ae[k] - ab[k], count);
+            asb_append(out, ")", 1);
+        } else {
+            asb_append(out, t, 1);
+            t++;
+        }
+    }
+}
+
+#define PYABI_MAXARGS 8
+
+static void pyabi_rewrite(AStrBuf *out, const char *s, int n, int *count)
+{
+    int i = 0;
+    while (i < n) {
+        char c = s[i];
+        if (c == '\'' || c == '"') {
+            int j = py_skip_string(s, i, n);
+            asb_append(out, s + i, j - i);
+            i = j;
+        } else if (c == '#') {
+            int j = i;
+            while (j < n && s[j] != '\n') j++;
+            asb_append(out, s + i, j - i);
+            i = j;
+        } else if (py_is_idch(c) && !(c >= '0' && c <= '9')
+                   && (i == 0 || (!py_is_idch(s[i - 1]) && s[i - 1] != '.'))) {
+            int j = i;
+            PyAbiEnt *e;
+            while (j < n && py_is_idch(s[j])) j++;
+            e = (j < n && s[j] == '(') ? pyabi_lookup(s + i, j - i) : NULL;
+            if (e) {
+                int commas[PYABI_MAXARGS], nc, k = py_match_paren(s, j, n, commas, PYABI_MAXARGS, &nc);
+                int nargs = (k > j + 1) ? nc + 1 : 0;
+                int stmt_ok = 0;
+                if (k > 0 && e->kind == 's') {
+                    int b = i, a = k + 1;
+                    while (b > 0 && (s[b - 1] == ' ' || s[b - 1] == '\t')) b--;
+                    while (a < n && (s[a] == ' ' || s[a] == '\t')) a++;
+                    stmt_ok = (b == 0 || s[b - 1] == '\n') && (a == n || s[a] == '\n');
+                }
+                if (k > 0 && nargs == e->nparams && nargs <= PYABI_MAXARGS
+                    && (e->kind == 'e' || stmt_ok)) {
+                    int ab[PYABI_MAXARGS], ae[PYABI_MAXARGS], q;
+                    for (q = 0; q < nargs; q++) {
+                        ab[q] = q == 0 ? j + 1 : commas[q - 1] + 1;
+                        ae[q] = q == nargs - 1 ? k : commas[q];
+                    }
+                    if (e->kind == 'e')
+                        asb_append(out, "(", 1);
+                    pyabi_emit(out, e, s, ab, ae, count);
+                    if (e->kind == 'e')
+                        asb_append(out, ")", 1);
+                    (*count)++;
+                    i = k + 1;
+                } else {
+                    asb_append(out, s + i, j - i);
+                    i = j;
+                }
+            } else {
+                asb_append(out, s + i, j - i);
+                i = j;
+            }
+        } else {
+            asb_append(out, s + i, 1);
+            i++;
+        }
+    }
+}
+
+/* Find the .pyabi resource: from a linked libpy.so (captured by tcc_load_dll) or from
+ * objects merged into this link (static libpy.a member). Returns 1 if a table is loaded. */
+static int pyabi_load(TCCState *s1)
+{
+    int i;
+    if (s1->astir_pyabi) {
+        pyabi_parse(s1->astir_pyabi, s1->astir_pyabi_len);
+        return pyabi_n > 0;
+    }
+    for (i = 1; i < s1->nb_sections; i++) {
+        Section *sc = s1->sections[i];
+        if (!strcmp(sc->name, ".pyabi") && sc->data && sc->data_offset > 0) {
+            pyabi_parse((const char *)sc->data, (int)sc->data_offset);
+            return pyabi_n > 0;
+        }
+    }
+    return 0;
+}
+
+/* Substitute LibPy inline intrinsics in the materialized program text. */
+static void pyabi_inline(TCCState *s1, AStrBuf *py)
+{
+    AStrBuf out;
+    int count = 0, nl;
+    if (s1->astir_inline == 0 || !pyabi_load(s1))
+        return;
+    memset(&out, 0, sizeof(out));
+    /* keep the first line ("# materialized by ...") first, then the ABI stamp */
+    nl = 0;
+    while (nl < py->len && py->data[nl] != '\n') nl++;
+    if (nl < py->len) nl++;
+    asb_append(&out, py->data, nl);
+    asb_printf(&out, "__pyabi__ = '%s'\n", pyabi_hash);
+    pyabi_rewrite(&out, py->data + nl, py->len - nl, &count);
+    tcc_free(py->data);
+    *py = out;
+    pyabi_free();
+}
+
+/* Allocate a data section in the flat memory honoring its alignment: the heap returns
+ * MAX_ALIGN-aligned blocks; sections with larger sh_addralign go through memalign. */
+static void astir_emit_sec_alloc(AStrBuf *py, const char *var, Section *sec, unsigned long len)
+{
+    if (sec->sh_addralign > MAX_ALIGN)
+        asb_printf(py, "%s = builtin_memalign(%lu, %lu)\n", var, (unsigned long)sec->sh_addralign, len);
+    else
+        asb_printf(py, "%s = builtin_malloc(%lu)\n", var, len);
+}
+
 static void astir_materialize_to_pycode(TCCState *s1)
 {
     Section *air_sec = find_section(s1, ".astir");
@@ -4409,11 +4694,12 @@ static void astir_materialize_to_pycode(TCCState *s1)
                 cur_av = func_av;
                 cur_nav = func_nav;
                 if (func_nav > 0) {
-                    int fsz = 0;
+                    int fsz = 0, falign = MAX_ALIGN;
                     for (i = 0; i < func_nav; i++) {
                         int al = func_av[i].align > 0 ? func_av[i].align : 8;
                         int sz = func_av[i].size > 0 ? func_av[i].size : 8;
                         if (al < 1) al = 1;
+                        if (al > falign) falign = al;
                         fsz = (fsz + al - 1) & ~(al - 1);
                         func_av[i].off = fsz;
                         fsz += sz;
@@ -4422,13 +4708,24 @@ static void astir_materialize_to_pycode(TCCState *s1)
                     if (fsz < 8) fsz = 8;
                     py_indent(&py, 1); asb_printf(&py, "global SP\n");
                     py_indent(&py, 1); asb_printf(&py, "_sp0 = SP\n");
-                    py_indent(&py, 1); asb_printf(&py, "_spn = _sp0 + %d\n", fsz);
+                    /* SP is always MAX_ALIGN-aligned; a frame with over-aligned locals
+                       (_Alignas / aligned(N) > MAX_ALIGN) starts at the next multiple of N */
+                    if (falign > MAX_ALIGN)
+                        { py_indent(&py, 1); asb_printf(&py, "_spn = ((_sp0 + %d) & %d) + %d\n", falign - 1, -falign, fsz); }
+                    else
+                        { py_indent(&py, 1); asb_printf(&py, "_spn = _sp0 + %d\n", fsz); }
                     py_indent(&py, 1); asb_printf(&py, "if _spn <= HP:\n");
-                    py_indent(&py, 2); asb_printf(&py, "_af = _sp0\n");
+                    if (falign > MAX_ALIGN)
+                        { py_indent(&py, 2); asb_printf(&py, "_af = _spn - %d\n", fsz); }
+                    else
+                        { py_indent(&py, 2); asb_printf(&py, "_af = _sp0\n"); }
                     py_indent(&py, 2); asb_printf(&py, "SP = _spn\n");
                     py_indent(&py, 2); asb_printf(&py, "_hf = 0\n");
                     py_indent(&py, 1); asb_printf(&py, "else:\n");
-                    py_indent(&py, 2); asb_printf(&py, "_hf = builtin_malloc(%d)\n", fsz);
+                    if (falign > MAX_ALIGN)
+                        { py_indent(&py, 2); asb_printf(&py, "_hf = builtin_memalign(%d, %d)\n", falign, fsz); }
+                    else
+                        { py_indent(&py, 2); asb_printf(&py, "_hf = builtin_malloc(%d)\n", fsz); }
                     py_indent(&py, 2); asb_printf(&py, "if not _hf: raise MemoryError('out of memory')\n");
                     py_indent(&py, 2); asb_printf(&py, "_af = _hf\n");
                     if (func_uses_va_buf) {
@@ -5036,8 +5333,10 @@ static void astir_materialize_to_pycode(TCCState *s1)
                 for (bi = 0; bi < dlen; bi++) {
                     if (dsec->data[bi] != 0) { any_nz = 1; break; }
                 }
-                asb_printf(&py, "_astir_data = builtin_malloc(%lu)\n", dlen);
-                if (any_nz) {
+                astir_emit_sec_alloc(&py, "_astir_data", dsec, dlen);
+                if (!any_nz) {
+                    asb_printf(&py, "builtin_mem[_astir_data:_astir_data+%lu] = bytes(%lu)\n", dlen, dlen);
+                } else {
                     asb_printf(&py, "builtin_mem[_astir_data:_astir_data+%lu] = bytes([", dlen);
                     for (bi = 0; bi < dlen; bi++) {
                         if (bi) asb_append(&py, ",", 1);
@@ -5053,8 +5352,10 @@ static void astir_materialize_to_pycode(TCCState *s1)
                 for (bi = 0; bi < rlen; bi++) {
                     if (rosec->data[bi] != 0) { any_nz = 1; break; }
                 }
-                asb_printf(&py, "_astir_rodata = builtin_malloc(%lu)\n", rlen);
-                if (any_nz) {
+                astir_emit_sec_alloc(&py, "_astir_rodata", rosec, rlen);
+                if (!any_nz) {
+                    asb_printf(&py, "builtin_mem[_astir_rodata:_astir_rodata+%lu] = bytes(%lu)\n", rlen, rlen);
+                } else {
                     asb_printf(&py, "builtin_mem[_astir_rodata:_astir_rodata+%lu] = bytes([", rlen);
                     for (bi = 0; bi < rlen; bi++) {
                         if (bi) asb_append(&py, ",", 1);
@@ -5064,7 +5365,10 @@ static void astir_materialize_to_pycode(TCCState *s1)
                 }
             }
             if (has_bss) {
-                asb_printf(&py, "_astir_bss = builtin_malloc(%lu)\n", (unsigned long)bsec->data_offset);
+                unsigned long blen = (unsigned long)bsec->data_offset;
+                astir_emit_sec_alloc(&py, "_astir_bss", bsec, blen);
+                /* heap memory may be reused: .bss must read as zero */
+                asb_printf(&py, "builtin_mem[_astir_bss:_astir_bss+%lu] = bytes(%lu)\n", blen, blen);
             }
             if (stsec && stsec->data && stsec->link && stsec->link->data) {
                 ElfW(Sym) *syms = stsec->data_sym;
@@ -5139,6 +5443,8 @@ static void astir_materialize_to_pycode(TCCState *s1)
     cur_fne = NULL;
     cur_nfne = 0;
     cur_fne_cap = 0;
+    if (py.len > 0)
+        pyabi_inline(s1, &py);
     if (py.len > 0) {
         py_sec = find_section(s1, ".pycode");
         py_sec->sh_type = SHT_PROGBITS;

@@ -25,7 +25,7 @@ def compile_both(tmp: Path, name: str, code: str):
     src.write_text(code)
     elf = tmp / f"{name}.elf"
     pelf = tmp / f"{name}.pccir"
-    r_a = subprocess.run([str(ASTIR_TCC), "-I", str(ROOT / "include"), str(src), "-o", str(elf)],
+    r_a = subprocess.run([str(ASTIR_TCC), "-fno-astir-inline", "-I", str(ROOT / "include"), str(src), "-o", str(elf)],
                          capture_output=True, text=True)
     r_p = subprocess.run([str(PCCIR_TCC), "-c", "-I", str(ROOT / "include"), str(src), "-o", str(pelf)],
                          capture_output=True, text=True)

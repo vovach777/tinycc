@@ -15,7 +15,7 @@ import pccir_to_py  # noqa: E402
 ASTIR_TCC = ROOT / "astir-tcc"
 PCCIR_TCC = ROOT / "pccir-tcc"
 ELF_RUN = ROOT / "tools" / "elf_run.py"
-LIBPY_ROOT = ROOT.parent / "libpy_repo"
+LIBPY_ROOT = Path(os.environ["LIBPY_ROOT"]) if os.environ.get("LIBPY_ROOT") else ROOT.parent / "libpy_repo"
 TCC_INC = ROOT / "include"
 LIBPY_INC = LIBPY_ROOT / "libpy" / "include"
 

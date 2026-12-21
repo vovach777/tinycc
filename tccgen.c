@@ -9445,7 +9445,7 @@ static void decl_initializer_alloc(CType *type, AttributeDef *ad, int r,
 #ifdef TCC_TARGET_PCCIR
         if (size > 0) pccir_record_local(-loc, size);
 #elif defined(TCC_TARGET_ASTIR)
-        if (size > 0) astir_record_local(loc, get_tok_str(v & ~SYM_FIELD, NULL), type);
+        if (size > 0) astir_record_local(loc, get_tok_str(v & ~SYM_FIELD, NULL), type, align);
 #endif
 #ifdef CONFIG_TCC_BCHECK
         if (bcheck && v) {

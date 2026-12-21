@@ -868,6 +868,7 @@ LIBTCCAPI TCCState *tcc_new(void)
     s->unwind_tables = 1;
     s->astir_stack_mirror = -1;
     s->fast_float = -1;
+    s->astir_inline = -1;
 
 #ifdef CHAR_IS_UNSIGNED
     s->char_is_unsigned = 1;
@@ -905,6 +906,7 @@ LIBTCCAPI void tcc_delete(TCCState *s1)
     tccelf_delete(s1);
     tcc_free(s1->air_sym_u_idx);
     tcc_free(s1->air_sym_orig_idx);
+    tcc_free(s1->astir_pyabi);
 
     /* free library paths */
     dynarray_reset(&s1->library_paths, &s1->nb_library_paths);
@@ -1716,6 +1718,7 @@ static const FlagDef options_f[] = {
     { offsetof(TCCState, unwind_tables), 0, "asynchronous-unwind-tables" },
     { offsetof(TCCState, astir_stack_mirror), 0, "astir-stack-mirror" },
     { offsetof(TCCState, fast_float), 0, "fast-float" },
+    { offsetof(TCCState, astir_inline), 0, "astir-inline" },
     { offsetof(TCCState, strict_float), 0, "strict-float" },
     { 0, 0, NULL }
 };

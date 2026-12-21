@@ -787,11 +787,14 @@ struct TCCState {
     unsigned char unwind_tables; /* create eh_frame section */
     signed char astir_stack_mirror; /* -1=unset (on at -O1+), 0=off, 1=on */
     signed char fast_float;   /* -1=unset (on at -O1+), 0=off, 1=on */
+    signed char astir_inline; /* -fno-astir-inline: keep LibPy intrinsics as calls (-1=unset: inline) */
     unsigned char strict_float; /* -fstrict-float: IEEE-754 runtime /+-0.0 via _fdiv; overrides fast_float */
     int air_chunk_count; /* number of AIR\x01 chunks loaded from .o/.a */
     int *air_sym_u_idx;  /* per-symtab-index chunk u_idx (-1 if code-less .o) */
     int *air_sym_orig_idx; /* per-symtab-index original .o sym_idx (>0 if from .o) */
     int air_sym_origin_cap;
+    char *astir_pyabi;   /* .pyabi of the LibPy linked against (inline-intrinsic table), or NULL */
+    int astir_pyabi_len;
 
     /* warning switches */
     unsigned char warn_none;
@@ -1838,7 +1841,7 @@ ST_FUNC void astir_switch_end(void);
 ST_FUNC void astir_on_cast(const CType *src, const CType *dst);
 ST_FUNC void astir_emit_goto(const char *name);
 ST_FUNC void astir_emit_label(const char *name);
-ST_FUNC void astir_record_local(long long off, const char *name, CType *type);
+ST_FUNC void astir_record_local(long long off, const char *name, CType *type, int decl_align);
 ST_FUNC void astir_record_agg(long long off, int size, int align);
 ST_FUNC void astir_emit_const_cond(int val);
 ST_FUNC int  astir_landor_begin(int is_and);
