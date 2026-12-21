@@ -1027,9 +1027,6 @@ class FuncGen(Align):
                     self.flag_of, self.flags_at = {}, {}
                     body = self.emit_body(init, heavy)
         self.reports = self.align_report(self.opts)
-        if self.opts.warn_align:
-            import pydebug                  # debug aid: only the cross compiler has it
-            self.reports += pydebug.walign(self)
         return ast.FunctionDef(
             name=py_name(f), args=ast.arguments(posonlyargs=[], args=args,
                                                  vararg=ast.arg("_va") if f.vararg else None,

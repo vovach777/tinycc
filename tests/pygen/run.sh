@@ -91,13 +91,10 @@ open(sys.argv[3], "w").write(src)
 PY
     PYTHONPATH="$LIBPY_ROOT" python3 "$here/grid_check.py" "$t/align_slow.py" "$t/align_ref.txt" | sed 's/^/avalanche /'
     # pyinsights (skeleton): the source with conversions and alignment facts
-    rc=0; python3 "$top/tools/pyinsights.py" --libpy "$LIBPY_ROOT" "$t/align.elf" \
-        > "$t/insights.txt" 2>/dev/null || rc=$?
-    if [ "$rc" = 2 ]; then echo "SKIP pyinsights: compiler without CONFIG_PYGEN_DEBUG"; else
+    python3 "$top/tools/pyinsights.py" --libpy "$LIBPY_ROOT" "$t/align.elf" > "$t/insights.txt"
     grep -q "claim(4):[0-9]* + (≡ 0 (mod 4)) → loop version" "$t/insights.txt" \
         && grep -q "integer promotion" "$t/insights.txt" \
         && echo "PASS pyinsights" || { head -30 "$t/insights.txt"; exit 1; }
-    fi
     # a cast refuted by its address does not compile; -fsanitize=alignment traps
     $PYTCC -nostdlib "$here/align_refuted.c" -o "$t/refuted.elf"
     if $PYMAT "$t/refuted.elf" -o "$t/refuted.py" 2>"$t/refuted.err"; then
