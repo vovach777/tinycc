@@ -14,7 +14,9 @@ in later stages; unsupported IR is rejected with the stage number.
 
 import ast
 import bisect
+import builtins
 import copy
+import keyword
 import os
 import struct
 import sys
@@ -1981,6 +1983,10 @@ class Prog:
 STACK_SIZE = 1 << 20
 
 
+# what the generated code itself calls: a C function `abs` or `len` must not replace it
+PY_NAMES = set(dir(builtins)) | {"M", "sys"}
+
+
 def analyze(elf_bytes, libpy_root=LIBPY, opts=None):
     """Read a linked pygen ELF and translate every function: (elf, funcs, gens, defs,
     prog, lp, helpers).  pyinsights reads the facts of the gens without writing Python."""
@@ -1993,7 +1999,8 @@ def analyze(elf_bytes, libpy_root=LIBPY, opts=None):
     seen = {}
     for f in funcs:
         n = f.name if f.name.isidentifier() else "f"
-        if n in seen or n.startswith("_"):
+        if n in seen or n.startswith("_") or n in PY_NAMES or keyword.iskeyword(n) or \
+                n[0] in "vp" and n[1:].isdigit():       # or a slot's variable
             n = f"{n}__{f.addr:x}"
         seen[n] = f
         f.pyname = n

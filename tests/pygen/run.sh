@@ -160,6 +160,14 @@ for c in 4 5 6; do
 done
 echo "PASS setjmp_ub: 3 compile errors, 3 traps"
 
+# C functions named like Python builtins, keywords and the names of the generated code
+$CC -w -O0 -fno-builtin "$here/names.c" -o "$t/names_ref"
+"$t/names_ref" > "$t/names_ref.txt"
+$LCC "$here/names.c" "$t/libpy.a" -o "$t/names.elf"
+$PYMAT "$t/names.elf" -o "$t/names.py"
+PYTHONPATH="$LIBPY" python3 "$t/names.py" > "$t/names.txt"
+cmp "$t/names.txt" "$t/names_ref.txt" && echo "PASS names"
+
 # variable length arrays: scopes, UB, jumps
 python3 "$here/vla_check.py" "$t" "$CC" "$t/libpy.a" "$LIBPY" "$top/tools/pymat.py" $LCC
 
