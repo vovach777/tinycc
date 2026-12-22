@@ -98,12 +98,10 @@ def ar_archive(member_name, obj, names):
 
 def main(argv):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--libpy", default=os.environ.get("LIBPY_ROOT"),
-                    help="LibPy root (default: $LIBPY_ROOT)")
+    ap.add_argument("--libpy", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, "lib", "py"),
+                    help="LibPy root (default: lib/py of this tree)")
     ap.add_argument("-o", dest="out", required=True)
     o = ap.parse_args(argv)
-    if not o.libpy:
-        sys.exit("pycabi: give the LibPy root (--libpy or $LIBPY_ROOT)")
     path = os.path.join(o.libpy, "libpy", "cabi.py")
     names = cfunc_names(open(path).read())
     obj = elf_object(names)

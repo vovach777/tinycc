@@ -105,7 +105,7 @@ def insights(g, show_all):
 def main(argv):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("elf")
-    ap.add_argument("--libpy", default=os.environ.get("LIBPY_ROOT"))
+    ap.add_argument("--libpy", default=pymat.LIBPY)
     ap.add_argument("--all", action="store_true",
                     help="every access, also those that are what their type says")
     ap.add_argument("--source-root", default=".", help="where the .file names are relative to")

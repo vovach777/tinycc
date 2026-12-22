@@ -99,7 +99,7 @@ def run_one(name, pytcc, libpy, cabi, tmp):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--py-tcc", default=os.path.join(top, "py-tcc"))
-    ap.add_argument("--libpy", default=os.environ.get("LIBPY_ROOT"))
+    ap.add_argument("--libpy", default=os.path.join(top, "lib", "py"))
     ap.add_argument("-v", action="store_true")
     ap.add_argument("tests", nargs="*")
     ap.add_argument("--diff", action="store_true", help="show the difference of a FAIL")
@@ -107,8 +107,6 @@ def main():
     o = ap.parse_args()
     global o_diff
     o_diff = o.diff
-    if not o.libpy:
-        sys.exit("tests2.py: give the LibPy root (--libpy or $LIBPY_ROOT)")
     names = sorted((f[:-2] for f in os.listdir(t2)
                     if re.match(r"\d\d\d?_.*\.c$", f) and os.path.exists(os.path.join(t2, f[:-2] + ".expect"))),
                    key=lambda n: int(n.split("_")[0]))

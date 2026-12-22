@@ -8,7 +8,7 @@
 | слой | что | где |
 |---|---|---|
 | ядро | CPython 3.13+ | — |
-| помощник ядра | LibPy: память (`FlatMemory`), вьюхи, куча TLSF (кратность 8), stdio, libc, libm, интринсики памяти | репозиторий `libpy` |
+| помощник ядра | LibPy: память (`FlatMemory`), вьюхи, куча TLSF (кратность 8), stdio, libc, libm, интринсики памяти | `lib/py/` этого репозитория |
 | ABI | декораторы `@intrinsic` / `@cfunc` (`libpy.abi`) | LibPy |
 | libc | тонкий слой `@cfunc` над LibPy | `libpy_cabi.py` → `libpy.so` / `libpy.a` |
 | компилятор | tccpp + tccgen (общие) + `py-gen.c` (новый бэкенд) | этот репозиторий |
@@ -42,6 +42,14 @@ Python: cppinsights-подобная генерация (`tools/pyinsights.py`) 
   памяти (`SP`); при `-O1` — зеркало (переменная Python + слот).
 - `goto` в пользовательском коде: на первом этапе — ошибка компиляции; полная поддержка `goto` —
   отдельный этап (решение 18.12).
+
+### Где живёт LibPy (решение 22.12)
+
+Компилятор и рантайм связаны интринсиками, поэтому идут одним путём и в одном репозитории:
+`lib/py/` (как `libtcc1` в `lib/`). Инструменты берут рантайм оттуда, ключ `--libpy` нужен
+только для опытов. Общая библиотека для `pcc`, `cpyast` и `otcc_py` (репозиторий
+`vovach777/libpy`) здесь больше не участвует: это опыт, его судьба решается отдельно.
+Источник: ветка `pygen-cabi`, `00cb292`, без `bundle.py` и `pyelf.py`.
 
 ## 3. Линковка и материализация
 
@@ -144,14 +152,14 @@ Python: cppinsights-подобная генерация (`tools/pyinsights.py`) 
    ELF; вызов через указатель — `_FN[p](…)`, реестр `{адрес: функция}` строит pymat.
    Гейт: `tests/pygen/call.c`, 10 функций на сетке против gcc. Структура через `...` —
    `arg.b<size>`: её байты (`mem.slice`) ложатся в слоты `va_start` с выравниванием 8.
-   Сделано (5b, 21.12): libc — `libpy/cabi.py` в LibPy (ветка `pygen-cabi`), функции
+   Сделано (5b, 21.12): libc — `lib/py/libpy/cabi.py`, функции
    `@cfunc`, имя функции Python = символ C. `tools/pycabi.py` читает его AST и пишет
    заглушку `libpy.a`: секция `.pycabi` хранит имена функций, адрес функции — её имя в
    образе (ELF сам себя описывает, `.symtab` не нужен). pymat: вызов по адресу в `.pycabi`
    → `_c.<имя>(…)`; память — рантайм процесса LibPy (`_c.memory(top)`, куча над стеком);
    запуск — `_c.start(main, nparams, argv)` (argv в куче, `exit`/`atexit`, сброс stdio).
    Реестр `_FN` регистрируется в `_c.FN` (через него `qsort`, `atexit`). Заголовки —
-   из LibPy (`-nostdinc -I libpy/include -I include`).
+   из LibPy (`-nostdinc -I lib/py/libpy/include -I include`).
    Гейт: `tests/pygen/tests2.py --gate tests2.pass` — 93 теста tests2 проходят (вывод
    сравнивается с `.expect`, как `diff -b`), остальные с причиной: float и `libm` — этап 6,
    VLA (этап 4 не закрыт), атомики (`__atomic_*` в LibPy ещё нет), computed goto.

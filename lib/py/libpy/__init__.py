@@ -1,0 +1,51 @@
+"""LibPy — the C runtime of the Python target of tcc (py313-cpython-libpy).
+
+Components:
+- `libpy.stdio`: C stdio (printf formatter, FILE* buffering, raw fd I/O)
+- `libpy.libc`: C libc pass-throughs (scanf, time.h, unistd/fcntl, strings)
+- `libpy.libm`: C99/glibc x86-64 math library (+-0, +-inf, NaN, errno)
+- `libpy.alloc`: TLSF O(1) heap allocator with immediate coalescing
+- `libpy.process`: process-wide shared runtime singleton via sys.modules
+- `libpy.memops`: memory access intrinsics (the only users of FlatMemory typed views)
+- `libpy.abi`: intrinsic/cfunc decorators and the inline-template table (abi_text)
+- `libpy.cabi`: the C library as @cfunc, what a C program links against
+"""
+
+__version__ = "0.1.0"
+
+from . import abi, memops
+from .alloc import TLSFHeap
+from .libc import CLOCKS_PER_SEC, TM_SIZE, Libc, LongJmp
+from .libm import EDOM, ERANGE, Libm
+from .process import FlatMemory, ProcessRuntime, get_runtime, reset_runtime
+from .stdio import BUF_SIZE, FileObj, Stdio, format_c, format_parsed, parse_fmt
+
+__all__ = [
+    "__version__",
+    "BUF_SIZE",
+    "CLOCKS_PER_SEC",
+    "EDOM",
+    "ERANGE",
+    "FileObj",
+    "FlatMemory",
+    "Libc",
+    "Libm",
+    "LongJmp",
+    "ProcessRuntime",
+    "Stdio",
+    "TLSFHeap",
+    "TM_SIZE",
+    "format_c",
+    "format_parsed",
+    "get_runtime",
+    "include_dir",
+    "parse_fmt",
+    "reset_runtime",
+]
+
+from pathlib import Path as _Path
+
+
+def include_dir() -> _Path:
+    """Return path to the bundled C/POSIX header directory (`libpy/include`)."""
+    return _Path(__file__).resolve().parent / "include"

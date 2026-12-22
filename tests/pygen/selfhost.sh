@@ -1,6 +1,5 @@
 #!/bin/sh
-# tcc in Python (docs/PYGEN.md, stages 6 and 7).  Usage: selfhost.sh <tmpdir>, with
-# LIBPY_ROOT and PYTCC.
+# tcc in Python (docs/PYGEN.md, stages 6 and 7).  Usage: selfhost.sh <tmpdir>, with PYTCC.
 #  1. tcc for x86-64, compiled by py-tcc and run by CPython, writes the same objects as
 #     its native twin: hello.o, tcc.o, and (unless PYGEN_QUICK) every file of tests2,
 #     the diagnostics included.
@@ -10,16 +9,17 @@ here=$(cd "$(dirname "$0")" && pwd)
 top=$(cd "$here/../.." && pwd)
 t=$1
 CC=${CC:-gcc}
-PYMAT="python3 $top/tools/pymat.py --libpy $LIBPY_ROOT"
-INC="-nostdinc -I$LIBPY_ROOT/libpy/include -I$top/include"
+LIBPY="$top/lib/py"
+PYMAT="python3 $top/tools/pymat.py"
+INC="-nostdinc -I$LIBPY/libpy/include -I$top/include"
 # a cross compiler: no -run, no threads (semaphore.h), no bounds checker
 CFG="-I$top -DONE_SOURCE=1 -DCONFIG_TCC_STATIC
      -DCONFIG_TCC_SEMLOCK=0 -DCONFIG_TCC_BACKTRACE=0 -DCONFIG_TCC_BCHECK=0"
 X86="$CFG -DTCC_TARGET_X86_64 -DTCC_USING_DOUBLE_FOR_LDOUBLE"
 PY="$CFG -DTCC_TARGET_PY"
-export PYTHONPATH="$LIBPY_ROOT"
+export PYTHONPATH="$LIBPY"
 
-python3 "$top/tools/pycabi.py" --libpy "$LIBPY_ROOT" -o "$t/libpy.a"
+python3 "$top/tools/pycabi.py" -o "$t/libpy.a"
 
 # the native twin: long double = double; glibc returns long double in x87, so strtold and
 # ldexpl go to the double functions

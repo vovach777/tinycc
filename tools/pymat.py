@@ -87,12 +87,14 @@ def read_elf(data):
 
 # ---------------------------------------------------------------- LibPy intrinsics
 
+LIBPY = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, "lib", "py"))
+
+
 class LibPy:
     """The intrinsics of LibPy's memory, read from its source (AST): the
     materializer substitutes their bodies and never knows the memory layout."""
 
     def __init__(self, root):
-        import os
         self.root = root
         path = os.path.join(root, "libpy", "memops.py")
         try:
@@ -1171,8 +1173,6 @@ class FuncGen(Align):
             ins.op in ("copy", "vastart") or (ins.op in ("ld", "st") and not
                                  (ins.args[1] if ins.op == "ld" else ins.args[0]).startswith("[L"))
             or (ins.op == "addr" and ins.args[1].startswith("$")) for ins in f.body)
-        if self.uses_memory and self.lp is None:
-            raise PymatError("this program uses memory: give the LibPy root (--libpy)")
         self.frame_size = (f.frame + 15) & -16 if self.mem_objects else 0
         loaded = {v for v in loaded if not any(lo <= int(v[1:]) * (-1 if v[0] == "v" else 1) < hi
                                                for lo, hi in self.mem_objects)} \
@@ -1747,11 +1747,11 @@ class Prog:
 STACK_SIZE = 1 << 20
 
 
-def analyze(elf_bytes, libpy_root=None, opts=None):
+def analyze(elf_bytes, libpy_root=LIBPY, opts=None):
     """Read a linked pygen ELF and translate every function: (elf, funcs, gens, defs,
     prog, lp, helpers).  pyinsights reads the facts of the gens without writing Python."""
     elf = read_elf(elf_bytes)
-    lp = LibPy(libpy_root) if libpy_root else None
+    lp = LibPy(libpy_root)
     funcs = []
     for s in elf["sections"]:
         if s["flags"] & SHF_EXECINSTR and s["type"] == 1:
@@ -1771,7 +1771,7 @@ def analyze(elf_bytes, libpy_root=None, opts=None):
     return elf, funcs, gens, defs, prog, lp, helpers
 
 
-def materialize(elf_bytes, libpy_root=None, opts=None):
+def materialize(elf_bytes, libpy_root=LIBPY, opts=None):
     elf, funcs, gens, defs, prog, lp, helpers = analyze(elf_bytes, libpy_root, opts)
     if prog.need_fn and prog.cabi:
         prog.need_cabi = True       # a function pointer may hold a C library function
@@ -1784,9 +1784,7 @@ def materialize(elf_bytes, libpy_root=None, opts=None):
     if errors:
         raise PymatError(f"{errors} refuted alignment claim(s) (--align-refuted=warn to go on)")
     mod = ast.Module(body=[], type_ignores=[])
-    if prog.need_cabi and lp is None:
-        raise PymatError("this program calls LibPy's C functions: give the LibPy root (--libpy)")
-    if lp is not None and (prog.need_cabi or any(g.uses_memory for g in gens)):
+    if prog.need_cabi or any(g.uses_memory for g in gens):
         # the memory image: allocated data sections at their addresses, a stack above
         image, end = [], 0
         for s in elf["sections"]:
@@ -1852,8 +1850,8 @@ def main(argv):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("elf")
     ap.add_argument("-o", dest="out", required=True)
-    ap.add_argument("--libpy", default=__import__("os").environ.get("LIBPY_ROOT"),
-                    help="LibPy root (default: $LIBPY_ROOT)")
+    ap.add_argument("--libpy", default=LIBPY,
+                    help="LibPy root (default: lib/py of this tree)")
     ap.add_argument("-fsanitize", dest="sanitize", default="",
                     help="alignment: a fork traps on a misaligned address")
     ap.add_argument("-Walign", action="store_true",

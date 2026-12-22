@@ -6,6 +6,7 @@ top=$(cd "$here/../.." && pwd)
 PYTCC=${1:-$top/py-tcc}
 PYMAT="python3 $top/tools/pymat.py"
 CC=${CC:-gcc}
+LIBPY="$top/lib/py"
 t=$(mktemp -d); trap 'rm -rf "$t"' EXIT
 
 # stage 1: return 42 through compile -> link -> materialize -> run
@@ -61,35 +62,36 @@ $PYMAT "$t/fuzz.elf" -o "$t/fuzz.py"
 python3 "$here/grid_check.py" "$t/fuzz.py" "$t/fuzz_ref.txt"
 
 # stage 4: memory (frame objects, arrays, structs, unions, bitfields, packed,
-# globals, pointers) through LibPy's intrinsics — needs LIBPY_ROOT
-if [ -n "$LIBPY_ROOT" ]; then
-    python3 "$here/gen_grid_ref.py" mem "$t/mem_ref.c"
-    $CC -w -O0 -fwrapv -I"$here" "$t/mem_ref.c" -o "$t/mem_ref"
-    "$t/mem_ref" > "$t/mem_ref.txt"
-    $PYTCC -nostdlib "$here/mem.c" -o "$t/mem.elf"
-    $PYMAT "$t/mem.elf" -o "$t/mem.py"
-    PYTHONPATH="$LIBPY_ROOT" python3 "$here/grid_check.py" "$t/mem.py" "$t/mem_ref.txt"
+# globals, pointers) through LibPy's intrinsics
+python3 "$LIBPY/tests/test_libpy.py" > "$t/libpy.txt" || { tail -20 "$t/libpy.txt"; exit 1; }
+tail -1 "$t/libpy.txt"
+python3 "$here/gen_grid_ref.py" mem "$t/mem_ref.c"
+$CC -w -O0 -fwrapv -I"$here" "$t/mem_ref.c" -o "$t/mem_ref"
+"$t/mem_ref" > "$t/mem_ref.txt"
+$PYTCC -nostdlib "$here/mem.c" -o "$t/mem.elf"
+$PYMAT "$t/mem.elf" -o "$t/mem.py"
+PYTHONPATH="$LIBPY" python3 "$here/grid_check.py" "$t/mem.py" "$t/mem_ref.txt"
 
-    # stage 5: calls (recursion, every parameter/result width, structures by
-    # value and as results, `...` with va_list, function pointers)
-    python3 "$here/gen_grid_ref.py" call "$t/call_ref.c"
-    $CC -w -O0 -fwrapv -I"$here" "$t/call_ref.c" -o "$t/call_ref"
-    "$t/call_ref" > "$t/call_ref.txt"
-    $PYTCC -nostdlib "$here/call.c" -o "$t/call.elf"
-    $PYMAT "$t/call.elf" -o "$t/call.py"
-    PYTHONPATH="$LIBPY_ROOT" python3 "$here/grid_check.py" "$t/call.py" "$t/call_ref.txt"
+# stage 5: calls (recursion, every parameter/result width, structures by
+# value and as results, `...` with va_list, function pointers)
+python3 "$here/gen_grid_ref.py" call "$t/call_ref.c"
+$CC -w -O0 -fwrapv -I"$here" "$t/call_ref.c" -o "$t/call_ref"
+"$t/call_ref" > "$t/call_ref.txt"
+$PYTCC -nostdlib "$here/call.c" -o "$t/call.elf"
+$PYMAT "$t/call.elf" -o "$t/call.py"
+PYTHONPATH="$LIBPY" python3 "$here/grid_check.py" "$t/call.py" "$t/call_ref.txt"
 
-    # alignment (docs/PYGEN.md, 21.12): forks (flag, versioned loops), slow where the
-    # check cannot leave the loop, packed fields, proven addresses — misaligned on
-    # purpose, against gcc on x86-64; then the avalanche (budget 0: every fork slow)
-    python3 "$here/gen_grid_ref.py" align "$t/align_ref.c"
-    $CC -w -O0 -fwrapv -I"$here" "$t/align_ref.c" -o "$t/align_ref"
-    "$t/align_ref" > "$t/align_ref.txt"
-    $PYTCC -nostdlib "$here/align.c" -o "$t/align.elf"
-    $PYMAT "$t/align.elf" -o "$t/align.py"
-    grep -q '_ok' "$t/align.py" || { echo "FAIL align: no fork in the code"; exit 1; }
-    PYTHONPATH="$LIBPY_ROOT" python3 "$here/grid_check.py" "$t/align.py" "$t/align_ref.txt"
-    python3 - "$top/tools" "$t/align.elf" "$t/align_slow.py" "$LIBPY_ROOT" <<'PY'
+# alignment (docs/PYGEN.md, 21.12): forks (flag, versioned loops), slow where the
+# check cannot leave the loop, packed fields, proven addresses — misaligned on
+# purpose, against gcc on x86-64; then the avalanche (budget 0: every fork slow)
+python3 "$here/gen_grid_ref.py" align "$t/align_ref.c"
+$CC -w -O0 -fwrapv -I"$here" "$t/align_ref.c" -o "$t/align_ref"
+"$t/align_ref" > "$t/align_ref.txt"
+$PYTCC -nostdlib "$here/align.c" -o "$t/align.elf"
+$PYMAT "$t/align.elf" -o "$t/align.py"
+grep -q '_ok' "$t/align.py" || { echo "FAIL align: no fork in the code"; exit 1; }
+PYTHONPATH="$LIBPY" python3 "$here/grid_check.py" "$t/align.py" "$t/align_ref.txt"
+python3 - "$top/tools" "$t/align.elf" "$t/align_slow.py" "$LIBPY" <<'PY'
 import sys
 sys.path.insert(0, sys.argv[1])
 import pyalign, pymat
@@ -98,85 +100,82 @@ src = pymat.materialize(open(sys.argv[2], "rb").read(), sys.argv[4])
 assert "if _ok" not in src, "avalanche: a loop is still versioned"
 open(sys.argv[3], "w").write(src)
 PY
-    PYTHONPATH="$LIBPY_ROOT" python3 "$here/grid_check.py" "$t/align_slow.py" "$t/align_ref.txt" | sed 's/^/avalanche /'
-    # pyinsights (skeleton): the source with conversions and alignment facts
-    python3 "$top/tools/pyinsights.py" --libpy "$LIBPY_ROOT" "$t/align.elf" > "$t/insights.txt"
-    grep -q "claim(4):[0-9]* + (≡ 0 (mod 4)) → loop version" "$t/insights.txt" \
-        && grep -q "integer promotion" "$t/insights.txt" \
-        && echo "PASS pyinsights" || { head -30 "$t/insights.txt"; exit 1; }
-    # a cast refuted by its address does not compile; -fsanitize=alignment traps
-    $PYTCC -nostdlib "$here/align_refuted.c" -o "$t/refuted.elf"
-    if $PYMAT "$t/refuted.elf" -o "$t/refuted.py" 2>"$t/refuted.err"; then
-        echo "FAIL align_refuted: compiled"; exit 1
-    fi
-    grep -q "claims alignment 4, but the address 0x[0-9a-f]* is 2 mod 4" "$t/refuted.err" \
-        && echo "PASS align_refuted" || { cat "$t/refuted.err"; exit 1; }
-    $PYTCC -nostdlib "$here/align_trap.c" -o "$t/trap.elf"
-    $PYMAT -fsanitize=alignment "$t/trap.elf" -o "$t/trap.py"
-    if PYTHONPATH="$LIBPY_ROOT" python3 "$t/trap.py" 2>"$t/trap.err"; then
-        echo "FAIL align_trap: no trap"; exit 1
-    fi
-    grep -q "misaligned address .* 4-byte access (-fsanitize=alignment" "$t/trap.err" \
-        && echo "PASS align_trap" || { cat "$t/trap.err"; exit 1; }
+PYTHONPATH="$LIBPY" python3 "$here/grid_check.py" "$t/align_slow.py" "$t/align_ref.txt" | sed 's/^/avalanche /'
+# pyinsights (skeleton): the source with conversions and alignment facts
+python3 "$top/tools/pyinsights.py" "$t/align.elf" > "$t/insights.txt"
+grep -q "claim(4):[0-9]* + (≡ 0 (mod 4)) → loop version" "$t/insights.txt" \
+    && grep -q "integer promotion" "$t/insights.txt" \
+    && echo "PASS pyinsights" || { head -30 "$t/insights.txt"; exit 1; }
+# a cast refuted by its address does not compile; -fsanitize=alignment traps
+$PYTCC -nostdlib "$here/align_refuted.c" -o "$t/refuted.elf"
+if $PYMAT "$t/refuted.elf" -o "$t/refuted.py" 2>"$t/refuted.err"; then
+    echo "FAIL align_refuted: compiled"; exit 1
+fi
+grep -q "claims alignment 4, but the address 0x[0-9a-f]* is 2 mod 4" "$t/refuted.err" \
+    && echo "PASS align_refuted" || { cat "$t/refuted.err"; exit 1; }
+$PYTCC -nostdlib "$here/align_trap.c" -o "$t/trap.elf"
+$PYMAT -fsanitize=alignment "$t/trap.elf" -o "$t/trap.py"
+if PYTHONPATH="$LIBPY" python3 "$t/trap.py" 2>"$t/trap.err"; then
+    echo "FAIL align_trap: no trap"; exit 1
+fi
+grep -q "misaligned address .* 4-byte access (-fsanitize=alignment" "$t/trap.err" \
+    && echo "PASS align_trap" || { cat "$t/trap.err"; exit 1; }
 
-    # stage 6: float and double — operators, conversions, memory, calls, `...` over
-    # boundary values (signed zeros, subnormals, inf, NaN) against gcc
-    python3 "$here/gen_flt.py" "$t"
-    $CC -w -O0 -I"$t" "$t/flt_ref.c" -o "$t/flt_ref"
-    "$t/flt_ref" > "$t/flt_ref.txt"
-    $PYTCC -nostdlib "$t/flt.c" -o "$t/flt.elf"
-    $PYMAT "$t/flt.elf" -o "$t/flt.py"
-    PYTHONPATH="$LIBPY_ROOT" python3 "$here/flt_check.py" "$t"
+# stage 6: float and double — operators, conversions, memory, calls, `...` over
+# boundary values (signed zeros, subnormals, inf, NaN) against gcc
+python3 "$here/gen_flt.py" "$t"
+$CC -w -O0 -I"$t" "$t/flt_ref.c" -o "$t/flt_ref"
+"$t/flt_ref" > "$t/flt_ref.txt"
+$PYTCC -nostdlib "$t/flt.c" -o "$t/flt.elf"
+$PYMAT "$t/flt.elf" -o "$t/flt.py"
+PYTHONPATH="$LIBPY" python3 "$here/flt_check.py" "$t"
 
-    # float -> integer out of range: trap (against gcc's sanitizer) or saturate; the same
-    # in a constant and at run time
-    python3 "$here/f2i_check.py" "$t" "$CC" $PYTCC $PYMAT
+# float -> integer out of range: trap (against gcc's sanitizer) or saturate; the same
+# in a constant and at run time
+python3 "$here/f2i_check.py" "$t" "$CC" $PYTCC $PYMAT
 
-    # stage 6: setjmp / longjmp against gcc (output and exit status), and the UB of
-    # ISO C 7.13 that pygen stops: a compile error or a trap
-    python3 "$top/tools/pycabi.py" --libpy "$LIBPY_ROOT" -o "$t/libpy.a"
-    LCC="$PYTCC -nostdlib -nostdinc -I$LIBPY_ROOT/libpy/include -I$top/include"
-    $CC -w -O0 "$here/sj.c" -o "$t/sj_ref"
-    rc=0; "$t/sj_ref" > "$t/sj_ref.txt" || rc=$?
-    $LCC "$here/sj.c" "$t/libpy.a" -o "$t/sj.elf"
-    $PYMAT "$t/sj.elf" -o "$t/sj.py"
-    rc2=0; PYTHONPATH="$LIBPY_ROOT" python3 "$t/sj.py" > "$t/sj.txt" || rc2=$?
-    if cmp -s "$t/sj_ref.txt" "$t/sj.txt" && [ "$rc" = "$rc2" ]; then echo "PASS setjmp"
-    else diff "$t/sj_ref.txt" "$t/sj.txt"; echo "FAIL setjmp: exit $rc2, gcc $rc"; exit 1; fi
-    for c in 1 2 3; do
-        $LCC -DCASE=$c "$here/sj_ub.c" "$t/libpy.a" -o "$t/sjub.elf"
-        if $PYMAT "$t/sjub.elf" -o "$t/sjub.py" 2>"$t/sjub.err"; then
-            echo "FAIL setjmp_ub $c: compiled"; exit 1; fi
-        grep -q "ISO C 7.13.1.1 .*(UB)" "$t/sjub.err" || { cat "$t/sjub.err"; exit 1; }
-    done
-    for c in 4 5 6; do
-        $LCC -DCASE=$c "$here/sj_ub.c" "$t/libpy.a" -o "$t/sjub.elf"
-        $PYMAT "$t/sjub.elf" -o "$t/sjub.py"
-        rc=0; PYTHONPATH="$LIBPY_ROOT" python3 "$t/sjub.py" >/dev/null 2>"$t/sjub.err" || rc=$?
-        [ "$rc" = 134 ] && grep -q "(UB, ISO C 7.13" "$t/sjub.err" \
-            || { cat "$t/sjub.err"; echo "FAIL setjmp_ub $c: exit $rc"; exit 1; }
-    done
-    echo "PASS setjmp_ub: 3 compile errors, 3 traps"
+# stage 6: setjmp / longjmp against gcc (output and exit status), and the UB of
+# ISO C 7.13 that pygen stops: a compile error or a trap
+python3 "$top/tools/pycabi.py" -o "$t/libpy.a"
+LCC="$PYTCC -nostdlib -nostdinc -I$LIBPY/libpy/include -I$top/include"
+$CC -w -O0 "$here/sj.c" -o "$t/sj_ref"
+rc=0; "$t/sj_ref" > "$t/sj_ref.txt" || rc=$?
+$LCC "$here/sj.c" "$t/libpy.a" -o "$t/sj.elf"
+$PYMAT "$t/sj.elf" -o "$t/sj.py"
+rc2=0; PYTHONPATH="$LIBPY" python3 "$t/sj.py" > "$t/sj.txt" || rc2=$?
+if cmp -s "$t/sj_ref.txt" "$t/sj.txt" && [ "$rc" = "$rc2" ]; then echo "PASS setjmp"
+else diff "$t/sj_ref.txt" "$t/sj.txt"; echo "FAIL setjmp: exit $rc2, gcc $rc"; exit 1; fi
+for c in 1 2 3; do
+    $LCC -DCASE=$c "$here/sj_ub.c" "$t/libpy.a" -o "$t/sjub.elf"
+    if $PYMAT "$t/sjub.elf" -o "$t/sjub.py" 2>"$t/sjub.err"; then
+        echo "FAIL setjmp_ub $c: compiled"; exit 1; fi
+    grep -q "ISO C 7.13.1.1 .*(UB)" "$t/sjub.err" || { cat "$t/sjub.err"; exit 1; }
+done
+for c in 4 5 6; do
+    $LCC -DCASE=$c "$here/sj_ub.c" "$t/libpy.a" -o "$t/sjub.elf"
+    $PYMAT "$t/sjub.elf" -o "$t/sjub.py"
+    rc=0; PYTHONPATH="$LIBPY" python3 "$t/sjub.py" >/dev/null 2>"$t/sjub.err" || rc=$?
+    [ "$rc" = 134 ] && grep -q "(UB, ISO C 7.13" "$t/sjub.err" \
+        || { cat "$t/sjub.err"; echo "FAIL setjmp_ub $c: exit $rc"; exit 1; }
+done
+echo "PASS setjmp_ub: 3 compile errors, 3 traps"
 
-    # a noreturn function: no way on after the call; one that returns traps
-    $LCC "$here/noreturn.c" "$t/libpy.a" -o "$t/nr.elf"
-    $PYMAT "$t/nr.elf" -o "$t/nr.py"
-    rc=0; PYTHONPATH="$LIBPY_ROOT" python3 "$t/nr.py" > "$t/nr.txt" || rc=$?
-    [ "$rc" = 7 ] && [ "$(cat "$t/nr.txt")" = "2 2 2 3 4 5 " ] \
-        || { cat "$t/nr.txt"; echo "FAIL noreturn: exit $rc"; exit 1; }
-    rc=0; PYTHONPATH="$LIBPY_ROOT" python3 "$t/nr.py" trap > /dev/null 2>"$t/nr.err" || rc=$?
-    [ "$rc" != 0 ] && grep -q "noreturn function returned to pick (UB" "$t/nr.err" \
-        && echo "PASS noreturn" || { cat "$t/nr.err"; exit 1; }
+# a noreturn function: no way on after the call; one that returns traps
+$LCC "$here/noreturn.c" "$t/libpy.a" -o "$t/nr.elf"
+$PYMAT "$t/nr.elf" -o "$t/nr.py"
+rc=0; PYTHONPATH="$LIBPY" python3 "$t/nr.py" > "$t/nr.txt" || rc=$?
+[ "$rc" = 7 ] && [ "$(cat "$t/nr.txt")" = "2 2 2 3 4 5 " ] \
+    || { cat "$t/nr.txt"; echo "FAIL noreturn: exit $rc"; exit 1; }
+rc=0; PYTHONPATH="$LIBPY" python3 "$t/nr.py" trap > /dev/null 2>"$t/nr.err" || rc=$?
+[ "$rc" != 0 ] && grep -q "noreturn function returned to pick (UB" "$t/nr.err" \
+    && echo "PASS noreturn" || { cat "$t/nr.err"; exit 1; }
 
-    # stages 6, 7: tcc in Python against its native twin, byte by byte; the fixed point
-    PYTCC="$PYTCC" LIBPY_ROOT="$LIBPY_ROOT" sh "$here/selfhost.sh" "$t"
+# stages 6, 7: tcc in Python against its native twin, byte by byte; the fixed point
+PYTCC="$PYTCC" sh "$here/selfhost.sh" "$t"
 
-    # stage 5: tests2 against LibPy's C library (tools/pycabi.py) — every test of
-    # tests2.pass must pass; the rest is reported with its reason (VLA, atomics, computed goto)
-    if [ -z "$PYGEN_QUICK" ]; then
-        python3 "$here/tests2.py" --py-tcc "$PYTCC" --libpy "$LIBPY_ROOT" \
-            --gate "$here/tests2.pass" | tail -3
-    fi
-else
-    echo "SKIP mem, call: set LIBPY_ROOT"
+# stage 5: tests2 against LibPy's C library (tools/pycabi.py) — every test of
+# tests2.pass must pass; the rest is reported with its reason (VLA, atomics, computed goto)
+if [ -z "$PYGEN_QUICK" ]; then
+    python3 "$here/tests2.py" --py-tcc "$PYTCC" \
+        --gate "$here/tests2.pass" | tail -3
 fi
