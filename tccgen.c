@@ -3715,6 +3715,30 @@ static void gen_cast_s(int t)
 }
 
 /* cast 'vtop' to 'type'. Casting to bitfields is forbidden. */
+/* (int64_t) or (uint64_t) of a constant.  Out of range it is UB in this compiler too
+   (C11 6.3.1.4), so the result is chosen here: what x86-64 code gives */
+static uint64_t fold_ftoi(long double v, int is_unsigned)
+{
+    const long double two63 = 9223372036854775808.0L;
+    if (v >= -two63 && v < two63)
+        return (int64_t)v;
+    if (is_unsigned && v >= two63)
+        return v < two63 * 2 ? (uint64_t)v : 0;
+    return (uint64_t)1 << 63;
+}
+
+#ifdef TCC_TARGET_PY
+/* the value of the floating constant v, truncated, is in the range of integer type t */
+static int ftoi_fits(long double v, int t)
+{
+    int u = !!(t & VT_UNSIGNED), n = 8 * btype_size(t & VT_BTYPE) - !u;
+    long double hi = 2 * (long double)((uint64_t)1 << (n - 1));
+    if (u)
+        return v > -1 && v < hi;
+    return v < hi && (n == 63 ? v >= -hi : v > -hi - 1);
+}
+#endif
+
 static void gen_cast(CType *type)
 {
     int sbt, dbt, sf, df, c;
@@ -3766,6 +3790,20 @@ static void gen_cast(CType *type)
             else if (sbt == VT_DOUBLE)
                 vtop->c.ld = vtop->c.d;
 
+#ifdef TCC_TARGET_PY
+            if (sf && !df && dbt != VT_BOOL && !ftoi_fits(vtop->c.ld, dbt)) {
+                /* UB: in code pymat decides (trap, saturate, wrap); a constant
+                   expression has to be folded */
+                if (!CONST_WANTED && !(nocode_wanted & DATA_ONLY_WANTED)) {
+                    if (sbt == VT_FLOAT)
+                        vtop->c.f = (float)vtop->c.ld;
+                    else if (sbt == VT_DOUBLE)
+                        vtop->c.d = (double)vtop->c.ld;
+                    goto convert;
+                }
+                tcc_warning("floating constant is out of range of the integer type (UB, C11 6.3.1.4)");
+            }
+#endif
             if (df) {
                 if (sbt_bt == VT_LLONG) {
                     if ((sbt & VT_UNSIGNED) || !(vtop->c.i >> 63))
@@ -3787,10 +3825,7 @@ static void gen_cast(CType *type)
                 vtop->c.i = (vtop->c.ld != 0);
             } else {
                 if(sf) {
-                    if (dbt & VT_UNSIGNED)
-                        vtop->c.i = (uint64_t)vtop->c.ld;
-                    else
-                        vtop->c.i = (int64_t)vtop->c.ld;
+                    vtop->c.i = fold_ftoi(vtop->c.ld, dbt & VT_UNSIGNED);
                 }
                 else if (sbt_bt == VT_LLONG || (PTR_SIZE == 8 && sbt == VT_PTR))
                     ;
@@ -3830,6 +3865,9 @@ static void gen_cast(CType *type)
             break;
         }
 
+#ifdef TCC_TARGET_PY
+    convert:
+#endif
         /* non constant case: generate code */
         if (dbt == VT_BOOL) {
             gen_test_zero(TOK_NE);
@@ -3846,8 +3884,10 @@ static void gen_cast(CType *type)
             } else {
                 /* convert fp to int */
                 sbt = dbt;
+#ifndef TCC_TARGET_PY   /* one step: the range is that of char/short, not of int */
                 if (dbt_bt != VT_LLONG && dbt_bt != VT_INT)
                     sbt = VT_INT;
+#endif
                 gen_cvt_ftoi1(sbt);
                 continue; /* may need char/short cast */
             }

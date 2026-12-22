@@ -34,6 +34,8 @@ INT_TYPES = {
     "i32": (32, True), "u32": (32, False), "i64": (64, True), "u64": (64, False),
 }
 FLOAT_TYPES = ("f32", "f64")
+C_NAMES = {"i8": "signed char", "u8": "unsigned char", "i16": "short", "u16": "unsigned short",
+           "i32": "int", "u32": "unsigned int", "i64": "long", "u64": "unsigned long"}
 
 
 MARKERS = (".switch", ".swdisp", ".endswitch", ".goto", ".noreturn")
@@ -1553,9 +1555,26 @@ class FuncGen(Align):
                 node = ast.Call(name("_f32"), [node], [])
             v = Val(node, None, x.reads)
         elif s in FLOAT_TYPES:
-            # truncation toward zero; an out-of-range value is UB in C (int() of inf or
-            # NaN raises), so the result is left unnormalized and used modulo 2^N
-            v = Val(ast.Call(name("int"), [as_type(x, s)], []), None, x.reads)
+            # truncation toward zero; out of range is UB (C11 6.3.1.4), --float-cast:
+            how = self.opts.float_cast
+            if how == "wrap":       # unchecked: used modulo 2^N; int() of inf, NaN raises
+                v = Val(ast.Call(name("int"), [as_type(x, s)], []), None, x.reads)
+            else:
+                n, signed = INT_TYPES[d]
+                lo, hi = (-(1 << n - 1), (1 << n - 1) - 1) if signed else (0, (1 << n) - 1)
+                fn, args = "_f2i_sat", [as_type(x, s), const(lo), const(hi)]
+                if how == "trap":   # open bounds: int and float compare exactly
+                    fn, args = "_f2i_trap", [args[0], const(lo - 1), const(hi + 1),
+                                             ast.Constant(f"{C_NAMES[d]}, {self.where(ins.line)}")]
+                self.helpers.add(fn)
+                v = Val(ast.Call(name(fn), args, []), d, x.reads)
+                if how == "trap":   # stays in its place, even when the value is not used
+                    if any(self.def_info.get(i, (0, False))):
+                        self.materialize(ins.args[0], v)
+                    else:
+                        self.regs.pop(ins.args[0], None)
+                        self.stmts.append(ast.Expr(v.node))
+                    return
         else:
             xs = as_type(x, s)
             if isinstance(xs, ast.Constant):
@@ -1656,6 +1675,17 @@ def _align_trap(a, n, where):
     raise SystemExit(f"pygen: misaligned address 0x{a:x} for a {n}-byte access "
                      f"(-fsanitize=alignment, cast at {where})")
 """,
+    "_f2i_trap": """
+def _f2i_trap(x, lo, hi, where):
+    if lo < x < hi:
+        return int(x)
+    raise SystemExit(f"pygen: {x!r} is outside the range of {where} "
+                     f"(UB, C11 6.3.1.4; -fsanitize=float-cast-overflow)")
+""",
+    "_f2i_sat": """
+def _f2i_sat(x, lo, hi):
+    return int(x) if lo <= x <= hi else hi if x > hi else lo if x < lo else 0
+""",
     "_noreturn_trap": """
 def _noreturn_trap(where):
     raise SystemExit(f"pygen: a noreturn function returned to {where} (UB, C11 6.7.4p8)")
@@ -1678,8 +1708,11 @@ def py_name(f):
 
 
 class Options:
-    """pymat options: -fsanitize=alignment, -Walign, --align-refuted=warn, -ffast-float."""
-    def __init__(self, sanitize=False, warn_align=False, refuted_warn=False, fast_float=False):
+    """pymat options: -fsanitize=alignment, -Walign, --align-refuted=warn, -ffast-float,
+    --float-cast=wrap|sat|trap (trap: -fsanitize=float-cast-overflow)."""
+    def __init__(self, sanitize=False, warn_align=False, refuted_warn=False, fast_float=False,
+                 float_cast="wrap"):
+        self.float_cast = float_cast
         self.sanitize, self.warn_align, self.refuted_warn = sanitize, warn_align, refuted_warn
         self.fast_float = fast_float
 
@@ -1825,7 +1858,12 @@ def main(argv):
     ap.add_argument("--libpy", default=__import__("os").environ.get("LIBPY_ROOT"),
                     help="LibPy root (default: $LIBPY_ROOT)")
     ap.add_argument("-fsanitize", dest="sanitize", default="",
-                    help="alignment: a fork traps on a misaligned address")
+                    help="alignment: a fork traps on a misaligned address; "
+                         "float-cast-overflow: a float out of range of the integer type "
+                         "traps; undefined: both")
+    ap.add_argument("--float-cast", choices=("wrap", "sat", "trap"), default="wrap",
+                    help="float to integer out of range (UB): modulo 2^N without a check "
+                         "(default), the nearest limit (NaN is 0), or a trap")
     ap.add_argument("-Walign", action="store_true",
                     help="report casts whose alignment the compiler turned into a fork or slow path")
     ap.add_argument("--align-refuted", choices=("error", "warn"), default="error")
@@ -1833,8 +1871,14 @@ def main(argv):
                     help="FLT_EVAL_METHOD 1: float operations in double, rounded only by "
                          "stores and casts")
     o = ap.parse_args(argv)
-    opts = Options(sanitize="alignment" in o.sanitize.split(","), warn_align=o.Walign,
-                   refuted_warn=o.align_refuted == "warn", fast_float=o.fast_float)
+    san = set(filter(None, o.sanitize.split(",")))
+    if "undefined" in san:
+        san |= {"alignment", "float-cast-overflow"}
+    if san - {"undefined", "alignment", "float-cast-overflow"}:
+        ap.error("-fsanitize: alignment, float-cast-overflow or undefined")
+    opts = Options(sanitize="alignment" in san, warn_align=o.Walign,
+                   refuted_warn=o.align_refuted == "warn", fast_float=o.fast_float,
+                   float_cast="trap" if "float-cast-overflow" in san else o.float_cast)
     try:
         src = materialize(open(o.elf, "rb").read(), o.libpy, opts)
     except PymatError as e:

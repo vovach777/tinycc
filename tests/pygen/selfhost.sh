@@ -4,8 +4,8 @@
 #  1. tcc for x86-64, compiled by py-tcc and run by CPython, writes the same objects as
 #     its native twin: hello.o, tcc.o, and (unless PYGEN_QUICK) every file of tests2,
 #     the diagnostics included.
-#  2. py-tcc in Python compiles itself: s1 == s2 (s1 is made by a native py-tcc whose
-#     long double is double, as in Python).
+#  2. py-tcc in Python compiles itself: s1 == s2 (s1 is made by the native py-tcc); once
+#     more with -fsanitize=float-cast-overflow: no such UB in tcc on this way.
 set -e
 here=$(cd "$(dirname "$0")" && pwd)
 top=$(cd "$here/../.." && pwd)
@@ -14,9 +14,9 @@ CC=${CC:-gcc}
 PYMAT="python3 $top/tools/pymat.py --libpy $LIBPY_ROOT"
 INC="-nostdinc -I$LIBPY_ROOT/libpy/include -I$top/include"
 # a cross compiler: no -run, no threads (semaphore.h), no bounds checker
-CFG="-I$top -DONE_SOURCE=1 -DTCC_USING_DOUBLE_FOR_LDOUBLE -DCONFIG_TCC_STATIC
+CFG="-I$top -DONE_SOURCE=1 -DCONFIG_TCC_STATIC
      -DCONFIG_TCC_SEMLOCK=0 -DCONFIG_TCC_BACKTRACE=0 -DCONFIG_TCC_BCHECK=0"
-X86="$CFG -DTCC_TARGET_X86_64"
+X86="$CFG -DTCC_TARGET_X86_64 -DTCC_USING_DOUBLE_FOR_LDOUBLE"
 PY="$CFG -DTCC_TARGET_PY"
 export PYTHONPATH="$LIBPY_ROOT"
 
@@ -45,6 +45,8 @@ same() {    # <name> <compiler arguments>: one .o from both compilers
 echo 'int f(int a, int b) { return a * b + 3; }' > "$t/hello.c"
 same hello -c "$t/hello.c"
 same tcc -U__x86_64__ $X86 -c "$top/tcc.c"          # not native for itself: no tccrun.c
+# constants out of range: tcc folds them itself (fold_ftoi), the same on every host
+same foldub -c "$here/foldub.c"
 echo "PASS tcc-in-Python: hello.o, tcc.o ($(wc -c < "$t/tcc.p.o") bytes) as the native tcc"
 
 if [ -z "$PYGEN_QUICK" ]; then
@@ -62,9 +64,11 @@ if [ -z "$PYGEN_QUICK" ]; then
     echo "PASS tcc-in-Python tests2: $n/$n objects and diagnostics as the native tcc"
 fi
 
-$CC -w -O1 $PY "$top/tcc.c" -o "$t/s0" -lm
-"$t/s0" -nostdlib $INC $PY "$top/tcc.c" "$t/libpy.a" -o "$t/s1.elf"
+$PYTCC -nostdlib $INC $PY "$top/tcc.c" "$t/libpy.a" -o "$t/s1.elf"
 $PYMAT "$t/s1.elf" -o "$t/s1.py"
 python3 "$t/s1.py" -nostdlib $INC $PY "$top/tcc.c" "$t/libpy.a" -o "$t/s2.elf"
 cmp "$t/s1.elf" "$t/s2.elf" || { echo "FAIL selfhost: s1 != s2"; exit 1; }
+$PYMAT -fsanitize=float-cast-overflow "$t/s1.elf" -o "$t/s1.py"
+python3 "$t/s1.py" -nostdlib $INC $PY "$top/tcc.c" "$t/libpy.a" -o "$t/s2.elf"
+cmp "$t/s1.elf" "$t/s2.elf" || { echo "FAIL selfhost with -fsanitize"; exit 1; }
 echo "PASS selfhost: s1 == s2 ($(wc -c < "$t/s1.elf") bytes)"

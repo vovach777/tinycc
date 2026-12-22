@@ -240,8 +240,10 @@ extern long double strtold (const char *__nptr, char **__endptr);
 #endif
 
 /* No ten-byte long doubles on window and macos except in
-   cross-compilers made by a mingw-GCC */
+   cross-compilers made by a mingw-GCC.  The Python target has none on any host:
+   the host's 80 bits must not change the output (self-hosting: s1 == s2) */
 #if defined TCC_TARGET_PE \
+    || defined TCC_TARGET_PY \
     || (defined TCC_TARGET_MACHO && defined TCC_TARGET_ARM64)
 # define TCC_USING_DOUBLE_FOR_LDOUBLE 1
 #endif

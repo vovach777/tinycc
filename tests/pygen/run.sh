@@ -128,6 +128,9 @@ PY
     $PYMAT "$t/flt.elf" -o "$t/flt.py"
     PYTHONPATH="$LIBPY_ROOT" python3 "$here/flt_check.py" "$t"
 
+    # float -> integer out of range: trap (against gcc's sanitizer), saturate, wrap
+    python3 "$here/f2i_check.py" "$t" "$CC" $PYTCC $PYMAT
+
     # stage 6: setjmp / longjmp against gcc (output and exit status), and the UB of
     # ISO C 7.13 that pygen stops: a compile error or a trap
     python3 "$top/tools/pycabi.py" --libpy "$LIBPY_ROOT" -o "$t/libpy.a"
