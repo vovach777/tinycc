@@ -168,13 +168,16 @@ $PYMAT "$t/names.elf" -o "$t/names.py"
 PYTHONPATH="$LIBPY" python3 "$t/names.py" > "$t/names.txt"
 cmp "$t/names.txt" "$t/names_ref.txt" && echo "PASS names"
 
-# the first error of a program is seen in errno; write() to a bad descriptor returns
-$CC -w "$here/errno.c" -o "$t/errno_ref"
-"$t/errno_ref" > "$t/errno_ref.txt"
-$LCC "$here/errno.c" "$t/libpy.a" -o "$t/errno.elf"
-$PYMAT "$t/errno.elf" -o "$t/errno.py"
-PYTHONPATH="$LIBPY" python3 "$t/errno.py" > "$t/errno.txt"
-cmp "$t/errno.txt" "$t/errno_ref.txt" && echo "PASS errno"
+# errno.c: the first error of a program is seen in errno; write() to a bad descriptor
+# returns.  dead.c: calls in branches that are not compiled
+for k in errno dead; do
+    $CC -w "$here/$k.c" -o "$t/${k}_ref"
+    "$t/${k}_ref" > "$t/${k}_ref.txt"
+    $LCC "$here/$k.c" "$t/libpy.a" -o "$t/$k.elf"
+    $PYMAT "$t/$k.elf" -o "$t/$k.py"
+    PYTHONPATH="$LIBPY" python3 "$t/$k.py" > "$t/$k.txt"
+    cmp "$t/$k.txt" "$t/${k}_ref.txt" && echo "PASS $k"
+done
 
 # variable length arrays: scopes, UB, jumps
 python3 "$here/vla_check.py" "$t" "$CC" "$t/libpy.a" "$LIBPY" "$top/tools/pymat.py" $LCC

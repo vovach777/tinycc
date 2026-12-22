@@ -627,6 +627,8 @@ static void py_move_out(int r)
 {
     SValue *p;
     int n = -1;
+    if (nocode_wanted)
+        return; /* no mov is written: the values stay where they are (save_reg_upstack) */
     for (p = vstack; p <= vtop; p++) {
         if ((p->r & VT_VALMASK) != r && p->r2 != r)
             continue;
