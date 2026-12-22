@@ -32,6 +32,8 @@
  *    jmp @<rel>                    rel: signed 32-bit hex distance from the field to the target
  *    bnz rC, @<rel> / bz rC, @<rel>
  *    .switch / .swdisp / .endswitch   switch: entry jump, dispatch start, break target
+ *    .noreturn                     the call before does not return (_Noreturn): the
+ *                                  next instruction is not reached from here
  *    .goto                         the function uses goto (heavy path in pymat)
  *    .local L<off> <size>          a local object of the frame
  *    copy rD, rS, #size            struct copy (memmove)
@@ -727,6 +729,8 @@ ST_FUNC void gfunc_call(int nb_args)
         int r = gv(RC_INT);
         py_emit("call.%s r%d, r%d", rt, d, r & VT_VALMASK);
     }
+    if (fs->f.func_noreturn)
+        py_emit(".noreturn");
     vtop--;
 }
 

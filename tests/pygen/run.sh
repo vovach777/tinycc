@@ -51,6 +51,15 @@ $PYTCC -nostdlib "$here/ctl.c" -o "$t/ctl.elf"
 $PYMAT "$t/ctl.elf" -o "$t/ctl.py"
 python3 "$here/grid_check.py" "$t/ctl.py" "$t/ctl_ref.txt"
 
+# stage 3: random nested loops and switches (fixed seed) against gcc
+python3 "$here/gen_ctl_fuzz.py" 1 60 "$t/fuzz.c"
+python3 "$here/gen_grid_ref.py" "$t/fuzz" "$t/fuzz_ref.c"
+$CC -w -O0 -fwrapv -I"$t" "$t/fuzz_ref.c" -o "$t/fuzz_ref"
+"$t/fuzz_ref" > "$t/fuzz_ref.txt"
+$PYTCC -nostdlib "$t/fuzz.c" -o "$t/fuzz.elf"
+$PYMAT "$t/fuzz.elf" -o "$t/fuzz.py"
+python3 "$here/grid_check.py" "$t/fuzz.py" "$t/fuzz_ref.txt"
+
 # stage 4: memory (frame objects, arrays, structs, unions, bitfields, packed,
 # globals, pointers) through LibPy's intrinsics — needs LIBPY_ROOT
 if [ -n "$LIBPY_ROOT" ]; then
@@ -144,6 +153,19 @@ PY
             || { cat "$t/sjub.err"; echo "FAIL setjmp_ub $c: exit $rc"; exit 1; }
     done
     echo "PASS setjmp_ub: 3 compile errors, 3 traps"
+
+    # a noreturn function: no way on after the call; one that returns traps
+    $LCC "$here/noreturn.c" "$t/libpy.a" -o "$t/nr.elf"
+    $PYMAT "$t/nr.elf" -o "$t/nr.py"
+    rc=0; PYTHONPATH="$LIBPY_ROOT" python3 "$t/nr.py" > "$t/nr.txt" || rc=$?
+    [ "$rc" = 7 ] && [ "$(cat "$t/nr.txt")" = "2 2 2 3 4 5 " ] \
+        || { cat "$t/nr.txt"; echo "FAIL noreturn: exit $rc"; exit 1; }
+    rc=0; PYTHONPATH="$LIBPY_ROOT" python3 "$t/nr.py" trap > /dev/null 2>"$t/nr.err" || rc=$?
+    [ "$rc" != 0 ] && grep -q "noreturn function returned to pick (UB" "$t/nr.err" \
+        && echo "PASS noreturn" || { cat "$t/nr.err"; exit 1; }
+
+    # stages 6, 7: tcc in Python against its native twin, byte by byte; the fixed point
+    PYTCC="$PYTCC" LIBPY_ROOT="$LIBPY_ROOT" sh "$here/selfhost.sh" "$t"
 
     # stage 5: tests2 against LibPy's C library (tools/pycabi.py) — every test of
     # tests2.pass must pass; the rest is reported with its reason (VLA, atomics, computed goto)

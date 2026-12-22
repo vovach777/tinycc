@@ -7,6 +7,8 @@ import sys
 
 here = os.path.dirname(os.path.abspath(__file__))
 stem = sys.argv[1]
+if os.path.dirname(stem):               # a generated file, not one of this directory
+    here, stem = os.path.dirname(stem), os.path.basename(stem)
 src = open(os.path.join(here, stem + ".c")).read()
 fns = re.findall(r"^(?:int|long long) ([cgmkn]_\w+)\(int a, int b\)", src, re.M)
 vals = [0, 1, -1, 2, 3, 5, 7, 8, 15, 16, 17, 31, 42, 100, 255, -7, -100, 1000, 65536,

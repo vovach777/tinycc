@@ -148,6 +148,22 @@ long long m_ll_array(int a, int b)
     return v[a & 3] - v[5] + c[b & 3] + c[5];
 }
 
+/* a union of a float and an integer whose address is never taken */
+int m_union_f32(int a, int b)
+{
+    union { float f; unsigned u; } x, y;
+    x.f = a;
+    y.u = x.u ^ (b & 0x7fffff);
+    return x.u + (y.f > x.f) + 2 * (y.f == x.f);
+}
+
+long long m_union_f64(int a, int b)
+{
+    union { double d; long long i; } x;
+    x.d = (double)a * b;
+    return x.i;
+}
+
 int main(void)
 {
     return 0;

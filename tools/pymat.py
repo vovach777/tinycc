@@ -36,7 +36,7 @@ INT_TYPES = {
 FLOAT_TYPES = ("f32", "f64")
 
 
-MARKERS = (".switch", ".swdisp", ".endswitch", ".goto")
+MARKERS = (".switch", ".swdisp", ".endswitch", ".goto", ".noreturn")
 
 
 class PymatError(Exception):
@@ -460,7 +460,7 @@ class FuncGen(Align):
                 ins.target = by_addr.get(t, bisect.bisect_left(addrs, t))
                 leaders.add(ins.target)
                 leaders.add(i + 1)
-            elif ins.op == "ret" or i in self.sj_sites:
+            elif ins.op in ("ret", ".noreturn") or i in self.sj_sites:
                 leaders.add(i + 1)          # a setjmp call: its return is a resume point
             elif ins.op in (".switch", ".swdisp", ".endswitch"):
                 leaders.add(i)
@@ -482,8 +482,8 @@ class FuncGen(Align):
             elif last is not None and last.op in ("bnz", "bz"):
                 blk.term = "br"
                 blk.succ = [self.block_of[last.target], nxt]   # taken, fallthrough
-            elif last is not None and last.op == "ret":
-                blk.term, blk.succ = "ret", []
+            elif last is not None and last.op in ("ret", ".noreturn"):
+                blk.term, blk.succ = "ret", []      # after .noreturn: no way on
             else:
                 blk.term, blk.succ = "fall", [nxt] if nxt is not None else []
             blk.switch = any(body[i].op == ".switch" for i in range(blk.start, blk.end))
@@ -595,33 +595,65 @@ class FuncGen(Align):
                 live.add(k)
                 work += self.blocks[k].succ
         for h, body in self.loops.items():
-            exits = self.loop_exits(body)
-            # a region entered only from the loop that never comes back and ends in
-            # returns (a `case` that returns after loops of its own) belongs to the
-            # loop: it is structured inside it, its returns leave the function
-            grown = True
-            while len(exits) > 1 and grown:
-                grown = False
-                for t in sorted(exits):
-                    reg, work = set(), [t]
-                    while work:
-                        k = work.pop()
-                        if k is None or k in reg or k in body or self.returns(k):
-                            continue
-                        reg.add(k)
-                        work += self.blocks[k].succ
-                    if h in reg or not all(p in body or p in reg or p not in live
-                                           for k in reg for p in self.blocks[k].preds):
-                        continue
-                    if any(self.reaches_out(k, body | reg) for k in reg):
-                        continue
-                    body |= reg
-                    exits = self.loop_exits(body)
-                    grown = True
+            follow, reg = self.loop_follow(h, body, live)
+            body |= reg
+            self.loop_exit[h] = follow
+
+    def loop_follow(self, h, body, live):
+        """Where control goes on after the loop, and the blocks between the loop and
+        that point: `{ work; break; }` never comes back to the header, so its blocks are
+        not in the natural loop, but they are structured inside it (work, then Break).
+        A candidate is valid when the region cut off by it is entered only from the loop
+        and leaves only to it (or returns), and when it is not inside a `switch` of the
+        loop (its `default: break;` block); the smallest region wins.  No candidate:
+        every way out of the loop ends in returns."""
+        exits = self.loop_exits(body)
+        if not exits or len(exits) == 1 and not self.in_switch_of(min(exits), body):
+            return next(iter(exits), None), set()
+        order, seen, work = [], set(exits), sorted(exits)
+        while work:                             # candidates, nearest first
+            k = work.pop(0)
+            order.append(k)
+            for t in self.blocks[k].succ:
+                if t is not None and t not in seen and t not in body and not self.returns(t):
+                    seen.add(t)
+                    work.append(t)
+        best = None
+        for f in order:
+            reg = self.loop_region(h, body, live, exits, f, best and len(best[1]))
+            if reg is not None and (best is None or len(reg) < len(best[1])) and \
+                    not self.in_switch_of(f, body | reg):
+                best = (f, reg)
+                if not reg:
                     break
-            if len(exits) > 1:
+        if best is None:
+            reg = self.loop_region(h, body, live, exits, None)
+            if reg is None:
                 raise PymatError(f"{self.f.name}: loop at block {h} has {len(exits)} exits")
-            self.loop_exit[h] = exits.pop() if exits else None
+            best = (None, reg)
+        return best
+
+    def in_switch_of(self, k, region):
+        """Block k lies between a `.switch` of the region and its break target."""
+        return any(self.blocks[n].switch and n < k < self.switch_info(n)["exit"]
+                   for n in region if n < k)
+
+    def loop_region(self, h, body, live, exits, follow, limit=None):
+        """Blocks reachable from the loop's exits without passing `follow`, or None
+        when they are not a region of the loop alone."""
+        reg, work = set(), [t for t in exits if t != follow]
+        while work:
+            k = work.pop()
+            if k is None or k == follow or k in reg or k in body or self.returns(k):
+                continue
+            reg.add(k)
+            if limit is not None and len(reg) >= limit:
+                return None
+            work += self.blocks[k].succ
+        for k in reg:
+            if any(p in live and p not in body and p not in reg for p in self.blocks[k].preds):
+                return None
+        return reg
 
     def loop_exits(self, body):
         exits = set()
@@ -672,6 +704,11 @@ class FuncGen(Align):
         cond = None
         for i in range(blk.start, blk.end):
             ins = body[i]
+            if ins.op == ".noreturn":           # coming back is UB (C11 6.7.4p8)
+                self.helpers.add("_noreturn_trap")
+                self.stmts.append(ast.Expr(ast.Call(name("_noreturn_trap"),
+                                                    [ast.Constant(self.f.name)], [])))
+                continue
             if ins.op in MARKERS or ins.op == "jmp":
                 continue
             if ins.op in ("bnz", "bz"):
@@ -1071,9 +1108,9 @@ class FuncGen(Align):
         self.liveness()
         for i in sorted(self.sj_sites):
             self.check_setjmp(i)
+        self.switches = {}
         if not heavy:
             self.find_loops()
-        self.switches = {}
         self.stmts = []
         args = []
         stored, loaded = {}, set()
@@ -1110,12 +1147,19 @@ class FuncGen(Align):
         # tcc reuses frame slots across scopes: one object per (offset, size)
         objects = sorted(set(f.locals + [(int(slot[1:]), 8) for slot, _ in f.params]))
         self.slot_acc = {}                  # offset -> {(size, is store)}
+        kinds = {}                          # offset -> {accessed as a float?}
         for ins in f.body:
             if ins.op in ("ld", "st"):
                 ref = (ins.args[1] if ins.op == "ld" else ins.args[0]).strip("[]")
                 if ref.startswith("L"):
                     self.slot_acc.setdefault(int(ref[1:]), set()).add(
                         (TYPE_SIZE[ins.ty], ins.op == "st"))
+                    kinds.setdefault(int(ref[1:]), set()).add(ins.ty in FLOAT_TYPES)
+        for slot, ty in f.params:
+            kinds.setdefault(int(slot[1:]), set()).add(ty in FLOAT_TYPES)
+        # float and integer in one place (a union): a Python variable would hold the
+        # value of the wrong type, memory holds the bits
+        self.slot_punned = {o for o, k in kinds.items() if len(k) > 1}
         taken_s = sorted(taken)
         self.mem_objects = [(o, o + n) for o, n in objects
                             if bisect.bisect_left(taken_s, o) < bisect.bisect_left(taken_s, o + n)
@@ -1405,6 +1449,8 @@ class FuncGen(Align):
         bytes of an int): Python variables per piece would not alias, so it
         lives in memory.  Reading a narrower piece at the start of a slot
         stored at full width is a truncation and stays a variable."""
+        if any(x in self.slot_punned for x in range(o, o + n)):
+            return True
         acc = set()
         for slot, ty in self.f.params:
             if int(slot[1:]) == o:
@@ -1609,6 +1655,10 @@ def _va_pack(va):
 def _align_trap(a, n, where):
     raise SystemExit(f"pygen: misaligned address 0x{a:x} for a {n}-byte access "
                      f"(-fsanitize=alignment, cast at {where})")
+""",
+    "_noreturn_trap": """
+def _noreturn_trap(where):
+    raise SystemExit(f"pygen: a noreturn function returned to {where} (UB, C11 6.7.4p8)")
 """,
     "_srem": """
 def _srem(a, b):

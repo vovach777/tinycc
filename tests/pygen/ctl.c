@@ -164,6 +164,78 @@ mid:
     return n * 1000 + x;
 }
 
+/* loops left by `work; break;` from several places: the work is not in the natural
+   loop (it never comes back to the header), the follow is where the ways out meet */
+int c_brk_work(int a, int b)
+{
+    int i, r = 0;
+    for (i = 0; i < (a & 15); i++) {
+        if (i == (b & 7)) { r = 10; break; }
+        if (i == 5) { r = 20; break; }
+        r++;
+    }
+    return r + i;
+}
+
+int c_brk_nested(int a, int b)
+{
+    int i, j, r = 0;
+    for (j = 0; j < 3; j++) {
+        for (i = 0; i < (a & 15); i++) {
+            if (i == (b & 3)) { r += 10; break; }
+            if (i == j) { r += 20; if (r > 50) return -r; break; }
+            r++;
+        }
+        r += i;
+    }
+    return r;
+}
+
+int c_brk_endless(int a, int b)
+{
+    int r = 0, n = a & 255;
+    for (;;) {
+        if (n > 300) { r = n * 2; break; }
+        if ((n ^ b) == 77) { r = n * 3; break; }
+        n += (n & 7) + 1;
+    }
+    return r + 1;
+}
+
+int c_sw_default_brk(int a, int b)
+{
+    /* the way out of the loop starts inside the switch (default: break;) */
+    int q = 0, n = a & 0xffff;
+    while (1) {
+        switch (n & 7) {
+        case 1: q |= 1; n >>= 1; continue;
+        case 2: case 3: q |= 2; n >>= 2; continue;
+        case 4: q += 8; n >>= 3; if (q > (b & 31)) return q; continue;
+        default: break;
+        }
+        break;
+    }
+    return q * 100 + n;
+}
+
+int c_sw_brk_work(int a, int b)
+{
+    int q = 0, j, n = a & 0xffff;
+    for (j = 0; j < 3; j++) {
+        for (;;) {
+            switch (n & 3) {
+            case 1: q += 1; n >>= 1; continue;
+            case 2: q += 2; n >>= 1; break;
+            default: q += 5; n >>= 2; break;
+            }
+            if (n < 4) { q += j; break; }
+            if (q > 30) { q = b & 7; break; }
+        }
+        n += 13 * j;
+    }
+    return q;
+}
+
 int main(void)
 {
     return 0;
