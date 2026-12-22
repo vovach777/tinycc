@@ -27,7 +27,9 @@
  *    st.<T> [<base>], <src>
  *    <op>.<W> rD, a, b             W = 32|64 (int) or f32|f64; a, b: rN | #imm
  *    neg.<F> rD, rS                F = f32|f64: IEEE negate (a sign flip)
- *    cvt.<S>.<T> rD, rS
+ *    cvt.<S>.<T> rD, rS            float to integer out of range traps (UB)
+ *    cvtsat.<S>.<T> rD, rS         float to integer: the nearest limit, NaN is 0
+ *                                  (-fsaturating-float-cast)
  *    ret[.<T> rS]
  *    jmp @<rel>                    rel: signed 32-bit hex distance from the field to the target
  *    bnz rC, @<rel> / bz rC, @<rel>
@@ -498,7 +500,10 @@ ST_FUNC void gen_cvt_itof(int t)
 
 ST_FUNC void gen_cvt_ftoi(int t)
 {
-    py_cvt(vtop->type.t, t, RC_INT);
+    int s = gv(RC_FLOAT), d = get_reg(RC_INT);
+    py_emit("cvt%s.%s.%s r%d, r%d", tcc_state->saturating_float_cast ? "sat" : "",
+            py_ty(vtop->type.t), py_ty(t), d, s);
+    vtop->r = d;
 }
 
 ST_FUNC void gen_cvt_ftof(int t)

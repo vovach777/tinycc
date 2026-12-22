@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""float -> integer out of range (UB, C11 6.3.1.4), pymat --float-cast=trap|sat|wrap.
-trap: traps exactly where gcc's -fsanitize=float-cast-overflow reports, else gcc's value;
-sat: the nearest limit, NaN is 0; wrap: modulo 2^N, inf and NaN raise.
+"""float -> integer out of range (UB, C11 6.3.1.4).  Default: a trap, exactly where gcc's
+-fsanitize=float-cast-overflow reports; -fsaturating-float-cast: the nearest limit, NaN
+is 0.  A constant and a value at run time have the same outcome: a constant expression
+does not compile where the conversion would trap, or is folded to the same limit.
 usage: f2i_check.py <tmpdir> <cc> <py-tcc> <pymat command...>"""
 import math
 import os
@@ -20,17 +21,21 @@ for n in (7, 8, 15, 16, 31, 32, 63, 64):
 vals = sorted(vals | {-v for v in vals}) + [math.nan]
 
 
-def lit(v):
-    return ("-" if v < 0 else "") + "1e999" if math.isinf(v) else "nan()" if v != v else v.hex()
+def lit(v, const=0):
+    if v != v:
+        return "(0.0 / 0.0)" if const else "nan()"
+    return ("-" if v < 0 else "") + "1e999" if math.isinf(v) else v.hex()
 
 
 src = ["double nan(void) { double z = 0; return z / z; }"]
 for k, (c, n, s) in TYPES.items():
     src += [f"{c} d_{k}(double x) {{ return x; }}", f"{c} f_{k}(float x) {{ return x; }}",
             f"void u_{k}(double x) {{ ({c})x; }}"]       # the value is not used
-K = [(k, v) for k in TYPES for v in (300.7, -1.0, 1e10, 1e20, -1e20)]
-for i, (k, v) in enumerate(K):                           # constants: not folded away
-    src.append(f"{TYPES[k][0]} k{i}(void) {{ return ({TYPES[k][0]}){v!r}; }}")
+K = [(k, v) for k in TYPES for v in vals]
+for i, (k, v) in enumerate(K):                           # a constant in code
+    src.append(f"{TYPES[k][0]} k{i}(void) {{ return ({TYPES[k][0]}){lit(v, 1)}; }}")
+src += ["int dead(void) { if (0) return (int)1e10; return sizeof((int)1e10); }",
+        "int dead2 = 0 ? (int)1e10 : 7;"]               # never evaluated: no error
 open(f"{t}/f2i.c", "w").write("\n".join(src) + "\nint main(void) { return 0; }\n")
 
 # gcc: every conversion is a place of its own (a place reports once), the sanitizer's
@@ -54,11 +59,11 @@ for line in subprocess.run([f"{t}/f2i_ref"], capture_output=True, text=True, env
         i, r = map(int, line.split())
         ref[i], ub = "UB" if ub else r, False
 
-subprocess.run([pytcc, "-nostdlib", f"{t}/f2i.c", "-o", f"{t}/f2i.elf"], check=True)
+SAT = "-fsaturating-float-cast"
 mods = {}
-for how, flag in (("trap", "-fsanitize=float-cast-overflow"), ("sat", "--float-cast=sat"),
-                  ("wrap", "--float-cast=wrap")):
-    subprocess.run(pymat + [flag, f"{t}/f2i.elf", "-o", f"{t}/f2i_{how}.py"], check=True)
+for how, flag in (("trap", []), ("sat", [SAT])):
+    subprocess.run([pytcc, "-nostdlib", *flag, f"{t}/f2i.c", "-o", f"{t}/f2i.elf"], check=True)
+    subprocess.run(pymat + [f"{t}/f2i.elf", "-o", f"{t}/f2i_{how}.py"], check=True)
     mods[how] = {"__name__": "f2i"}
     exec(open(f"{t}/f2i_{how}.py").read(), mods[how])
 
@@ -71,16 +76,14 @@ def want(how, k, v):
     if not math.isfinite(v):
         return "UB"
     r = int(v)
-    if how == "trap" and not lo <= r <= hi:
-        return "UB"
-    r &= (1 << n) - 1
-    return r - (1 << n) if s and r >> n - 1 else r
+    return r if lo <= r <= hi else "UB"
 
 
 def call(m, fn, *a):
     try:
         return m[fn](*a)
-    except (SystemExit, OverflowError, ValueError):
+    except SystemExit as e:
+        assert "(UB, C11 6.3.1.4)" in str(e), e
         return "UB"
 
 
@@ -115,6 +118,30 @@ for i, (fn, k, v) in enumerate(calls):
         check(f"trap u_{k}({x!r}), unused", call(mods["trap"], "u_" + k, x) == "UB", ref[i] == "UB")
 for i, (k, v) in enumerate(K):
     for how in mods:
-        check(f"{how} ({k}){v!r} constant", call(mods[how], f"k{i}"), want(how, k, v))
+        check(f"{how} ({k}){v!r} constant in code", call(mods[how], f"k{i}"), want(how, k, v))
+for how in mods:
+    check(f"{how} dead", call(mods[how], "dead"), 4)
+
+# constant expressions: _Static_assert compares with the limit; a trap is a compile error
+exprs = []
+for k, v in K:
+    w = want("sat", k, v)
+    w = f"{w}ul" if w >= 0 else f"({w + 1}l - 1)"
+    exprs.append((k, v, f"_Static_assert(({TYPES[k][0]}){lit(v, 1)} == ({TYPES[k][0]}){w}, \"value\");\n"
+                        f"{TYPES[k][0]} g{len(exprs)} = ({TYPES[k][0]}){lit(v, 1)};\n"))
+
+
+def compiles(text, *flag):
+    open(f"{t}/f2i_k.c", "w").write(text)
+    p = subprocess.run([pytcc, *flag, "-c", f"{t}/f2i_k.c", "-o", f"{t}/f2i_k.o"],
+                       capture_output=True, text=True)
+    return "ok" if not p.returncode else "UB" if "(UB, C11 6.3.1.4)" in p.stderr else p.stderr
+
+
+check("sat constant expressions", compiles("".join(e for _, _, e in exprs), SAT), "ok")
+for k, v, e in exprs:
+    exp = "UB" if want("trap", k, v) == "UB" else "ok"
+    check(f"trap ({k}){v!r} in _Static_assert", compiles(e.split("\n")[0]), exp)
+    check(f"trap ({k}){v!r} in an initializer", compiles(e.split("\n")[1]), exp)
 print(f"{'FAIL' if bad else 'PASS'} f2i: {n - bad}/{n}, {ubs} of {len(calls)} conversions UB for gcc")
 sys.exit(bad != 0)

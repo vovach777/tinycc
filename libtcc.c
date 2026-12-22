@@ -1769,6 +1769,9 @@ static const FlagDef options_f[] = {
     { offsetof(TCCState, reverse_funcargs), 0, "reverse-funcargs" },
     { offsetof(TCCState, gnu89_inline), 0, "gnu89-inline" },
     { offsetof(TCCState, unwind_tables), 0, "asynchronous-unwind-tables" },
+#ifdef TCC_TARGET_PY
+    { offsetof(TCCState, saturating_float_cast), 0, "saturating-float-cast" },
+#endif
     { 0, 0, NULL }
 };
 

@@ -128,7 +128,8 @@ PY
     $PYMAT "$t/flt.elf" -o "$t/flt.py"
     PYTHONPATH="$LIBPY_ROOT" python3 "$here/flt_check.py" "$t"
 
-    # float -> integer out of range: trap (against gcc's sanitizer), saturate, wrap
+    # float -> integer out of range: trap (against gcc's sanitizer) or saturate; the same
+    # in a constant and at run time
     python3 "$here/f2i_check.py" "$t" "$CC" $PYTCC $PYMAT
 
     # stage 6: setjmp / longjmp against gcc (output and exit status), and the UB of

@@ -3737,6 +3737,15 @@ static int ftoi_fits(long double v, int t)
         return v > -1 && v < hi;
     return v < hi && (n == 63 ? v >= -hi : v > -hi - 1);
 }
+
+/* -fsaturating-float-cast: the nearest limit of t for v out of its range, NaN is 0;
+   as _f2i_sat of tools/pymat.py */
+static uint64_t fold_ftoi_sat(long double v, int t)
+{
+    int u = !!(t & VT_UNSIGNED), n = 8 * btype_size(t & VT_BTYPE) - !u;
+    uint64_t max = (((uint64_t)1 << (n - 1)) - 1) * 2 + 1;
+    return v > 0 ? max : v < 0 && !u ? ~max : 0;
+}
 #endif
 
 static void gen_cast(CType *type)
@@ -3792,16 +3801,18 @@ static void gen_cast(CType *type)
 
 #ifdef TCC_TARGET_PY
             if (sf && !df && dbt != VT_BOOL && !ftoi_fits(vtop->c.ld, dbt)) {
-                /* UB: in code pymat decides (trap, saturate, wrap); a constant
-                   expression has to be folded */
-                if (!CONST_WANTED && !(nocode_wanted & DATA_ONLY_WANTED)) {
-                    if (sbt == VT_FLOAT)
-                        vtop->c.f = (float)vtop->c.ld;
-                    else if (sbt == VT_DOUBLE)
-                        vtop->c.d = (double)vtop->c.ld;
-                    goto convert;
+                /* UB: the same outcome in a constant and at run time */
+                if (tcc_state->saturating_float_cast || NOEVAL_WANTED) {
+                    vtop->c.i = fold_ftoi_sat(vtop->c.ld, dbt);
+                    break;
                 }
-                tcc_warning("floating constant is out of range of the integer type (UB, C11 6.3.1.4)");
+                if (CONST_WANTED || (nocode_wanted & DATA_ONLY_WANTED))
+                    tcc_error("floating constant is out of range of the integer type (UB, C11 6.3.1.4)");
+                if (sbt == VT_FLOAT)
+                    vtop->c.f = (float)vtop->c.ld;
+                else if (sbt == VT_DOUBLE)
+                    vtop->c.d = (double)vtop->c.ld;
+                goto convert;   /* not folded: traps when it is executed */
             }
 #endif
             if (df) {

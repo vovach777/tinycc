@@ -82,9 +82,10 @@ def insights(g, show_all):
     body = g.f.body
     for i, ins in enumerate(body):
         line = ins.line
-        if ins.op == "cvt":
+        if ins.op in ("cvt", "cvtsat"):
             s, d = ins.ty.split(".")
-            notes[line].append(f"conversion {CTYPE.get(s, s)} → {CTYPE.get(d, d)}")
+            sat = "saturating " if ins.op == "cvtsat" else ""
+            notes[line].append(f"{sat}conversion {CTYPE.get(s, s)} → {CTYPE.get(d, d)}")
         elif ins.op == "ld" and ins.ty in NARROW:
             notes[line].append(f"load {NARROW[ins.ty]} → int (integer promotion)")
         elif ins.op == "st" and ins.ty in NARROW:

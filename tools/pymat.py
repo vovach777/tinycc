@@ -1305,7 +1305,7 @@ class FuncGen(Align):
         elif ty in FLOAT_TYPES and op in ("add", "sub", "mul", "div", "neg") or \
                 op in CMP_OPS and ty in FLOAT_TYPES:
             self.float_op(i, ins)
-        elif op == "cvt" and any(t in FLOAT_TYPES for t in ty.split(".")):
+        elif op == "cvtsat" or op == "cvt" and any(t in FLOAT_TYPES for t in ty.split(".")):
             self.float_cvt(i, ins)
         elif op in WRAP_OPS or op == "shl":
             x, y = self.operand(a[1]), self.operand(a[2])
@@ -1555,26 +1555,26 @@ class FuncGen(Align):
                 node = ast.Call(name("_f32"), [node], [])
             v = Val(node, None, x.reads)
         elif s in FLOAT_TYPES:
-            # truncation toward zero; out of range is UB (C11 6.3.1.4), --float-cast:
-            how = self.opts.float_cast
-            if how == "wrap":       # unchecked: used modulo 2^N; int() of inf, NaN raises
-                v = Val(ast.Call(name("int"), [as_type(x, s)], []), None, x.reads)
-            else:
-                n, signed = INT_TYPES[d]
-                lo, hi = (-(1 << n - 1), (1 << n - 1) - 1) if signed else (0, (1 << n) - 1)
-                fn, args = "_f2i_sat", [as_type(x, s), const(lo), const(hi)]
-                if how == "trap":   # open bounds: int and float compare exactly
-                    fn, args = "_f2i_trap", [args[0], const(lo - 1), const(hi + 1),
-                                             ast.Constant(f"{C_NAMES[d]}, {self.where(ins.line)}")]
-                self.helpers.add(fn)
-                v = Val(ast.Call(name(fn), args, []), d, x.reads)
-                if how == "trap":   # stays in its place, even when the value is not used
-                    if any(self.def_info.get(i, (0, False))):
-                        self.materialize(ins.args[0], v)
-                    else:
-                        self.regs.pop(ins.args[0], None)
-                        self.stmts.append(ast.Expr(v.node))
-                    return
+            # truncation toward zero; out of range is UB (C11 6.3.1.4): cvt traps, cvtsat
+            # takes the limit.  The choice is the compiler's: it folds constants alike
+            n, signed = INT_TYPES[d]
+            lo, hi = (-(1 << n - 1), (1 << n - 1) - 1) if signed else (0, (1 << n) - 1)
+            if ins.op == "cvtsat":
+                self.helpers.add("_f2i_sat")
+                v = Val(ast.Call(name("_f2i_sat"), [as_type(x, s), const(lo), const(hi)], []),
+                        d, x.reads)
+            else:                   # open bounds: int and float compare exactly
+                self.helpers.add("_f2i_trap")
+                where = f"{C_NAMES[d]}, {self.where(ins.line)}"
+                v = Val(ast.Call(name("_f2i_trap"), [as_type(x, s), const(lo - 1), const(hi + 1),
+                                                     ast.Constant(where)], []), d, x.reads)
+                # stays in its place, even when the value is not used
+                if any(self.def_info.get(i, (0, False))):
+                    self.materialize(ins.args[0], v)
+                else:
+                    self.regs.pop(ins.args[0], None)
+                    self.stmts.append(ast.Expr(v.node))
+                return
         else:
             xs = as_type(x, s)
             if isinstance(xs, ast.Constant):
@@ -1680,7 +1680,7 @@ def _f2i_trap(x, lo, hi, where):
     if lo < x < hi:
         return int(x)
     raise SystemExit(f"pygen: {x!r} is outside the range of {where} "
-                     f"(UB, C11 6.3.1.4; -fsanitize=float-cast-overflow)")
+                     f"(UB, C11 6.3.1.4)")
 """,
     "_f2i_sat": """
 def _f2i_sat(x, lo, hi):
@@ -1708,11 +1708,8 @@ def py_name(f):
 
 
 class Options:
-    """pymat options: -fsanitize=alignment, -Walign, --align-refuted=warn, -ffast-float,
-    --float-cast=wrap|sat|trap (trap: -fsanitize=float-cast-overflow)."""
-    def __init__(self, sanitize=False, warn_align=False, refuted_warn=False, fast_float=False,
-                 float_cast="wrap"):
-        self.float_cast = float_cast
+    """pymat options: -fsanitize=alignment, -Walign, --align-refuted=warn, -ffast-float."""
+    def __init__(self, sanitize=False, warn_align=False, refuted_warn=False, fast_float=False):
         self.sanitize, self.warn_align, self.refuted_warn = sanitize, warn_align, refuted_warn
         self.fast_float = fast_float
 
@@ -1858,12 +1855,7 @@ def main(argv):
     ap.add_argument("--libpy", default=__import__("os").environ.get("LIBPY_ROOT"),
                     help="LibPy root (default: $LIBPY_ROOT)")
     ap.add_argument("-fsanitize", dest="sanitize", default="",
-                    help="alignment: a fork traps on a misaligned address; "
-                         "float-cast-overflow: a float out of range of the integer type "
-                         "traps; undefined: both")
-    ap.add_argument("--float-cast", choices=("wrap", "sat", "trap"), default="wrap",
-                    help="float to integer out of range (UB): modulo 2^N without a check "
-                         "(default), the nearest limit (NaN is 0), or a trap")
+                    help="alignment: a fork traps on a misaligned address")
     ap.add_argument("-Walign", action="store_true",
                     help="report casts whose alignment the compiler turned into a fork or slow path")
     ap.add_argument("--align-refuted", choices=("error", "warn"), default="error")
@@ -1872,13 +1864,10 @@ def main(argv):
                          "stores and casts")
     o = ap.parse_args(argv)
     san = set(filter(None, o.sanitize.split(",")))
-    if "undefined" in san:
-        san |= {"alignment", "float-cast-overflow"}
-    if san - {"undefined", "alignment", "float-cast-overflow"}:
-        ap.error("-fsanitize: alignment, float-cast-overflow or undefined")
+    if san - {"alignment"}:
+        ap.error("-fsanitize: only alignment")
     opts = Options(sanitize="alignment" in san, warn_align=o.Walign,
-                   refuted_warn=o.align_refuted == "warn", fast_float=o.fast_float,
-                   float_cast="trap" if "float-cast-overflow" in san else o.float_cast)
+                   refuted_warn=o.align_refuted == "warn", fast_float=o.fast_float)
     try:
         src = materialize(open(o.elf, "rb").read(), o.libpy, opts)
     except PymatError as e:

@@ -791,6 +791,7 @@ struct TCCState {
     unsigned char ms_extensions; /* allow nested named struct w/o identifier behave like unnamed */
     unsigned char packed_scalar_typedef; /* packed on a non-struct typedef lowers its alignment to 1 */
     unsigned char dollars_in_identifiers;  /* allows '$' char in identifiers */
+    unsigned char saturating_float_cast; /* PY: float to integer out of range gives the limit, not a trap */
     unsigned char ms_bitfields; /* if true, emulate MS algorithm for aligning bitfields */
     unsigned char reverse_funcargs; /* if true, evaluate last function arg first */
     unsigned char gnu89_inline; /* treat 'extern inline' like 'static inline' */

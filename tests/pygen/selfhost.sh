@@ -4,8 +4,7 @@
 #  1. tcc for x86-64, compiled by py-tcc and run by CPython, writes the same objects as
 #     its native twin: hello.o, tcc.o, and (unless PYGEN_QUICK) every file of tests2,
 #     the diagnostics included.
-#  2. py-tcc in Python compiles itself: s1 == s2 (s1 is made by the native py-tcc); once
-#     more with -fsanitize=float-cast-overflow: no such UB in tcc on this way.
+#  2. py-tcc in Python compiles itself: s1 == s2 (s1 is made by the native py-tcc).
 set -e
 here=$(cd "$(dirname "$0")" && pwd)
 top=$(cd "$here/../.." && pwd)
@@ -68,7 +67,4 @@ $PYTCC -nostdlib $INC $PY "$top/tcc.c" "$t/libpy.a" -o "$t/s1.elf"
 $PYMAT "$t/s1.elf" -o "$t/s1.py"
 python3 "$t/s1.py" -nostdlib $INC $PY "$top/tcc.c" "$t/libpy.a" -o "$t/s2.elf"
 cmp "$t/s1.elf" "$t/s2.elf" || { echo "FAIL selfhost: s1 != s2"; exit 1; }
-$PYMAT -fsanitize=float-cast-overflow "$t/s1.elf" -o "$t/s1.py"
-python3 "$t/s1.py" -nostdlib $INC $PY "$top/tcc.c" "$t/libpy.a" -o "$t/s2.elf"
-cmp "$t/s1.elf" "$t/s2.elf" || { echo "FAIL selfhost with -fsanitize"; exit 1; }
 echo "PASS selfhost: s1 == s2 ($(wc -c < "$t/s1.elf") bytes)"
