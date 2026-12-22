@@ -8097,6 +8097,35 @@ static void vla_leave(struct scope *o)
       vla_restore(v->vla.locorig);
 }
 
+#ifdef TCC_TARGET_PY
+/* The value on the stack leaves the scopes inside 'o' (a return, a statement expression):
+   if it is still a place in a VLA there, take it before the array is gone */
+static void vla_keep_value(struct scope *o)
+{
+    struct scope *c = cur_scope;
+    CType type;
+    int size, align;
+
+    while (c != o && c && !c->vla.num)
+        c = c->prev;
+    if (c == o || !c || !(vtop->r & VT_LVAL) || (vtop->type.t & VT_BTYPE) == VT_VOID)
+        return;
+    if ((vtop->type.t & VT_BTYPE) != VT_STRUCT) {
+        gv(is_float(vtop->type.t) ? RC_FLOAT : RC_INT);
+        return;
+    }
+    type = vtop->type;
+    size = type_size(&type, &align);
+    loc = (loc - size) & -align;
+    py_local(loc, size);
+    vset(&type, VT_LOCAL | VT_LVAL, loc);
+    vswap();
+    vstore();
+    vpop();
+    vset(&type, VT_LOCAL | VT_LVAL, loc);
+}
+#endif
+
 /* ------------------------------------------------------------------------- */
 /* local scopes */
 
@@ -8116,6 +8145,10 @@ static void new_scope(struct scope *o)
 
 static void prev_scope(struct scope *o, int is_expr)
 {
+#ifdef TCC_TARGET_PY
+    if (is_expr)
+        vla_keep_value(o->prev);
+#endif
     vla_leave(o->prev);
 
     if (o->cl.s != o->prev->cl.s)
@@ -8299,6 +8332,10 @@ static void block(int flags)
                 tcc_warning("'return' with no value");
                 b = 0;
             }
+#ifdef TCC_TARGET_PY
+            if (b)
+                vla_keep_value(root_scope);
+#endif
             leave_scope(root_scope);
             if (b)
                 gfunc_return(&func_vt);

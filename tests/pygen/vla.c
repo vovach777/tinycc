@@ -112,6 +112,14 @@ static int sizes(int n)
                  + sizeof(char[n]) + sizeof(int[count()][3])) + calls;
 }
 
+/* values that leave the scope of their array: taken before it is gone */
+struct P { int x, y[3]; };
+static int exg(int n) { return ({ int a[n]; a[0] = n; a[0]; }) + 100 * ({ int b[n]; b[0] = n + 1; b[0]; }); }
+static struct P exh(int n) { struct P a[n]; a[1].x = n; a[1].y[2] = 7; return a[1]; }
+static double exd(int n) { double a[n]; a[n - 1] = n + .5; return a[n - 1]; }
+static int exk(int n) { int s = 0; for (int i = 0; i < 3; i++) s = s * 10 + ({ int a[n + i]; a[i] = i + 1; a[i]; }) * ({ char b[n + i]; b[i] = 2; b[i]; }); return s; }
+static struct P exe(int n) { return ({ struct P a[n]; a[1].x = n; a[1].y[2] = 8; a[1]; }); }
+
 static unsigned long wide(int n) { int (*p)[n]; return sizeof *p; }    /* not in 32 bits */
 
 static jmp_buf jb;
@@ -145,6 +153,10 @@ int main(void)
     printf("%ld ", ways(5000));
     printf("%d ", sizes(3));
     printf("%d ", sizes(8));
+    for (n = 3; n < 300; n *= 9) {
+        printf("%d %d %g ", exg(n), exh(n).x + exh(n).y[2], exd(n));
+        printf("%d %d ", exk(n), exe(n).x + exe(n).y[2]);
+    }
     printf("%lu ", wide((1 << 30) + 1));
     printf("%d\n", jumps(4));
     return 0;

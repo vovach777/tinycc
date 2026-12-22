@@ -50,6 +50,11 @@ def block(d, live, loop, outs):
         elif k == 5 and (outs or here):
             to = R.choice(outs + ([here] if here else []))
             body.append(f"if ({cond()} && ++jumps < 300) {{ {check(live)} goto {to}; }}")
+        elif k == 6 and R.random() < .5:            # the value of an array that ends here
+            e = [f"({{ int {v}[{size()}]; fill({v}, sizeof {v} / 4, ++seed); {v}[0]; }})"
+                 for v in (new("e"), new("e"))]
+            body.append(f"i = {e[0]}; s += i + 3 * {e[1]};" if R.random() < .5 else
+                        f"s ^= {e[0]}; s += (n & 1) + {e[1]};")
         elif k == 6:
             body.append(f"if ({cond()}) return s;" if R.random() < .3 else check(live))
         elif k < 9 and d:
