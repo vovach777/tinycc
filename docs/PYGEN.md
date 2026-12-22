@@ -62,6 +62,21 @@ Python: cppinsights-подобная генерация (`tools/pyinsights.py`) 
 - Нативный `astir-tcc` вызывает `pymat.py` через `python3`; в `.pyz` — в том же процессе.
 - Самоописание ELF: `.pyir` остаётся в `.o` и `.a`; в исполняемом файле и `.so` — `.pycode`.
 
+### Всё в одном файле: `tcc.pyz` (22.12)
+
+`make tcc.pyz` — `py-tcc` в Python одним архивом (около 390 КБ): компилятор, pymat, LibPy,
+заголовки (LibPy поверх `include/`) и `libpy.a`. Как в `astir-libc-py`: контейнер — zip,
+модули Python берёт из него сам, файлы C видны под `/__pyz__/` только на чтение
+(`libpy/vfs.py`), на диск ничего не пишется. Компилятор собран с
+`CONFIG_TCCDIR="/__pyz__"`, поэтому ключи `-I`, `-nostdlib`, `libpy.a` не нужны: цель PY
+по умолчанию берёт заголовки из `{B}/include` и библиотеку `{B}/libpy.a`.
+
+    python3 tcc.pyz a.c b.c -o prog.py          # .py — сразу Python; иначе ELF, как всегда
+    PYTHONPATH=tcc.pyz python3 prog.py          # LibPy — из того же архива
+
+`tools/pack_pyz.py prog.py -o prog.pyz --add data=data` так же упаковывает любую программу
+с её файлами. Нужны только Python 3.13+ и стандартная библиотека. Гейт: `pyz.sh`.
+
 ## 4. Семантика C
 
 - Модель данных LP64, `long double == double`, `MAX_ALIGN = 8`.

@@ -70,3 +70,6 @@ tests/tests2/fred.txt
 libtcc.dylib
 
 __pycache__/
+tcc.pyz
+py-tcc.elf
+py-tcc.py

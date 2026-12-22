@@ -98,9 +98,14 @@ class LibPy:
 
     def __init__(self, root):
         self.root = root
-        path = os.path.join(root, "libpy", "memops.py")
         try:
-            tree = ast.parse(open(path).read(), path)
+            if root is None:            # the libpy of this process (in a .pyz)
+                import pkgutil
+                path, src = "memops.py", pkgutil.get_data("libpy", "memops.py").decode()
+            else:
+                path = os.path.join(root, "libpy", "memops.py")
+                src = open(path).read()
+            tree = ast.parse(src, path)
         except OSError as e:
             raise PymatError(f"LibPy not found: {e}")
         self.ops = {}

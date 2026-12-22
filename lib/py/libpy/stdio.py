@@ -16,6 +16,8 @@ import os
 import struct
 import sys
 
+from . import vfs
+
 BUF_SIZE = 65536  # чтение stdin кусками и буфер в режиме capture
 BUFSIZ = 8192     # glibc: размер буфера, если st_blksize не узнать
 _IOFBF, _IOLBF, _IONBF = 0, 1, 2  # режимы setvbuf, значения glibc
@@ -562,7 +564,8 @@ class Stdio:
     def raw_read(self, fd, n):
         """read(fd): stdin takes what the stdio buffer already holds first, then the stream."""
         if fd != 0:
-            return os.read(fd, n)
+            fh = vfs.fd_stream(fd)
+            return os.read(fd, n) if fh is None else fh.read(n)
         out = bytearray()
         pb = self._files[1].pushback
         while pb and len(out) < n:
@@ -585,10 +588,12 @@ class Stdio:
         return os.read(0, n)
 
     def raw_open(self, path, flags, mode):
+        if vfs.owns(path):
+            return vfs.open_fd(path, flags)
         return os.open(path, flags, mode)
 
     def raw_close(self, fd):
-        if fd <= 2:
+        if fd <= 2 or vfs.close_fd(fd) is not None:
             return 0
         os.close(fd)
         return 0
@@ -855,7 +860,7 @@ class Stdio:
         if "b" not in m:
             m += "b"
         try:
-            fh = open(p, m)
+            fh = vfs.stream(p, m.strip("bt") != "r") if vfs.owns(p) else open(p, m)
         except OSError as exc:
             self._set_errno(exc.errno or 2)
             return 0
@@ -872,7 +877,7 @@ class Stdio:
         if fd in (0, 1, 2):
             return {0: 1, 1: 2, 2: 3}[fd]
         try:
-            fh = os.fdopen(fd, m)
+            fh = vfs.close_fd(fd) or os.fdopen(fd, m)
         except OSError as exc:
             self._set_errno(exc.errno or 9)
             return 0

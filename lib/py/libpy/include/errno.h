@@ -28,6 +28,9 @@ int *__errno_location(void);
 #ifndef EINVAL
 #define EINVAL 22
 #endif
+#ifndef EROFS
+#define EROFS 30
+#endif
 #ifndef EDOM
 #define EDOM 33
 #endif

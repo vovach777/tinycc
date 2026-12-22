@@ -292,7 +292,9 @@ extern long double strtold (const char *__nptr, char **__endptr);
 
 /* system include paths */
 #ifndef CONFIG_TCC_SYSINCLUDEPATHS
-# if defined TCC_TARGET_PE || defined _WIN32
+# if defined TCC_TARGET_PY
+#  define CONFIG_TCC_SYSINCLUDEPATHS "{B}/include" /* LibPy's, not the host's */
+# elif defined TCC_TARGET_PE || defined _WIN32
 #  define CONFIG_TCC_SYSINCLUDEPATHS \
     "{B}/include" PATHSEP "{B}/include/winapi"
 # else
@@ -303,7 +305,9 @@ extern long double strtold (const char *__nptr, char **__endptr);
 
 /* library search paths */
 #ifndef CONFIG_TCC_LIBPATHS
-# if defined TCC_TARGET_PE || defined _WIN32
+# if defined TCC_TARGET_PY
+#  define CONFIG_TCC_LIBPATHS "{B}"
+# elif defined TCC_TARGET_PE || defined _WIN32
 #  define CONFIG_TCC_LIBPATHS \
     "{B}/lib"
 # else

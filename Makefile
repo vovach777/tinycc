@@ -151,6 +151,18 @@ cross: $(LIBTCC1_CROSS) $(PROGS_CROSS)
 cross-%: %-tcc$(EXESUF) %-libtcc1.a ;
 cross-py: py-tcc$(EXESUF) ; # runtime is LibPy, no libtcc1
 
+# py-tcc in Python in one file: compiler, pymat, LibPy, headers, libpy.a (tools/pack_pyz.py)
+PYZ_DEF = -DTCC_TARGET_PY -DCONFIG_TCCDIR="\"/__pyz__\"" -DCONFIG_TCC_STATIC
+PYZ_DEF += -DCONFIG_TCC_SEMLOCK=0 -DCONFIG_TCC_BACKTRACE=0
+tcc.pyz: py-tcc$(EXESUF) tools/pack_pyz.py tools/pymat.py tools/pyalign.py tools/pycabi.py \
+		$(wildcard $(TOPSRC)/lib/py/libpy/*.py) $(wildcard $(TOPSRC)/lib/py/libpy/include/*.h)
+	python3 $(TOPSRC)/tools/pycabi.py -o py-libpy.a
+	./py-tcc$(EXESUF) -nostdlib -nostdinc -I$(TOPSRC)/lib/py/libpy/include -I$(TOPSRC)/include \
+		-I. -I$(TOPSRC) $(PYZ_DEF) $(TOPSRC)/tcc.c py-libpy.a -o py-tcc.elf
+	python3 $(TOPSRC)/tools/pymat.py py-tcc.elf -o py-tcc.py
+	python3 $(TOPSRC)/tools/pack_pyz.py py-tcc.py -o $@ --compiler --add $(TOPSRC)/include=include \
+		--add $(TOPSRC)/lib/py/libpy/include=include --add py-libpy.a=libpy.a
+
 install: ; @$(MAKE) --no-print-directory  install$(CFG)
 install-strip: ; @$(MAKE) --no-print-directory  install$(CFG) CONFIG_strip=yes
 uninstall: ; @$(MAKE) --no-print-directory uninstall$(CFG)
@@ -487,7 +499,7 @@ test-install: $(TCCDEFS_H)
 clean:
 	@rm -f tcc *-tcc tcc_p tcc_c tcc_s
 	@rm -f tags ETAGS *.o *.a *.so* *.out *.log lib*.def *.exe *.dll
-	@rm -f a.out *.dylib *_.h *.pod *.tcov
+	@rm -f a.out *.dylib *_.h *.pod *.tcov tcc.pyz py-tcc.elf py-tcc.py
 	@$(MAKE) -s -C lib $@
 	@$(MAKE) -s -C tests $@
 

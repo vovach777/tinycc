@@ -2021,7 +2021,9 @@ static void tcc_tcov_add_file(TCCState *s1, const char *filename)
 /* add libc crt1/crti objects */
 ST_FUNC void tccelf_add_crtbegin(TCCState *s1)
 {
-#if TARGETOS_OpenBSD
+#if defined TCC_TARGET_PY
+    (void)s1; /* LibPy starts the program */
+#elif TARGETOS_OpenBSD
     if (s1->output_type != TCC_OUTPUT_DLL)
         tcc_add_crt(s1, "crt0.o");
     if (s1->output_type == TCC_OUTPUT_DLL)
@@ -2089,6 +2091,11 @@ ST_FUNC void tcc_add_runtime(TCCState *s1)
 #endif
     tcc_add_pragma_libs(s1);
 
+#ifdef TCC_TARGET_PY
+    if (!s1->nostdlib)
+        tcc_add_library(s1, "py"); /* libpy.a: the C library, tools/pycabi.py */
+    return;
+#endif
     /* add libc */
     if (!s1->nostdlib) {
         int lpthread = s1->option_pthread;

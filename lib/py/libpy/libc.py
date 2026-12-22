@@ -41,6 +41,8 @@ _FLT_RE = re.compile(
 import sys
 import time as _time
 
+from . import vfs
+
 CLOCKS_PER_SEC = 1000000
 
 # struct tm (glibc, LP64): 9 int, pad, long tm_gmtoff, const char *tm_zone -- 56 bytes
@@ -67,6 +69,7 @@ class Libc:
         self._zones = {}
         self._tok = 0
         self._errno_ptr = 0
+        self._errno = 0
         self._env_cache = {}
 
     # --- small helpers -----------------------------------------------------------------
@@ -521,7 +524,10 @@ class Libc:
         n = int(n)
         if n <= 0:
             return 0
-        return self.stdio.raw_write(int(fd), self._rb(buf, n))
+        try:
+            return self.stdio.raw_write(int(fd), self._rb(buf, n))
+        except OSError as e:
+            return self._err(e)
 
     def read(self, fd, buf, n):
         n = int(n)
@@ -588,6 +594,9 @@ class Libc:
 
     def lseek(self, fd, off, whence):
         try:
+            fh = vfs.fd_stream(int(fd))
+            if fh is not None:
+                return fh.seek(int(off), int(whence))
             return os.lseek(int(fd), int(off), int(whence))
         except OSError as e:
             return self._err(e)
@@ -600,7 +609,10 @@ class Libc:
             return self._err(e)
 
     def access(self, path, mode):
-        return 0 if os.access(self._rc(path).decode("latin1"), int(mode)) else -1
+        p = self._rc(path).decode("latin1")
+        if vfs.owns(p):
+            return 0 if vfs.exists(p) and not int(mode) & os.W_OK else -1
+        return 0 if os.access(p, int(mode)) else -1
 
     def _exit(self, code):
         self._exit_noflush(int(code) & 0xFF)
@@ -621,11 +633,13 @@ class Libc:
         return buf
 
     def realpath(self, path, resolved):
+        name = self._rc(path).decode("latin1")
         try:
-            p = os.path.realpath(self._rc(path).decode("latin1"), strict=True)
+            p = os.path.normpath(name) if vfs.owns(name) and vfs.exists(name) \
+                else os.path.realpath(name, strict=True)
         except (OSError, TypeError):
             try:
-                p = os.path.realpath(self._rc(path).decode("latin1"))
+                p = os.path.realpath(name)
                 if not os.path.exists(p):
                     self._set_errno(2)
                     return 0
@@ -737,11 +751,12 @@ class Libc:
         if not self._errno_ptr:
             p = self._alloc_static(4)
             if p:
-                self._wb(p, b"\x00\x00\x00\x00")
+                self._wint(p, self._errno, 4, True)     # an error before the first look
             self._errno_ptr = p
         return self._errno_ptr
 
     def set_errno_mem(self, code):
+        self._errno = int(code)
         if self._errno_ptr:
             self._wint(self._errno_ptr, int(code), 4, True)
 
