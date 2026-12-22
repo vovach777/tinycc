@@ -38,6 +38,11 @@
  *                                  next instruction is not reached from here
  *    .goto                         the function uses goto (heavy path in pymat)
  *    .local L<off> <size>          a local object of the frame
+ *    .vla L<off>                   the slot of the address of a VLA
+ *    st.u64 [L<off>], sp           save the stack pointer (also: the address of a VLA)
+ *    ld.u64 sp, [L<off>]           give it back
+ *    vla sp, rS, #<align>          a variable length array of rS bytes on the stack
+ *    vlasize rD, rN, rE            its size: length * element size; length <= 0 traps
  *    copy rD, rS, #size            struct copy (memmove)
  *    ld/st through a register end with `, a<N>` (aligned by type) or `, u<N>`
  *    (poisoned, known alignment N)
@@ -163,11 +168,6 @@ ST_FUNC void gen_fill_nops(int bytes)
         section_realloc(cur_text_section, ind + bytes);
     memset(cur_text_section->data + ind, '\n', bytes);
     ind += bytes;
-}
-
-static void py_unimpl(const char *what, int stage)
-{
-    tcc_error("pygen: %s is not implemented yet (docs/PYGEN.md, stage %d)", what, stage);
 }
 
 /* ------------------------------------------------------------------ */
@@ -820,8 +820,49 @@ ST_FUNC void py_local(int addr, int size)
 /* ------------------------------------------------------------------ */
 /* not used by this target */
 
-ST_FUNC void gen_vla_sp_save(int addr) { (void)addr; py_unimpl("VLA", 4); }
-ST_FUNC void gen_vla_sp_restore(int addr) { (void)addr; py_unimpl("VLA", 4); }
-ST_FUNC void gen_vla_alloc(CType *type, int align) { (void)type; (void)align; py_unimpl("VLA", 4); }
+/* L<off> holds the address of a variable length array; said even where the declaration is
+   not reached, so that pymat sees a jump into its scope */
+ST_FUNC void py_vla(int addr)
+{
+    char buf[32];
+    snprintf(buf, sizeof buf, ".vla L%d", addr);
+    py_mark(buf);
+}
+
+/* Variable length arrays: the front end keeps the stack pointer in frame slots (one
+   before the first array of a scope, one per array: its address) and gives it back when
+   the scope is left */
+ST_FUNC void gen_vla_sp_save(int addr)
+{
+    py_emit("st.u64 [L%d], sp", addr);
+}
+
+ST_FUNC void gen_vla_sp_restore(int addr)
+{
+    py_emit("ld.u64 sp, [L%d]", addr);
+}
+
+ST_FUNC void gen_vla_alloc(CType *type, int align)
+{
+    int r = gv(RC_INT);
+    (void)type;
+    py_emit("vla sp, r%d, #%d", r, align);
+    vtop--;
+}
+
+/* length * element size -> size in bytes, 64 bits.  The length is > 0 (C11 6.7.6.2p5) and
+   the size fits, or it traps */
+ST_FUNC void gen_vla_size(void)
+{
+    int a, b, d;
+    gv2(RC_INT, RC_INT);
+    a = vtop[-1].r, b = vtop[0].r;
+    vtop -= 2;
+    d = get_reg(RC_INT);
+    py_emit("vlasize r%d, r%d, r%d", d, a & VT_VALMASK, b & VT_VALMASK);
+    vpushi(0);
+    vtop->type.t = VT_PTRDIFF_T;
+    vtop->r = d;
+}
 
 #endif /* !TARGET_DEFS_ONLY */

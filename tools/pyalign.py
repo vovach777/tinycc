@@ -96,6 +96,8 @@ class Align:
             return st.get(a, UNKNOWN)
         if a.startswith("#") and not a.startswith("#f:"):
             return mk(None, EXACT, int(a[1:]))
+        if a == "sp":                           # always a multiple of 16
+            return mk(None, 16, 0)
         return UNKNOWN
 
     def align_new_root(self, st, root, kind, i, n=0):

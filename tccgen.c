@@ -4127,11 +4127,38 @@ ST_FUNC int type_size(CType *type, int *a)
 
 /* push type size as known at runtime time on top of value stack. Put
    alignment at 'a' */
+/* the slot of a VLA's size in bytes */
+static CType *vla_size_type(void)
+{
+#ifdef TCC_TARGET_PY
+    static CType t;
+    t.t = VT_PTRDIFF_T;         /* in an int a large size would wrap to a small one */
+    return &t;
+#else
+    return &int_type;
+#endif
+}
+
+/* stack: length -> size of the VLA of elements of 'type' */
+static void vla_size(CType *type)
+{
+    int align;
+#ifdef TCC_TARGET_PY
+    gen_cast_s(VT_PTRDIFF_T);
+    vpush_type_size(type, &align);
+    gen_cast_s(VT_PTRDIFF_T);
+    gen_vla_size();
+#else
+    vpush_type_size(type, &align);
+    gen_op('*');
+#endif
+}
+
 static void vpush_type_size(CType *type, int *a)
 {
     if (type->t & VT_VLA) {
         type_size(&type->ref->type, a);
-        vset(&int_type, VT_LOCAL|VT_LVAL, type->ref->c);
+        vset(vla_size_type(), VT_LOCAL|VT_LVAL, type->ref->c);
     } else {
         int size = type_size(type, a);
         if (size < 0)
@@ -5950,13 +5977,12 @@ static int post_type(CType *type, AttributeDef *ad, int storage, int td)
                     tcc_error("need explicit inner array size in VLAs");
 	    }
 	    else {
-                loc -= type_size(&int_type, &align);
+                loc -= type_size(vla_size_type(), &align);
                 loc &= -align;
                 n = loc;
 
-                vpush_type_size(type, &align);
-                gen_op('*');
-                vset(&int_type, VT_LOCAL|VT_LVAL, n);
+                vla_size(type);
+                vset(vla_size_type(), VT_LOCAL|VT_LVAL, n);
                 vswap();
                 vstore();
 	    }
@@ -9554,6 +9580,9 @@ static void decl_initializer_alloc(CType *type, AttributeDef *ad, int r,
         if (has_init)
             tcc_error("variable length array cannot be initialized");
 
+#ifdef TCC_TARGET_PY
+        py_vla(addr);
+#endif
         if (!NODATA_WANTED) {
             /* save before-VLA stack pointer if needed */
             if (cur_scope->vla.num == 0) {
@@ -9604,7 +9633,7 @@ static void func_vla_arg_code(Sym *arg)
         func_vla_arg_code(arg->type.ref);
 
     if ((arg->type.t & VT_VLA) && arg->type.ref->vla_array_str) {
-	loc -= type_size(&int_type, &align);
+	loc -= type_size(vla_size_type(), &align);
 	loc &= -align;
 	arg->type.ref->c = loc;
 
@@ -9616,9 +9645,8 @@ static void func_vla_arg_code(Sym *arg)
 	gexpr();
 	end_macro();
 	next();
-	vpush_type_size(&arg->type.ref->type, &align);
-	gen_op('*');
-	vset(&int_type, VT_LOCAL|VT_LVAL, arg->type.ref->c);
+	vla_size(&arg->type.ref->type);
+	vset(vla_size_type(), VT_LOCAL|VT_LVAL, arg->type.ref->c);
 	vswap();
 	vstore();
 	vpop();

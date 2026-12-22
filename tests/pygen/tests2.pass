@@ -63,6 +63,8 @@
 75_array_in_struct_init
 76_dollars_in_identifiers
 77_push_pop_macro
+78_vla_label
+79_vla_continue
 80_flexarray
 81_types
 82_attribs_position
@@ -89,6 +91,8 @@
 111_conversion
 118_switch
 121_struct_return
+122_vla_reuse
+123_vla_bug
 129_scopes
 130_large_argument
 131_return_struct_in_reg
@@ -103,8 +107,9 @@
 150_return_qualifiers
 152_designator_chain
 153_large_struct_args
+156_typeof_unqual
 161_typedef_align
-162_vt_unaligned
 162_packed_scalar_typedef
+162_vt_unaligned
 163_packed_scalar_typedef_gcc
 164_escape_hex

@@ -160,6 +160,9 @@ for c in 4 5 6; do
 done
 echo "PASS setjmp_ub: 3 compile errors, 3 traps"
 
+# variable length arrays: scopes, UB, jumps
+python3 "$here/vla_check.py" "$t" "$CC" "$t/libpy.a" "$LIBPY" "$top/tools/pymat.py" $LCC
+
 # a noreturn function: no way on after the call; one that returns traps
 $LCC "$here/noreturn.c" "$t/libpy.a" -o "$t/nr.elf"
 $PYMAT "$t/nr.elf" -o "$t/nr.py"
@@ -174,7 +177,7 @@ rc=0; PYTHONPATH="$LIBPY" python3 "$t/nr.py" trap > /dev/null 2>"$t/nr.err" || r
 PYTCC="$PYTCC" sh "$here/selfhost.sh" "$t"
 
 # stage 5: tests2 against LibPy's C library (tools/pycabi.py) — every test of
-# tests2.pass must pass; the rest is reported with its reason (VLA, atomics, computed goto)
+# tests2.pass must pass; the rest is reported with its reason (atomics, computed goto)
 if [ -z "$PYGEN_QUICK" ]; then
     python3 "$here/tests2.py" --py-tcc "$PYTCC" \
         --gate "$here/tests2.pass" | tail -3

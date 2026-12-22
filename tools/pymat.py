@@ -161,6 +161,7 @@ class Func:
         self.sret = None
         self.frame = 0
         self.locals = []        # [(offset, size)] objects of the frame
+        self.vlas = []          # slots with the address of a variable length array
         self.vararg = False     # takes `...`: Python *_va
         self.lines = set()      # addresses of every line (a jump may land on a marker)
         self.file = None        # source position of the function (.file / .line)
@@ -205,6 +206,8 @@ def parse_ir(text_bytes, base):
         elif head == ".local":
             off, size = rest.split()
             cur.locals.append((int(off[1:]), int(size)))
+        elif head == ".vla":
+            cur.vlas.append(line.split()[1])
         elif head in MARKERS:
             cur.body.append(Insn(addr, head, "", [], line, src_line))
         else:
@@ -368,7 +371,7 @@ class FuncGen(Align):
     def dst(ins):
         if ins.op in ("st", "ret", "jmp", "bnz", "bz", "copy", "arg") or ins.op in MARKERS:
             return None
-        return ins.args[0] if ins.args else None
+        return ins.args[0] if ins.args and ins.args[0] != "sp" else None
 
     @staticmethod
     def regs_in(arg):
@@ -394,6 +397,57 @@ class FuncGen(Align):
                 out += self.regs_in(a)
         return out
 
+    def check_vla_jumps(self):
+        """A jump into the scope of a variable length array (C11 6.8.6.1p1, 6.8.4.2p2): tcc
+        accepts it.  The slot with the array's address must be filled whatever way control
+        came to a use of it.  Forward dataflow: the slots that hold a saved stack pointer,
+        in the order they were filled; leaving a scope drops the ones after its own."""
+        body = self.f.body
+        vla = {f"[{slot}]" for slot in self.f.vlas}
+        if not vla:
+            return
+
+        def step(st, k):
+            b = self.blocks[k]
+            for i in range(b.start, b.end):
+                ins = body[i]
+                if ins.op == "st" and ins.args[1] == "sp":
+                    slot = ins.args[0]
+                    st = (st[:st.index(slot)] if slot in st else st) + (slot,)
+                elif ins.op == "ld" and (ins.args[1] in vla or ins.args[0] == "sp"):
+                    slot = ins.args[1]
+                    if slot not in st:
+                        return ins
+                    # before a goto everything is given back, its label takes it again
+                    if ins.args[0] == "sp" and not (i and body[i - 1].op == ".goto"):
+                        st = st[:st.index(slot) + 1]
+            return st
+
+        entry, work = {0: ()}, [0]
+        while work:
+            k = work.pop()
+            out = step(entry[k], k)
+            if not isinstance(out, tuple):
+                continue                        # reported below
+            for t in self.blocks[k].succ:
+                if t is None:
+                    continue
+                old = entry.get(t)
+                new = out
+                if old is not None:             # what both ways have in common
+                    n = 0
+                    while n < min(len(old), len(out)) and old[n] == out[n]:
+                        n += 1
+                    new = old[:n]
+                if new != old:
+                    entry[t] = new
+                    work.append(t)
+        for k in sorted(entry):
+            bad = step(entry[k], k)
+            if not isinstance(bad, tuple):
+                raise PymatError(f"{self.where(bad.line)}: jump into the scope of a variable "
+                                 f"length array ({self.f.name}; C11 6.8.6.1p1, 6.8.4.2p2)")
+
     def operand(self, a):
         if a.startswith("r"):
             v = self.regs.pop(a, None)
@@ -408,6 +462,8 @@ class FuncGen(Align):
         if a.startswith("#"):
             n = int(a[1:])
             return Val(const(n), None, frozenset())
+        if a == "sp":                   # only stored into a slot, at once
+            return Val(name("_sp"), "u64", frozenset())
         if a.startswith("$"):
             unsupported("symbol addresses", 4)
         raise PymatError(f"{self.f.name}: bad operand {a}")
@@ -938,6 +994,10 @@ class FuncGen(Align):
         for i in sorted(self.sj_sites):
             regs.setdefault(self.f.body[i].args[0], []).append(index[self.block_of[i + 1]])
         handler = inner.handlers[0].body
+        if self.sj_vla:
+            # the arrays alive at the setjmp are still alive, or it is UB (7.13.2.1p2)
+            self.helpers.add("_vla_jump")
+            handler += ast.parse("_vs = _vla_jump(_vs, _vsj[_lj.buf])").body
         if len(regs) == 1:
             handler.append(ast.Assign([name(f"_{next(iter(regs))}", True)], name("_sjv")))
         else:
@@ -955,6 +1015,10 @@ class FuncGen(Align):
         self.call_args = {}
         st = self.sj_index[self.block_of[i + 1]]
         self.flush_reads("mem")
+        if self.sj_vla:
+            self.stmts.append(ast.Assign([name("_env", True)], env))
+            env = name("_env")
+            self.stmts += ast.parse("_vsj[_env] = _vs").body
         self.stmts.append(ast.Expr(ast.Call(ast.Attribute(name("_c"), "sj_save", ast.Load()),
                                             [env, name("_sja"), const(st), name("_sp")], [])))
         r = ins.args[0]
@@ -1112,6 +1176,7 @@ class FuncGen(Align):
         self.liveness()
         for i in sorted(self.sj_sites):
             self.check_setjmp(i)
+        self.check_vla_jumps()
         self.switches = {}
         if not heavy:
             self.find_loops()
@@ -1170,7 +1235,7 @@ class FuncGen(Align):
                             or self.overlapped(o, n)]
         self.frame_of = {}
         self.uses_memory = bool(self.mem_objects) or any(
-            ins.op in ("copy", "vastart") or (ins.op in ("ld", "st") and not
+            ins.op in ("copy", "vastart", "vla") or (ins.op in ("ld", "st") and not
                                  (ins.args[1] if ins.op == "ld" else ins.args[0]).startswith("[L"))
             or (ins.op == "addr" and ins.args[1].startswith("$")) for ins in f.body)
         self.frame_size = (f.frame + 15) & -16 if self.mem_objects else 0
@@ -1178,8 +1243,8 @@ class FuncGen(Align):
                                                for lo, hi in self.mem_objects)} \
             if self.mem_objects else loaded
         init = [ast.Assign([name(v, True)], const(0)) for v in sorted(loaded - params)]
-        if not self.frame_size and any(ins.op == "vastart" for ins in f.body):
-            self.frame_size = 16            # va_start packs below the frame: restore _sp
+        if not self.frame_size and any(ins.op in ("vastart", "vla") for ins in f.body):
+            self.frame_size = 16            # va_start, a VLA: below the frame, restore _sp
         if self.frame_size:
             pro = ast.parse(f"global _sp\n_fb = _sp\n_sp = _fb - {self.frame_size}").body
             for slot, ty in f.params:
@@ -1190,6 +1255,9 @@ class FuncGen(Align):
             init = pro + init
         elif self.sj_sites:
             init = [ast.Global(["_sp"])] + init     # a longjmp restores the stack pointer
+        self.sj_vla = bool(self.sj_sites) and any(ins.op == "vla" for ins in f.body)
+        if self.sj_vla:
+            init = init + ast.parse("_vs = ()\n_vsj = {}").body
         # alignment: facts, decisions; pass A with every fork slow measures the function
         # and its loops, then the estimator versions loops within the budget (pass B)
         self.align_analyze()
@@ -1239,6 +1307,26 @@ class FuncGen(Align):
             if a[1].startswith("#") and ty not in FLOAT_TYPES:
                 v = Val(as_type(v, ty), ty)
             self.define(i, a[0], v)
+        elif op == "ld" and a[0] == "sp":       # leave the scope of a VLA
+            base = a[1].strip("[]")
+            node = name(slot_var(base)) if not self.in_frame(base) else \
+                self.lp.use("ld.u64", [binop(name("_fb"), ast.Add(), const(int(base[1:])))])
+            self.stmts.append(ast.Assign([name("_sp", True)], node))
+            if self.sj_sites:
+                self.stmts += ast.parse("while _vs and _vs[0] < _sp:\n    _vs = _vs[1]").body
+        elif op == "vla":
+            self.helpers.add("_vla")
+            self.stmts.append(ast.Assign([name("_sp", True)], ast.Call(name("_vla"), [
+                name("_sp"), self.operand(a[1]).node, const(max(int(a[2][1:]), 16)),
+                ast.Constant(self.where(ins.line))], [])))
+            if self.sj_sites:
+                self.stmts += ast.parse("_vs = (_sp, _vs)").body
+        elif op == "vlasize":
+            self.helpers.add("_vla_size")
+            x, y = self.operand(a[1]), self.operand(a[2])
+            self.materialize(a[0], Val(ast.Call(name("_vla_size"), [
+                as_type(x, "i64"), as_type(y, "i64"), ast.Constant(self.where(ins.line))], []),
+                "i64", x.reads | y.reads))
         elif op == "ld":
             base = a[1].strip("[]")
             if base.startswith("L") and not self.in_frame(base):
@@ -1686,6 +1774,32 @@ def _f2i_trap(x, lo, hi, where):
 def _f2i_sat(x, lo, hi):
     return int(x) if lo <= x <= hi else hi if x > hi else lo if x < lo else 0
 """,
+    "_vla": """
+def _vla(sp, n, align, where):
+    p = (sp - n) & -align
+    if p < _sl:
+        raise SystemExit(f"pygen: stack overflow: a variable length array of {n} bytes at {where}")
+    return p
+""",
+    "_vla_size": """
+def _vla_size(n, size, where):
+    if n <= 0:
+        raise SystemExit(f"pygen: variable length array of {n} elements at {where} "
+                         f"(UB, C11 6.7.6.2p5)")
+    if n * size >> 63:
+        raise SystemExit(f"pygen: variable length array of {n} * {size} bytes at {where}: "
+                         f"the size does not fit")
+    return n * size
+""",
+    "_vla_jump": """
+def _vla_jump(now, then):
+    while now is not then:
+        if not now:
+            raise SystemExit("pygen: longjmp to a setjmp in the scope of a variable length "
+                             "array that has been left (UB, ISO C 7.13.2.1p2)")
+        now = now[1]
+    return then
+""",
     "_noreturn_trap": """
 def _noreturn_trap(where):
     raise SystemExit(f"pygen: a noreturn function returned to {where} (UB, C11 6.7.4p8)")
@@ -1773,6 +1887,8 @@ def analyze(elf_bytes, libpy_root=LIBPY, opts=None):
 
 def materialize(elf_bytes, libpy_root=LIBPY, opts=None):
     elf, funcs, gens, defs, prog, lp, helpers = analyze(elf_bytes, libpy_root, opts)
+    if any(f.name == "main" and f.params for f in funcs):
+        prog.need_cabi = True       # argc, argv come from the process runtime
     if prog.need_fn and prog.cabi:
         prog.need_cabi = True       # a function pointer may hold a C library function
     by_addr = {f.addr: f for f in funcs}
@@ -1807,6 +1923,7 @@ def materialize(elf_bytes, libpy_root=LIBPY, opts=None):
         for a, data in image:
             pre.append(f"M.buf[{a}:{a + len(data)}] = {bytes(data)!r}")
         pre.append(f"_sp = {top}")
+        pre.append(f"_sl = {top - STACK_SIZE}")
         mod.body += ast.parse("\n".join(pre)).body
     # helpers named by the generated code (as_type and the like add no entry themselves),
     # with the helpers they call
