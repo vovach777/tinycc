@@ -893,31 +893,46 @@ class FuncGen(Align):
         val, nz = cond
         taken, fall = self.blocks[n].succ
         yes, no = (taken, fall) if nz else (fall, taken)
-        test, yes, no, _ = self.fold(val.node, yes, no, {n}, ctx)
+        test, yes, no, _ = self.fold(val.node, yes, no, frozenset({n}), ctx, {})
         return test, yes, no
 
-    def fold(self, test, yes, no, chain, ctx):
+    def fold(self, test, yes, no, chain, ctx, memo, goal=None):
+        """goal (is_and, block) is what an outer test needs from this one: stop as soon as
+        it fits, or (a || b) && (c || d) is read as a || (b && (c || d)) and does not fold.
+        None if it never fits.  memo: a tail that did not fit is tried by every outer
+        level (2**n)."""
         while True:
+            if goal and (no if goal[0] else yes) == goal[1]:
+                return test, yes, no, chain
             for y, is_and in ((yes, True), (no, False)):
                 if not self.pure_branch(y, chain, ctx):
                     continue
-                code, ycond = self.block_code(y)
-                if code:
+                want = is_and, no if is_and else yes
+                key = y, chain, want
+                if key not in memo:
+                    code, ycond = self.block_code(y)
+                    memo[key] = None
+                    if not code:
+                        yv, ynz = ycond
+                        yt, yf = self.blocks[y].succ
+                        y_yes, y_no = (yt, yf) if ynz else (yf, yt)
+                        memo[key] = self.fold(yv.node, y_yes, y_no, chain | {y}, ctx, memo, want)
+                if memo[key] is None:
                     continue
-                yv, ynz = ycond
-                yt, yf = self.blocks[y].succ
-                y_yes, y_no = (yt, yf) if ynz else (yf, yt)
-                ytest, y_yes, y_no, sub = self.fold(yv.node, y_yes, y_no, chain | {y}, ctx)
-                if is_and and y_no == no:
-                    test, yes = ast.BoolOp(ast.And(), [test, ytest]), y_yes
-                elif not is_and and y_yes == yes:
-                    test, no = ast.BoolOp(ast.Or(), [test, ytest]), y_no
+                ytest, y_yes, y_no, chain = memo[key]
+                if is_and:
+                    test, yes = self.bool_op(ast.And, test, ytest), y_yes
                 else:
-                    continue
-                chain = sub
+                    test, no = self.bool_op(ast.Or, test, ytest), y_no
                 break
             else:
-                return test, yes, no, chain
+                return None if goal else (test, yes, no, chain)
+
+    @staticmethod
+    def bool_op(op, a, b):
+        if isinstance(a, ast.BoolOp) and isinstance(a.op, op):
+            return ast.BoolOp(op(), a.values + [b])
+        return ast.BoolOp(op(), [a, b])
 
     def pure_branch(self, y, chain, ctx):
         """Block y is a bare condition reached only from the chain."""
