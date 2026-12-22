@@ -171,6 +171,15 @@ cmp "$t/names.txt" "$t/names_ref.txt" && echo "PASS names"
 # variable length arrays: scopes, UB, jumps
 python3 "$here/vla_check.py" "$t" "$CC" "$t/libpy.a" "$LIBPY" "$top/tools/pymat.py" $LCC
 
+# random scopes of arrays on both sides of the stack limit (fixed seed) against gcc
+python3 "$here/gen_vla_fuzz.py" 1 25 "$t/vfuzz.c"
+$CC -w -O0 -fwrapv "$t/vfuzz.c" -o "$t/vfuzz_ref"
+"$t/vfuzz_ref" > "$t/vfuzz_ref.txt"
+$LCC "$t/vfuzz.c" "$t/libpy.a" -o "$t/vfuzz.elf"
+$PYMAT "$t/vfuzz.elf" -o "$t/vfuzz.py"
+PYTHONPATH="$LIBPY" python3 "$t/vfuzz.py" > "$t/vfuzz.txt"
+cmp "$t/vfuzz.txt" "$t/vfuzz_ref.txt" && echo "PASS vla fuzz"
+
 # a noreturn function: no way on after the call; one that returns traps
 $LCC "$here/noreturn.c" "$t/libpy.a" -o "$t/nr.elf"
 $PYMAT "$t/nr.elf" -o "$t/nr.py"

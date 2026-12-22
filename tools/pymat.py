@@ -435,12 +435,8 @@ class FuncGen(Align):
                 if t is None:
                     continue
                 old = entry.get(t)
-                new = out
-                if old is not None:             # what both ways have in common
-                    n = 0
-                    while n < min(len(old), len(out)) and old[n] == out[n]:
-                        n += 1
-                    new = old[:n]
+                # what is filled on every way (in the order of filling)
+                new = out if old is None else tuple(x for x in old if x in out)
                 if new != old:
                     entry[t] = new
                     work.append(t)
@@ -1257,14 +1253,24 @@ class FuncGen(Align):
         if not self.frame_size and self.dynamic:
             self.frame_size = 16
         self.pro = []
+        self.big = False
         if self.frame_size:
-            self.helpers.add("_more")
             self.prog.need_cabi = True          # the heap
-            argv = "".join(f"{a.arg}, " for a in args) + ("*_va, " if f.vararg else "")
-            self.pro = ast.parse(
-                f"global _sp\n_fb = _sp\n_sp = _fb - {self.frame_size}\n"
-                f"if _sp < _sl:\n    _sp = _fb\n"
-                f"    return _more({py_name(f)}, {self.frame_size}, ({argv}))").body
+            self.big = self.frame_size > FRAME_LIMIT
+            if self.big:
+                self.helpers.add("_big")
+                self.pro = ast.parse(
+                    f"_hb = _big({self.frame_size + 15}, {f.name!r})\n"
+                    f"_fb = _hb + {self.frame_size + 15} & -16").body
+                if self.dynamic or self.sj_sites:
+                    self.pro = ast.parse("global _sp\n_sp0 = _sp").body + self.pro
+            else:
+                self.helpers.add("_more")
+                argv = "".join(f"{a.arg}, " for a in args) + ("*_va, " if f.vararg else "")
+                self.pro = ast.parse(
+                    f"global _sp\n_fb = _sp\n_sp = _fb - {self.frame_size}\n"
+                    f"if _sp < _sl:\n    _sp = _fb\n"
+                    f"    return _more({py_name(f)}, ({argv}))").body
             pro = []
             for slot, ty in f.params:
                 if self.in_frame(slot):
@@ -1313,10 +1319,13 @@ class FuncGen(Align):
                     self.flag_of, self.flags_at = {}, {}
                     body = self.emit_body(init, heavy)
         self.reports = self.align_report(self.opts)
+        end = ast.parse("_c.free(_hb)").body if self.big else []
         if self.dynamic:
             self.helpers.add("_vla_end")
-            end = ast.parse("if _hs or _ha:\n    _vla_end(_hs, _ha)").body
-            body = ast.parse("_hs = None\n_ha = []").body + [ast.Try(body, [], [], end)]
+            end = ast.parse("if _hs or _ha:\n    _vla_end(_hs, _ha)").body + end
+            body = ast.parse("_hs = None\n_ha = []").body + body
+        if end:
+            body = [ast.Try(body, [], [], end)]
         body = self.pro + body
         return ast.FunctionDef(
             name=py_name(f), args=ast.arguments(posonlyargs=[], args=args,
@@ -1336,12 +1345,14 @@ class FuncGen(Align):
             node = name(slot_var(base)) if not self.in_frame(base) else \
                 self.lp.use("ld.u64", [binop(name("_fb"), ast.Add(), const(int(base[1:])))])
             goto = i and self.f.body[i - 1].op == ".goto"
+            self.flush_reads("mem")             # the array may be freed: read it before
             self.helpers.add("_vla_back")
             back = ast.Call(name("_vla_goto" if goto else "_vla_back"), [name("_hs"), node], [])
             self.stmts.append(ast.If(name("_hs"), [ast.Assign([name("_hs", True)], back)],
                                      [ast.Assign([name("_sp", True)], copy.deepcopy(node))]))
         elif op == "vla":
             self.helpers.add("_vla")
+            self.flush_reads("mem")             # arrays given back by a goto are freed
             self.stmts.append(ast.Assign(
                 [ast.Tuple([name("_hs", True), name("_vp", True)], ast.Store())],
                 ast.Call(name("_vla"), [
@@ -1376,7 +1387,12 @@ class FuncGen(Align):
                                          addr.reads | {"mem"}))
         elif op == "st":
             base = a[0].strip("[]")
-            self.sp_var = "_vp" if i and self.f.body[i - 1].op == "vla" else "_sp"
+            self.sp_var = "_vp"         # the address of the array just made, or
+            if a[1] == "sp" and not (i and self.f.body[i - 1].op == "vla"):
+                self.helpers.add("_vla_back")
+                self.flush_reads("mem")
+                self.stmts += ast.parse("if _hs:\n    _hs, _vp = _vla_save(_hs)\n"
+                                        "else:\n    _vp = _sp").body
             if base.startswith("L") and not self.in_frame(base):
                 var = slot_var(base)
                 self.check_slot_width(var, ty)
@@ -1482,8 +1498,10 @@ class FuncGen(Align):
                 v = Val(as_type(v, d), d, x.reads)
             self.define(i, a[0], v)
         elif op == "ret":
-            if self.frame_size:
+            if self.frame_size and not self.big:
                 self.stmts.append(ast.Assign([name("_sp", True)], name("_fb")))
+            elif self.big and self.dynamic:
+                self.stmts.append(ast.Assign([name("_sp", True)], name("_sp0")))
             if a:
                 x = self.operand(a[0])
                 self.stmts.append(ast.Return(as_type(x, ty) if ty in INT_TYPES or
@@ -1730,6 +1748,12 @@ class FuncGen(Align):
         return binop(y.node, ast.BitAnd(), const(w - 1))
 
 
+# The stack belongs to a module, so it is small: 64 frames of 256 bytes.  A frame or an
+# array over FRAME_LIMIT goes straight to the heap, small ones when the stack is full
+# (tcc: 85% of the calls have a frame up to 256 bytes, 16 frames deep is typical).
+FRAME_LIMIT = 256
+STACK_SIZE = 64 * FRAME_LIMIT
+
 HELPERS = {
     "_f32": """
 import array as _array
@@ -1806,22 +1830,28 @@ def _f2i_sat(x, lo, hi):
     return int(x) if lo <= x <= hi else hi if x > hi else lo if x < lo else 0
 """,
     "_more": """
-def _more(f, need, args):
-    # no room for the frame of f: f runs on a new piece of stack from the heap
+def _more(f, args):
+    # the stack is full: f runs on a new piece of it from the heap
     global _sp, _sl
     sp, sl = _sp, _sl
-    for n in (need + 1048576, need + 65536):
-        b = _c.malloc(n)
-        if b:
-            break
-    else:
-        raise SystemExit(f"pygen: stack overflow: no memory for a frame of {need} bytes ({f.__name__})")
-    _sp, _sl = b + n & -16, b + 15 & -16
+    b = _c.malloc(@STACK@ + 16)
+    if not b:
+        raise SystemExit(f"pygen: stack overflow: no memory ({f.__name__})")
+    _sl = b + 15 & -16
+    _sp = _sl + @STACK@
     try:
         return f(*args)
     finally:
         _sp, _sl = sp, sl
         _c.free(b)
+""".replace("@STACK@", str(STACK_SIZE)),
+    "_big": """
+def _big(n, where):
+    # a large frame
+    b = _c.malloc(n)
+    if not b:
+        raise SystemExit(f"pygen: stack overflow: no memory for a frame of {n} bytes ({where})")
+    return b
 """,
     "_alloca": """
 def _alloca(ha, n, where, heap=False):
@@ -1829,7 +1859,7 @@ def _alloca(ha, n, where, heap=False):
     # (heap: always; leaving the scope of a variable length array would free the stack)
     global _sp
     p = _sp - n & -16
-    if p >= _sl and not heap:
+    if n <= @LIMIT@ and p >= _sl and not heap:
         _sp = p
         return p
     b = _c.malloc(n + 16)
@@ -1837,7 +1867,7 @@ def _alloca(ha, n, where, heap=False):
         raise SystemExit(f"pygen: out of memory: {n} bytes on the stack at {where}")
     ha.append(b)
     return b + 15 & -16
-""",
+""".replace("@LIMIT@", str(FRAME_LIMIT)),
     "_vla": """
 def _vla(hs, n, align, where, track):
     # (hs, address).  hs: the arrays in the heap, newest first, (address, _sp, block,
@@ -1846,7 +1876,7 @@ def _vla(hs, n, align, where, track):
     if hs and hs[0] is None:
         hs = _vla_back(hs, hs[1])
     p = _sp - n & -align
-    if p >= _sl:
+    if n <= @LIMIT@ and p >= _sl:
         if track:
             hs = (p, _sp, 0, hs)
         _sp = p
@@ -1856,7 +1886,7 @@ def _vla(hs, n, align, where, track):
         raise SystemExit(f"pygen: out of memory: a variable length array of {n} bytes at {where}")
     p = b + align - 1 & -align
     return (p, _sp, b, hs), p
-""",
+""".replace("@LIMIT@", str(FRAME_LIMIT)),
     "_vla_back": """
 def _vla_level(hs, v):
     # the stack pointer when v, the address of an array or a saved _sp, was current
@@ -1876,6 +1906,12 @@ def _vla_back(hs, v):
             _c.free(hs[2])
         hs = hs[3]
     return hs
+def _vla_save(hs):
+    # the level now, for _vla_back: an array in the heap does not move _sp, its address
+    # tells it from the level before it
+    if hs[0] is None:
+        hs = _vla_back(hs, hs[1])
+    return hs, hs[0] if hs and hs[2] and hs[1] == _sp else _sp
 def _vla_goto(hs, v):
     # before a goto: the label takes back what is still in scope there, the next array or
     # the end of the function frees the rest
@@ -1980,7 +2016,6 @@ class Prog:
         return ast.Attribute(name("_c"), nm, ast.Load())
 
 
-STACK_SIZE = 1 << 20
 
 
 # what the generated code itself calls: a C function `abs` or `len` must not replace it
