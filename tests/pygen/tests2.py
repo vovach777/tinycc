@@ -28,13 +28,15 @@ SKIP = {
     "34_array_assignment", "60_errors_and_warnings", "96_nodata_wanted",
     "158_const_member_assignment", "112_backtrace", "113_btdll", "114_bound_signal",
     "115_bound_setjmp", "116_bound_setjmp2", "117_builtins", "126_bound_global",
-    "132_bound_test", "125_atomic_misc", "128_run_atexit", "104_inline", "120_alias",
+    "132_bound_test", "125_atomic_misc", "128_run_atexit",
     "106_versym", "124_atomic_counter", "144_tls", "146_tls_extern", "147_tls_shared",
     "148_linker_symbols", "159_eh_frame_dwarf", "160_r_eh_frame", "95_bitfields_ms",
     "85_asm-outside-function", "127_asm_goto", "98_al_ax_extend", "99_fastcall",
     "138_arm64_encoding", "139_arm64_errors", "140_arm64_extasm", "141_riscv_asm",
     "145_winarm64_interlocked", "108_constructor",
 }
+# a second source file (tests2/Makefile)
+MORE = {"104_inline": ["104+_inline.c"], "120_alias": ["120+_alias.c"]}
 ARGS = {"31_args": ["arg1", "arg2", "arg3", "arg4", "arg5"],
         "46_grep": ["[^* ]*[:a:d: ]+\\:\\*-/: $", os.path.join(t2, "46_grep.c")]}
 FLAGS = {"76_dollars_in_identifiers": ["-fdollars-in-identifiers"],
@@ -66,7 +68,8 @@ def run_one(name, pytcc, libpy, cabi, tmp):
     src = os.path.join(t2, name + ".c")
     exe = os.path.join(tmp, name)
     cc = [pytcc, "-nostdlib", "-nostdinc", "-I" + os.path.join(libpy, "libpy", "include"),
-          "-I" + os.path.join(top, "include")] + FLAGS.get(name, []) + [src, cabi, "-o", exe]
+          "-I" + os.path.join(top, "include")] + FLAGS.get(name, []) + [src] \
+        + [os.path.join(t2, f) for f in MORE.get(name, [])] + [cabi, "-o", exe]
     r = subprocess.run(cc, capture_output=True, text=True, cwd=tmp)
     if r.returncode:
         return "ERR compile", reason(r.stderr + r.stdout), r.stderr

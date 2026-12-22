@@ -84,12 +84,14 @@
 101_cleanup
 102_alignas
 103_implicit_memmove
+104_inline
 105_local_extern
 107_stack_safe
 109_float_struct_calling
 110_average
 111_conversion
 118_switch
+120_alias
 121_struct_return
 122_vla_reuse
 123_vla_bug

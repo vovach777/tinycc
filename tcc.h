@@ -1519,6 +1519,10 @@ ST_DATA Sym *global_label_stack;
 ST_DATA Sym *define_stack;
 ST_DATA CType int_type, func_old_type, char_pointer_type;
 ST_DATA SValue *vtop;
+#ifdef TCC_TARGET_PY
+ST_DATA SValue _vstack[1 + VSTACK_SIZE]; /* py-gen.c renames registers in it */
+#define vstack (_vstack + 1)
+#endif
 ST_DATA int rsym, anon_sym, ind, loc;
 ST_DATA char debug_modes;
 

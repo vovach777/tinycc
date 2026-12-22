@@ -4,6 +4,7 @@
 #     its native twin: hello.o, tcc.o, and (unless PYGEN_QUICK) every file of tests2,
 #     the diagnostics included.
 #  2. py-tcc in Python compiles itself: s1 == s2 (s1 is made by the native py-tcc).
+#  3. The same from separate object files and libtcc.a (ONE_SOURCE=0), every file.
 set -e
 here=$(cd "$(dirname "$0")" && pwd)
 top=$(cd "$here/../.." && pwd)
@@ -68,3 +69,21 @@ $PYMAT "$t/s1.elf" -o "$t/s1.py"
 python3 "$t/s1.py" -nostdlib $INC $PY "$top/tcc.c" "$t/libpy.a" -o "$t/s2.elf"
 cmp "$t/s1.elf" "$t/s2.elf" || { echo "FAIL selfhost: s1 != s2"; exit 1; }
 echo "PASS selfhost: s1 == s2 ($(wc -c < "$t/s1.elf") bytes)"
+
+SRC="libtcc tccpp tccgen tccdbg tccelf tccasm py-gen py-link"
+split() {   # <dir> <compiler>: tcc.o and libtcc.a into <dir>, linked
+    d=$1; shift; mkdir -p "$d"; o=
+    for f in tcc $SRC; do
+        "$@" -nostdlib $INC $PY -UONE_SOURCE -DONE_SOURCE=0 -c "$top/$f.c" -o "$d/$f.o"
+        [ $f = tcc ] || o="$o $d/$f.o"
+    done
+    "$@" -ar rcs "$d/libtcc.a" $o
+    "$@" -nostdlib $INC "$d/tcc.o" -L"$d" -ltcc "$t/libpy.a" -o "$d/tcc.elf"
+}
+split "$t/o1" $PYTCC
+$PYMAT "$t/o1/tcc.elf" -o "$t/o1.py"
+split "$t/o2" python3 "$t/o1.py"
+for f in "$t"/o1/*; do
+    cmp "$f" "$t/o2/$(basename "$f")" || { echo "FAIL selfhost from objects"; exit 1; }
+done
+echo "PASS selfhost from objects and libtcc.a: $(ls "$t/o1" | wc -l) files the same"

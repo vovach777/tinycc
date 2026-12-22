@@ -190,6 +190,23 @@ rc=0; PYTHONPATH="$LIBPY" python3 "$t/nr.py" trap > /dev/null 2>"$t/nr.err" || r
 [ "$rc" != 0 ] && grep -q "noreturn function returned to pick (UB" "$t/nr.err" \
     && echo "PASS noreturn" || { cat "$t/nr.err"; exit 1; }
 
+# object files, a library (ar), a partial link (-r); static functions of the same name
+for f in main add mul unused; do $LCC -c "$here/link/$f.c" -o "$t/lk_$f.o"; done
+$PYTCC -ar rcs "$t/liblk.a" "$t/lk_add.o" "$t/lk_mul.o" "$t/lk_unused.o"
+$LCC -r "$t/lk_add.o" "$t/lk_mul.o" -o "$t/lk_r.o"
+$CC -w "$here/link/main.c" "$here/link/add.c" "$here/link/mul.c" -o "$t/lk_ref"
+"$t/lk_ref" > "$t/lk_ref.txt"
+$LCC "$t/lk_main.o" "$t/lk_add.o" "$t/lk_mul.o" "$t/libpy.a" -o "$t/lk_objs.elf"
+$LCC "$t/lk_main.o" -L"$t" -llk "$t/libpy.a" -o "$t/lk_lib.elf"
+$LCC "$t/lk_main.o" "$t/lk_r.o" "$t/libpy.a" -o "$t/lk_part.elf"
+for k in objs lib part; do
+    $PYMAT "$t/lk_$k.elf" -o "$t/lk_$k.py"
+    PYTHONPATH="$LIBPY" python3 "$t/lk_$k.py" > "$t/lk_$k.txt"
+    cmp "$t/lk_$k.txt" "$t/lk_ref.txt" || { echo "FAIL link: $k"; exit 1; }
+done
+if grep -q never_used "$t/lk_lib.py"; then echo "FAIL link: an unused library member"; exit 1; fi
+echo "PASS link: objects, library, partial link"
+
 # stages 6, 7: tcc in Python against its native twin, byte by byte; the fixed point
 PYTCC="$PYTCC" sh "$here/selfhost.sh" "$t"
 

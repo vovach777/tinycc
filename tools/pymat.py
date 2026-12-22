@@ -178,7 +178,12 @@ def parse_ir(text_bytes, base):
     for raw in text_bytes.split(b"\n"):
         addr = base + pos
         pos += len(raw) + 1
-        line = raw.decode().strip()
+        code = raw.lstrip(b"\0")
+        if len(code) != len(raw):       # the linker aligns the .text of every object file
+            addr += len(raw) - len(code)
+            if cur or (code and not code.startswith(b".func ")):
+                raise PymatError(f"padding inside a function at 0x{addr:x}")
+        line = code.decode().strip()
         if not line:
             continue
         head, _, rest = line.partition(" ")

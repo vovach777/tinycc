@@ -46,7 +46,11 @@ static int local_scope;
 ST_DATA char debug_modes;
 
 ST_DATA SValue *vtop;
+#ifdef TCC_TARGET_PY
+ST_DATA SValue _vstack[1 + VSTACK_SIZE];
+#else
 static SValue _vstack[1 + VSTACK_SIZE];
+#endif
 #define vstack (_vstack + 1)
 
 ST_DATA int nocode_wanted; /* no code generation wanted */

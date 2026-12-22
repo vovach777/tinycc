@@ -477,7 +477,7 @@ ST_FUNC void gen_opf(int op)
 static void py_cvt(int st, int dt, int rc)
 {
     int s, d;
-    s = gv(RC_TYPE(st) & (RC_INT | RC_FLOAT) ? RC_TYPE(st) : RC_INT);
+    s = gv(is_float(st) ? RC_FLOAT : RC_INT);
     d = get_reg(rc);
     py_emit("cvt.%s.%s r%d, r%d", py_ty(st), py_ty(dt), d, s);
     vtop->r = d;
@@ -861,7 +861,7 @@ ST_FUNC void gen_vla_size(void)
     d = get_reg(RC_INT);
     py_emit("vlasize r%d, r%d, r%d", d, a & VT_VALMASK, b & VT_VALMASK);
     vpushi(0);
-    vtop->type.t = VT_PTRDIFF_T;
+    vtop->type.t = VT_LONG | VT_LLONG;
     vtop->r = d;
 }
 
