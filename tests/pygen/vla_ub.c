@@ -32,9 +32,9 @@ int main(int argc, char **argv)
     case '1': r = one(-1); break;
     case '2': r = two(-2, -3); break;
     case '3': r = par(zero, (void *)buf); break;
-    case '4': r = one((1 << 30) + 1); break;            /* 4 bytes in 32 bits */
+    case '4': r = two(2147483647, 2147483647); break;   /* 2^64 bytes */
     case '5': r = left(3); break;
-    case '6': r = one(2000000); break;
+    case '6': r = two(1 << 30, 1 << 30); break;         /* 2^62 bytes: no such memory */
     }
     printf("not stopped: %d\n", r);
     return 0;

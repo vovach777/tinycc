@@ -791,6 +791,11 @@ def setjmp(env):
     _trap("setjmp called through a pointer (UB, ISO C 7.13.1.1: setjmp is a macro)")
 
 
+@cfunc
+def alloca(n):
+    _trap("alloca called through a pointer: it is not a function (tools/pymat.py makes it)")
+
+
 _setjmp = setjmp
 sigsetjmp = setjmp
 

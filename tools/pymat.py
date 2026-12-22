@@ -463,7 +463,7 @@ class FuncGen(Align):
             n = int(a[1:])
             return Val(const(n), None, frozenset())
         if a == "sp":                   # only stored into a slot, at once
-            return Val(name("_sp"), "u64", frozenset())
+            return Val(name(self.sp_var), "u64", frozenset())
         if a.startswith("$"):
             unsupported("symbol addresses", 4)
         raise PymatError(f"{self.f.name}: bad operand {a}")
@@ -997,7 +997,7 @@ class FuncGen(Align):
         if self.sj_vla:
             # the arrays alive at the setjmp are still alive, or it is UB (7.13.2.1p2)
             self.helpers.add("_vla_jump")
-            handler += ast.parse("_vs = _vla_jump(_vs, _vsj[_lj.buf])").body
+            handler += ast.parse("_hs = _vla_jump(_hs, _vsj[_lj.buf])").body
         if len(regs) == 1:
             handler.append(ast.Assign([name(f"_{next(iter(regs))}", True)], name("_sjv")))
         else:
@@ -1018,7 +1018,10 @@ class FuncGen(Align):
         if self.sj_vla:
             self.stmts.append(ast.Assign([name("_env", True)], env))
             env = name("_env")
-            self.stmts += ast.parse("_vsj[_env] = _vs").body
+            self.helpers.add("_vla_back")
+            self.stmts += ast.parse("if _hs and _hs[0] is None:\n"
+                                    "    _hs = _vla_back(_hs, _hs[1])\n"
+                                    "_vsj[_env] = _hs").body
         self.stmts.append(ast.Expr(ast.Call(ast.Attribute(name("_c"), "sj_save", ast.Load()),
                                             [env, name("_sja"), const(st), name("_sp")], [])))
         r = ins.args[0]
@@ -1171,6 +1174,9 @@ class FuncGen(Align):
         self.sj_sites = {i for i, ins in enumerate(f.body) if ins.op == "call"
                          and ins.args[1].startswith("$")
                          and self.prog.cabi.get(int(ins.args[1][1:], 16)) in SETJMP}
+        self.alloca_sites = {i for i, ins in enumerate(f.body) if ins.op == "call"
+                             and ins.args[1].startswith("$")
+                             and self.prog.cabi.get(int(ins.args[1][1:], 16)) == "alloca"}
         heavy = any(ins.op == ".goto" for ins in f.body) or bool(self.sj_sites)
         self.build_cfg()
         self.liveness()
@@ -1235,7 +1241,7 @@ class FuncGen(Align):
                             or self.overlapped(o, n)]
         self.frame_of = {}
         self.uses_memory = bool(self.mem_objects) or any(
-            ins.op in ("copy", "vastart", "vla") or (ins.op in ("ld", "st") and not
+            ins.op in ("copy", "vastart", "vla") or bool(self.alloca_sites) or (ins.op in ("ld", "st") and not
                                  (ins.args[1] if ins.op == "ld" else ins.args[0]).startswith("[L"))
             or (ins.op == "addr" and ins.args[1].startswith("$")) for ins in f.body)
         self.frame_size = (f.frame + 15) & -16 if self.mem_objects else 0
@@ -1243,10 +1249,21 @@ class FuncGen(Align):
                                                for lo, hi in self.mem_objects)} \
             if self.mem_objects else loaded
         init = [ast.Assign([name(v, True)], const(0)) for v in sorted(loaded - params)]
-        if not self.frame_size and any(ins.op in ("vastart", "vla") for ins in f.body):
-            self.frame_size = 16            # va_start, a VLA: below the frame, restore _sp
+        # va_start, alloca, a VLA: below the frame, or in the heap when there is no room
+        self.dynamic = bool(self.alloca_sites) or \
+            any(ins.op in ("vastart", "vla") for ins in f.body)
+        if not self.frame_size and self.dynamic:
+            self.frame_size = 16
+        self.pro = []
         if self.frame_size:
-            pro = ast.parse(f"global _sp\n_fb = _sp\n_sp = _fb - {self.frame_size}").body
+            self.helpers.add("_more")
+            self.prog.need_cabi = True          # the heap
+            argv = "".join(f"{a.arg}, " for a in args) + ("*_va, " if f.vararg else "")
+            self.pro = ast.parse(
+                f"global _sp\n_fb = _sp\n_sp = _fb - {self.frame_size}\n"
+                f"if _sp < _sl:\n    _sp = _fb\n"
+                f"    return _more({py_name(f)}, {self.frame_size}, ({argv}))").body
+            pro = []
             for slot, ty in f.params:
                 if self.in_frame(slot):
                     pro.append(self.lp.use(f"st.{ty}", [binop(name("_fb"), ast.Add(),
@@ -1254,10 +1271,10 @@ class FuncGen(Align):
                                                         name(slot_var(slot))], stmt=True))
             init = pro + init
         elif self.sj_sites:
-            init = [ast.Global(["_sp"])] + init     # a longjmp restores the stack pointer
+            self.pro = [ast.Global(["_sp"])]        # a longjmp restores the stack pointer
         self.sj_vla = bool(self.sj_sites) and any(ins.op == "vla" for ins in f.body)
         if self.sj_vla:
-            init = init + ast.parse("_vs = ()\n_vsj = {}").body
+            init = init + ast.parse("_vsj = {}").body
         # alignment: facts, decisions; pass A with every fork slow measures the function
         # and its loops, then the estimator versions loops within the budget (pass B)
         self.align_analyze()
@@ -1294,6 +1311,11 @@ class FuncGen(Align):
                     self.flag_of, self.flags_at = {}, {}
                     body = self.emit_body(init, heavy)
         self.reports = self.align_report(self.opts)
+        if self.dynamic:
+            self.helpers.add("_vla_end")
+            end = ast.parse("if _hs or _ha:\n    _vla_end(_hs, _ha)").body
+            body = ast.parse("_hs = None\n_ha = []").body + [ast.Try(body, [], [], end)]
+        body = self.pro + body
         return ast.FunctionDef(
             name=py_name(f), args=ast.arguments(posonlyargs=[], args=args,
                                                  vararg=ast.arg("_va") if f.vararg else None,
@@ -1311,16 +1333,18 @@ class FuncGen(Align):
             base = a[1].strip("[]")
             node = name(slot_var(base)) if not self.in_frame(base) else \
                 self.lp.use("ld.u64", [binop(name("_fb"), ast.Add(), const(int(base[1:])))])
-            self.stmts.append(ast.Assign([name("_sp", True)], node))
-            if self.sj_sites:
-                self.stmts += ast.parse("while _vs and _vs[0] < _sp:\n    _vs = _vs[1]").body
+            goto = i and self.f.body[i - 1].op == ".goto"
+            self.helpers.add("_vla_back")
+            back = ast.Call(name("_vla_goto" if goto else "_vla_back"), [name("_hs"), node], [])
+            self.stmts.append(ast.If(name("_hs"), [ast.Assign([name("_hs", True)], back)],
+                                     [ast.Assign([name("_sp", True)], copy.deepcopy(node))]))
         elif op == "vla":
             self.helpers.add("_vla")
-            self.stmts.append(ast.Assign([name("_sp", True)], ast.Call(name("_vla"), [
-                name("_sp"), self.operand(a[1]).node, const(max(int(a[2][1:]), 16)),
-                ast.Constant(self.where(ins.line))], [])))
-            if self.sj_sites:
-                self.stmts += ast.parse("_vs = (_sp, _vs)").body
+            self.stmts.append(ast.Assign(
+                [ast.Tuple([name("_hs", True), name("_vp", True)], ast.Store())],
+                ast.Call(name("_vla"), [
+                    name("_hs"), self.operand(a[1]).node, const(max(int(a[2][1:]), 16)),
+                    ast.Constant(self.where(ins.line)), const(self.sj_vla)], [])))
         elif op == "vlasize":
             self.helpers.add("_vla_size")
             x, y = self.operand(a[1]), self.operand(a[2])
@@ -1350,6 +1374,7 @@ class FuncGen(Align):
                                          addr.reads | {"mem"}))
         elif op == "st":
             base = a[0].strip("[]")
+            self.sp_var = "_vp" if i and self.f.body[i - 1].op == "vla" else "_sp"
             if base.startswith("L") and not self.in_frame(base):
                 var = slot_var(base)
                 self.check_slot_width(var, ty)
@@ -1477,7 +1502,7 @@ class FuncGen(Align):
         elif op == "vastart":
             self.helpers.add("_va_pack")
             self.stmts.append(ast.Assign([name(f"_{a[0]}", True)],
-                                         ast.Call(name("_va_pack"), [name("_va")], [])))
+                                         ast.Call(name("_va_pack"), [name("_va"), name("_ha")], [])))
             self.var_norm[f"_{a[0]}"] = "u64"
             self.regs[a[0]] = f"_{a[0]}"
         elif op in ("jmp", "br"):
@@ -1499,6 +1524,13 @@ class FuncGen(Align):
         if i in self.sj_sites:
             return self.gen_setjmp(i, ins)
         ty, a = ins.ty, ins.args
+        if i in self.alloca_sites:
+            self.helpers.add("_alloca")
+            size, self.call_args = self.call_args.pop(0), {}
+            self.materialize(a[0], Val(ast.Call(name("_alloca"), [
+                name("_ha"), size, ast.Constant(self.where(ins.line)),
+                const(bool(self.f.vlas))], []), "u64", frozenset()))
+            return
         args = [self.call_args.pop(k) for k in sorted(self.call_args)]
         self.call_args = {}
         tgt = a[1]
@@ -1740,12 +1772,9 @@ def _sdiv(a, b):
     return -q if (a < 0) != (b < 0) else q
 """,
     "_va_pack": """
-def _va_pack(va):
-    global _sp
+def _va_pack(va, ha):
     n = sum((len(v) + 7) & -8 if isinstance(v, bytes) else 8 for v in va)
-    p = (_sp - n) & -16
-    _sp = p
-    a = p
+    a = p = _alloca(ha, n, "va_start")
     for v in va:
         if isinstance(v, float):
             _lp.st_f64(a, v)
@@ -1774,12 +1803,94 @@ def _f2i_trap(x, lo, hi, where):
 def _f2i_sat(x, lo, hi):
     return int(x) if lo <= x <= hi else hi if x > hi else lo if x < lo else 0
 """,
+    "_more": """
+def _more(f, need, args):
+    # no room for the frame of f: f runs on a new piece of stack from the heap
+    global _sp, _sl
+    sp, sl = _sp, _sl
+    for n in (need + 1048576, need + 65536):
+        b = _c.malloc(n)
+        if b:
+            break
+    else:
+        raise SystemExit(f"pygen: stack overflow: no memory for a frame of {need} bytes ({f.__name__})")
+    _sp, _sl = b + n & -16, b + 15 & -16
+    try:
+        return f(*args)
+    finally:
+        _sp, _sl = sp, sl
+        _c.free(b)
+""",
+    "_alloca": """
+def _alloca(ha, n, where, heap=False):
+    # on the stack while there is room, else in the heap until the function returns
+    # (heap: always; leaving the scope of a variable length array would free the stack)
+    global _sp
+    p = _sp - n & -16
+    if p >= _sl and not heap:
+        _sp = p
+        return p
+    b = _c.malloc(n + 16)
+    if not b:
+        raise SystemExit(f"pygen: out of memory: {n} bytes on the stack at {where}")
+    ha.append(b)
+    return b + 15 & -16
+""",
     "_vla": """
-def _vla(sp, n, align, where):
-    p = (sp - n) & -align
-    if p < _sl:
-        raise SystemExit(f"pygen: stack overflow: a variable length array of {n} bytes at {where}")
-    return p
+def _vla(hs, n, align, where, track):
+    # (hs, address).  hs: the arrays in the heap, newest first, (address, _sp, block,
+    # older); with setjmp (track) those on the stack too, block 0
+    global _sp
+    if hs and hs[0] is None:
+        hs = _vla_back(hs, hs[1])
+    p = _sp - n & -align
+    if p >= _sl:
+        if track:
+            hs = (p, _sp, 0, hs)
+        _sp = p
+        return hs, p
+    b = _c.malloc(n + align)
+    if not b:
+        raise SystemExit(f"pygen: out of memory: a variable length array of {n} bytes at {where}")
+    p = b + align - 1 & -align
+    return (p, _sp, b, hs), p
+""",
+    "_vla_back": """
+def _vla_level(hs, v):
+    # the stack pointer when v, the address of an array or a saved _sp, was current
+    while hs:
+        if hs[0] == v:
+            return hs[1] if hs[2] else v, True
+        hs = hs[3]
+    return v, False
+def _vla_back(hs, v):
+    # the scope of the arrays newer than v is left
+    global _sp
+    if hs and hs[0] is None:
+        hs = hs[3]
+    _sp, array = _vla_level(hs, v)
+    while hs and (hs[0] != v if array else hs[1] <= v):
+        if hs[2]:
+            _c.free(hs[2])
+        hs = hs[3]
+    return hs
+def _vla_goto(hs, v):
+    # before a goto: the label takes back what is still in scope there, the next array or
+    # the end of the function frees the rest
+    global _sp
+    if hs and hs[0] is None:
+        hs = hs[3]
+    _sp = _vla_level(hs, v)[0]
+    return (None, v, 0, hs)
+""",
+    "_vla_end": """
+def _vla_end(hs, ha):
+    while hs:
+        if hs[2]:
+            _c.free(hs[2])
+        hs = hs[3]
+    for b in ha:
+        _c.free(b)
 """,
     "_vla_size": """
 def _vla_size(n, size, where):
@@ -1793,11 +1904,19 @@ def _vla_size(n, size, where):
 """,
     "_vla_jump": """
 def _vla_jump(now, then):
+    # the arrays alive at the setjmp are still alive, or it is UB; the newer ones end
+    global _sp
+    sp = _sp
+    if now and now[0] is None:
+        now = _vla_back(now, now[1])
     while now is not then:
         if not now:
             raise SystemExit("pygen: longjmp to a setjmp in the scope of a variable length "
                              "array that has been left (UB, ISO C 7.13.2.1p2)")
-        now = now[1]
+        if now[2]:
+            _c.free(now[2])
+        now = now[3]
+    _sp = sp
     return then
 """,
     "_noreturn_trap": """
@@ -1814,7 +1933,8 @@ def _srem(a, b):
 
 SETJMP = ("setjmp", "_setjmp", "sigsetjmp", "__sigsetjmp")
 
-HELPER_DEPS = {"_fdiv": ["_fdiv0"], "_i2f32": ["_f32"]}
+HELPER_DEPS = {"_fdiv": ["_fdiv0"], "_i2f32": ["_f32"],
+               "_va_pack": ["_alloca"], "_vla": ["_vla_back"], "_vla_jump": ["_vla_back"]}
 
 
 def py_name(f):

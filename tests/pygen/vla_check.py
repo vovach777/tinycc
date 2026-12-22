@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""Variable length arrays: vla.c against gcc, the UB of vla_ub.c, and jumps: a jump into
+"""Variable length arrays: vla.c against gcc; stack.c: no room on the stack (frames,
+arrays, alloca, va_start), and nothing left in the heap; the UB of vla_ub.c; jumps: a jump into
 the scope of an array is an error exactly where gcc says so, the others give gcc's values.
 usage: vla_check.py <tmpdir> <cc> <libpy.a> <LibPy root> <pymat> <py-tcc + arguments...>"""
 import os
+import resource
 import subprocess
 import sys
 
@@ -33,10 +35,37 @@ got, want = run([sys.executable, f"{t}/vla.py"]), run([f"{t}/vla_ref"])
 if got.stdout != want.stdout or got.returncode:
     fail(f"vla.c: want {want.stdout!r}\n got {got.stdout!r} {got.stderr[-300:]}")
 
+r = pygen(f"{here}/stack.c", f"{t}/stack")
+if r.returncode:
+    fail(r.stderr)
+subprocess.run([cc, "-w", "-O0", f"{here}/stack.c", "-o", f"{t}/stack_ref"], check=True)
+hard = resource.getrlimit(resource.RLIMIT_STACK)[1]
+resource.setrlimit(resource.RLIMIT_STACK, (1 << 28 if hard < 0 else min(hard, 1 << 28), hard))
+LEAKS = """import runpy, sys
+import libpy.alloc as al
+live, H = set(), al.TLSFHeap
+m, f = H.malloc, H.free
+def malloc(s, n):
+    p = m(s, n)
+    live.add(p)
+    return p
+def free(s, p):
+    live.discard(p)
+    return f(s, p)
+H.malloc, H.free = malloc, free
+try:
+    runpy.run_path(sys.argv[1], run_name="__main__")
+except SystemExit as e:
+    sys.exit(e.code or len(live) and f"{len(live)} blocks left in the heap")
+"""
+got, want = run([sys.executable, "-c", LEAKS, f"{t}/stack.py"]), run([f"{t}/stack_ref"])
+if got.stdout != want.stdout or got.returncode or not want.stdout.endswith(" 0\n"):
+    fail(f"stack.c: want {want.stdout!r}\n got {got.stdout!r} {got.stderr[-300:]}")
+
 UB = ["of 0 elements", "of -1 elements", "of -3 elements", "of 0 elements",
-      "stack overflow: a variable length array of 4294967300 bytes",
+      "the size does not fit",
       "longjmp to a setjmp in the scope of a variable length array that has been left",
-      "stack overflow: a variable length array of 8000000 bytes"]
+      "out of memory: a variable length array of 4611686018427387904 bytes"]
 r = pygen(f"{here}/vla_ub.c", f"{t}/vla_ub")
 if r.returncode:
     fail(r.stderr)
@@ -79,4 +108,4 @@ for i, f in enumerate(JUMPS):
         got, want = run([sys.executable, f"{t}/vla_j.py"]), run([f"{t}/vla_j"])
         if got.stdout != want.stdout:
             fail(f"{f}\n want {want.stdout} got {got.stdout}{got.stderr[-300:]}")
-print(f"PASS vla: vla.c as gcc, {len(UB)} UB cases stop, {len(JUMPS)} jumps as gcc ({errors} errors)")
+print(f"PASS vla: vla.c, stack.c as gcc, {len(UB)} UB cases stop, {len(JUMPS)} jumps as gcc ({errors} errors)")

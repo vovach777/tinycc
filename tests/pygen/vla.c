@@ -112,6 +112,8 @@ static int sizes(int n)
                  + sizeof(char[n]) + sizeof(int[count()][3])) + calls;
 }
 
+static unsigned long wide(int n) { int (*p)[n]; return sizeof *p; }    /* not in 32 bits */
+
 static jmp_buf jb;
 static void jump(int v) { int a[v + 10]; a[v] = v; longjmp(jb, a[v]); }
 
@@ -143,6 +145,7 @@ int main(void)
     printf("%ld ", ways(5000));
     printf("%d ", sizes(3));
     printf("%d ", sizes(8));
+    printf("%lu ", wide((1 << 30) + 1));
     printf("%d\n", jumps(4));
     return 0;
 }
