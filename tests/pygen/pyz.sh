@@ -9,6 +9,7 @@ rm -rf "$1/box"; mkdir "$1/box"; cd "$1/box"
 fail() { echo "FAIL pyz: $*"; exit 1; }
 cp "$top/tcc.pyz" "$here"/link/*.c "$here/pyz_data.c" .
 Z="python3 -I tcc.pyz"
+export PYZ_CACHE_DIR="$PWD/cache"
 unset PYTHONPATH
 run() { PYTHONPATH=tcc.pyz python3 "$@"; }
 
@@ -47,6 +48,23 @@ $Z pyz_data.c -o d.py
 python3 "$top/tools/pack_pyz.py" d.py -o d.pyz --add data=data > /dev/null
 python3 -I d.pyz > d.txt
 printf '[one][two][three] t 5\n13 3 two\n0 -1\n1\nwrite 0 1\ncreate -1 1\nnone 0 1\noutside 0\n' | cmp - d.txt || fail "files"
+
+# bytecode kept by the first run: used, dropped with another program, never needed
+d() { python3 -I d.pyz | cmp - d.txt || fail "cache: $*"; }
+c=$(ls cache/d.pyz.*) || fail "no cache"
+stamp() { python3 -c 'import os, sys; print(os.stat(sys.argv[1]).st_mtime_ns)' "$c"; }
+t=$(stamp); d hit; [ "$t" = "$(stamp)" ] || fail "cache: written again"
+printf 'junk' > "$c"; d "a broken file"; [ "$(wc -c < "$c")" -gt 1000 ] || fail "cache: not repaired"
+sed 's/three/THREE/' data/text.txt > x; mv x data/text.txt
+{ echo 'print("other", flush=True)'; cat d.py; } > d2.py
+python3 "$top/tools/pack_pyz.py" d2.py -o d.pyz --add data=data --xz > /dev/null
+python3 -I d.pyz | head -2 | tr '\n' ' ' | grep -q '^other \[one\]\[two\]\[THREE\]' || fail "cache: another program"
+echo 'def f(): return 1 // 0
+f()' > t.py
+python3 "$top/tools/pack_pyz.py" t.py -o t.pyz > /dev/null
+for i in 1 2; do python3 -I t.pyz 2>&1 | grep -q 'def f(): return 1 // 0' || fail "traceback $i"; done
+rm -rf cache; PYZ_NO_CACHE=1 python3 -I d.pyz > /dev/null; [ ! -e cache ] || fail "PYZ_NO_CACHE"
+PYZ_CACHE_DIR=/dev/null/x python3 -I d.pyz > /dev/null || fail "cache: nowhere to write"
 
 # the compiler itself
 I="-I$top/lib/py/libpy/include -I$top/include"
