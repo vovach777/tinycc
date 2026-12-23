@@ -18,6 +18,7 @@ import builtins
 import copy
 import keyword
 import os
+import re
 import struct
 import sys
 
@@ -2132,8 +2133,9 @@ def py_name(f):
 class Options:
     """pymat options: -fsanitize=alignment, -Walign, --align-refuted=warn, -ffast-float."""
     def __init__(self, sanitize=False, warn_align=False, refuted_warn=False, fast_float=False,
-                 optimize=True):
+                 optimize=True, whole=True):
         self.optimize = optimize
+        self.whole = whole              # nobody outside calls its functions
         self.sanitize, self.warn_align, self.refuted_warn = sanitize, warn_align, refuted_warn
         self.fast_float = fast_float
 
@@ -2196,9 +2198,76 @@ def analyze(elf_bytes, libpy_root=LIBPY, opts=None):
     prog = Prog(elf, funcs)
     gens = [FuncGen(f, helpers, lp, prog, opts) for f in funcs]
     defs = [g.gen() for g in gens]
-    if opts is None or opts.optimize:
-        defs = [pyopt.optimize(d, g.slot_norm | {"_fb": "u64"}) for d, g in zip(defs, gens)]
     return elf, funcs, gens, defs, prog, lp, helpers
+
+
+def optimize(elf, elf_bytes, funcs, gens, defs, entry):
+    """pyopt over the program: (funcs, defs) without functions nothing leads to."""
+    by_addr = {f.addr: f for f in funcs}
+    sections = [(s["addr"], s["flags"], elf_bytes[s["off"]:s["off"] + s["size"]])
+                for s in elf["sections"] if s["flags"] & 0x2 and not s["flags"] & SHF_EXECINSTR
+                and s["addr"] and s["type"] == 1 and s["size"]]
+    calls, taken = {}, {}                   # function -> addresses it calls, it mentions
+    results = {}
+    for f in funcs:
+        c, t, rets = calls.setdefault(f.addr, []), taken.setdefault(f.addr, set()), set()
+        for ins in f.body:
+            direct = ins.op == "call" and ins.args[1].startswith("$")
+            if direct:
+                c.append(int(ins.args[1][1:], 16))
+            for k, a in enumerate(ins.args):
+                if not (direct and k == 1):
+                    for x in re.findall(r"\$([0-9a-fA-F]+)|#(\d+)", a):
+                        t.add(int(x[0], 16) if x[0] else int(x[1]))
+            if ins.op == "ret" and ins.args:
+                rets.add(ins.ty)
+        if len(rets) == 1:
+            results[f.pyname] = rets.pop()
+    # an address in the data at any offset, in the code as any number: a pointer
+    pointed = {v for a, fl, d in sections for k in range(8)
+               for v in memoryview(d)[k:k + (len(d) - k) // 8 * 8].cast("Q") if v in by_addr}
+    alive = set(by_addr)
+    if entry is not None:
+        alive, todo = set(), [entry.addr, *pointed]
+        while todo:
+            a = todo.pop()
+            if a in by_addr and a not in alive:
+                alive.add(a)
+                todo += calls[a]
+                todo += taken[a]
+    for a in alive:
+        pointed |= {x for x in taken[a] if x in by_addr}
+    if entry is not None:
+        pointed.add(entry.addr)
+    prog = pyopt.Program([(a, d) for a, fl, d in sections if not fl & 1], results)
+    # callers first: then the arguments of a function are known at every call of it
+    callers = {}
+    for a in alive:
+        for b in calls[a]:
+            callers.setdefault(b, set()).add(a)
+    order, seen = [], set()
+    for root in [entry.addr] if entry is not None else []:
+        stack = [(root, iter(calls[root]))]
+        seen.add(root)
+        while stack:
+            a, it = stack[-1]
+            b = next((b for b in it if b in by_addr and b not in seen), None)
+            if b is None:
+                order.append(stack.pop()[0])
+            else:
+                seen.add(b)
+                stack.append((b, iter(calls[b])))
+    order.reverse()
+    order = [a for a in alive if a not in seen] + order
+    gen = {g.f.addr: (g, d) for g, d in zip(gens, defs)}
+    done = set()
+    for a in order:
+        g, d = gen[a]
+        known = entry is not None and a not in pointed and callers.get(a, set()) <= done
+        types = g.slot_norm | {"_fb": "u64"}
+        if pyopt.optimize(d, types, prog, prog.args.get(by_addr[a].pyname) if known else None):
+            done.add(a)
+    return [f for f in funcs if f.addr in alive], [gen[f.addr][1] for f in funcs if f.addr in alive]
 
 
 def materialize(elf_bytes, libpy_root=LIBPY, opts=None):
@@ -2215,6 +2284,10 @@ def materialize(elf_bytes, libpy_root=LIBPY, opts=None):
             errors += kind == "error"
     if errors:
         raise PymatError(f"{errors} refuted alignment claim(s) (--align-refuted=warn to go on)")
+    entry = by_addr.get(elf["entry"])
+    if opts is None or opts.optimize:
+        whole = entry is not None and (opts is None or opts.whole)
+        funcs, defs = optimize(elf, elf_bytes, funcs, gens, defs, entry if whole else None)
     mod = ast.Module(body=[], type_ignores=[])
     if prog.need_cabi or any(g.uses_memory for g in gens):
         # the memory image: allocated data sections at their addresses, a stack above
@@ -2262,7 +2335,6 @@ def materialize(elf_bytes, libpy_root=LIBPY, opts=None):
         mod.body += ast.parse("_FN = {" + ", ".join(items) + "}").body
         if prog.need_cabi:
             mod.body += ast.parse("_c.FN.update(_FN)\n_FN = _c.FN").body
-    entry = by_addr.get(elf["entry"])
     if entry is not None and prog.need_cabi:
         mod.body += ast.parse(
             "if __name__ == '__main__':\n"
@@ -2295,13 +2367,16 @@ def main(argv):
                          "stores and casts")
     ap.add_argument("-O", dest="level", type=int, choices=(0, 1), default=1,
                     help="0: the translation as it is; 1: optimized by pyopt (default)")
+    ap.add_argument("-fno-whole-program", dest="whole", action="store_false",
+                    help="the functions of the module are called from outside: keep them all, "
+                         "assume nothing about their arguments")
     o = ap.parse_args(argv)
     san = set(filter(None, o.sanitize.split(",")))
     if san - {"alignment"}:
         ap.error("-fsanitize: only alignment")
     opts = Options(sanitize="alignment" in san, warn_align=o.Walign,
                    refuted_warn=o.align_refuted == "warn", fast_float=o.fast_float,
-                   optimize=o.level > 0)
+                   optimize=o.level > 0, whole=o.whole)
     try:
         src = materialize(open(o.elf, "rb").read(), o.libpy, opts)
     except PymatError as e:

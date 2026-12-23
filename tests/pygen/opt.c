@@ -65,6 +65,63 @@ static int post(int *a, int i) { int r = a[i++]; r += a[i++] * 10; a[i--] = r; r
 static double fl(double x, float y) { double z = x * y; float w = x * y; z += x * y; return z - w + (0 - x) + (x + 1.5) + (x + 1.5 + 2.5); }
 struct s { int a; short b; unsigned char c[6]; struct s *n; };
 static int fields(struct s *p, struct s *q) { p->a = 5; q->a = 6; p->b = -3; q->c[0] = p->b; p->n = q; p->n->b = 9; return p->a * 1000 + p->b * 100 + q->c[0] + p->n->a + (p->n == q) * 7; }
+/* loops that become `for ... in range`, and those that must not */
+static int L;
+static int count(int a, int n, const int *t)
+{
+    int i, j, k, r = 0;
+    for (i = a; i < n; i++) r += i; put(i);
+    for (i = a; i <= n; i++) r += i; put(i);
+    for (i = n; i > a; i--) r ^= i; put(i);
+    for (i = n; i >= a; i -= 2) r ^= i; put(i);
+    for (i = a; i < n; i += 3) { if (t[i & 7] < 0) continue; r += t[i & 7]; } put(i);
+    for (i = a; i < n; i++) { if (t[i & 7] == 9) break; r -= i; } put(i);
+    for (i = a; i < n; i++) { r += i; if (r & 4) i++; } put(i);
+    for (i = a; i < n; i++) { r += n; if (r & 1) n--; } put(i); put(n);
+    for (i = a, j = n; i < j; i++, j--) r += i * j; put(i); put(j);
+    for (i = a; i < n; i++) { for (j = 0; j < i; j++) { if (j == 5) break; r += j; } r += j; } put(i);
+    for (i = a; i < n; i++) { if (i == 11) return r; L += i; } put(i);
+    for (i = 0; i < L; i++) { r += i; if (i > 3) L = 2; } put(i); L = 9;
+    for (i = 0; i < L; i++) r += i * 2; put(i);
+    for (i = a, k = 0; i < n; i++) { if (i & 1) { k += i; } else { k -= 1; if (k > 50) continue; } r += k; } put(i); put(k);
+    i = a; while (i < n) { i++; if (i & 2) continue; r += i; } put(i);
+    return r;
+}
+/* counting down from a constant: the variable does not stay above it (ffmpeg, pred8x8_plane) */
+static int down(int n, const int *t)
+{
+    int i, r = 0; short k; long l;
+    for (i = 8; i > 0; --i) r += t[i & 7] * i; put(i);
+    for (i = 5; i >= 0; i--) r = r * 3 + i; put(i); put((unsigned)i);
+    for (i = 7; i; i--) r ^= i << i; put(i);
+    for (k = 3; k > -4; k--) r += k * n; put(k);
+    for (l = 2; l > -3; l -= 1) r += t[l & 7]; put(l); put((unsigned)l);
+    for (i = 6, k = 0; i > 0; i--) { r += i; if (r & 1) i++, r += 4; if (++k > 30) break; } put(i);
+    i = 4; do { r += i; } while (--i > n); put(i); put((unsigned)i >> 1);
+    return r;
+}
+static int jump(int a, int n) { int i, j, r = 0; for (i = a; i < n; i++) { for (j = 0; j < i; j++) { if (j == 5) goto next; r += j; } r++; next:; } return r * 3 + i; }
+/* values that do not change in a loop are computed before it, if it is safe */
+static long invariant(const int *p, int a, int b, int n, unsigned s, const int *null)
+{
+    long r = 0; int i, j;
+    for (i = 0; i < n; i++) {
+        r += p[(a + b) & 7] * (long)(a * b) + ((a + b) << (s & 31) >> 3);
+        for (j = 0; j < 3; j++) r += (a ^ b) + i * (a - b) + p[(i * a + j) & 7];
+        if (i == 2) a += 5;
+        if (null) r += null[a & 7];
+        if (b) r += 1000 / b; else r -= a;
+    }
+    return r;
+}
+static int seven(int x, int k, int m) { if (k == 7) x += m; else x -= k; return x * k + (m > 2 ? m : -m); }
+static int sixteen(short x, unsigned char n) { int i, r = 0; for (i = 0; i < n; i++) r += (short)(x * i) + (n == 16); return r; }
+static int rec(int n, int k) { return n <= 0 ? k : rec(n - 1, k + n) + 1; }
+static int byptr(int x, int k) { return x * k; }
+static const short TAB[8] = {-1, 2, -300, 32767, -32768, 5, 0, 7}; static const float FT[3] = {.5f, 1e30f, -0.f};
+static const struct { const short *p; int n; } TT[2] = {{TAB + 2, 3}, {TAB, 8}};
+static int VAR[4] = {1, 2, 3, 4};
+static int tables(int i) { VAR[1]++; return TAB[3] + TAB[4] + TT[0].p[i & 3] * TT[1].n + VAR[1] + (FT[1] > 1e29f) + (1 / FT[2] < 0); }
 int main(void)
 {
     static const int V[] = {0, 1, -1, 2, 7, 63, 64, 99, 100, 127, 128, 255, 256, 32767, 32768, 65535, INT_MAX, INT_MIN, INT_MAX - 1, -128, -32769};
@@ -79,6 +136,13 @@ int main(void)
     printf("%08x\n", h);
     for (i = 0; i < 40; i++) put(loops(i, UINT_MAX - i, t));
     for (i = 0; i < 5; i++) put(post(t, i));
+    printf("%08x\n", h);
+    for (a = -3; a < 14; a++) for (b = -2; b < 15; b += 3) put(count(a, b, t)), put(L), put(jump(a, b)), put(down(b, t));
+    printf("%08x\n", h);
+    for (i = 0; i < 21; i++) for (b = -1; b < 6; b++) put(invariant(t, V[i] % 40000, V[(i * 5 + 1) % 21] % 40000, b, V[i], b & 1 ? 0 : t));
+    printf("%08x\n", h);
+    int (*volatile fp)(int, int) = byptr;
+    for (i = 0; i < 6; i++) { put(seven(i, 7, i)); put(seven(i * 9, 7, 3)); put(sixteen(i * 7001, 16)); put(rec(i, 3)); put(fp(i, 4)); put(byptr(i, 3)); put(tables(i)); }
     printf("%08x\n", h);
     for (i = 0; i < 9; i++) printf("%.17g ", fl(V[i] / 3.0, i * .1f));
     struct s p = {0}, q = {0}; printf("%d %d %d\n", fields(&p, &q), fields(&p, &p), fields(&q, &p));

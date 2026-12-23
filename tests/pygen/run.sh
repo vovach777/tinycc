@@ -5,6 +5,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 top=$(cd "$here/../.." && pwd)
 PYTCC=${1:-$top/py-tcc}
 PYMAT="python3 $top/tools/pymat.py"
+PYMOD="$PYMAT -fno-whole-program"      # for modules whose functions a test calls itself
 CC=${CC:-gcc}
 LIBPY="$top/lib/py"
 t=$(mktemp -d); trap 'rm -rf "$t"' EXIT
@@ -18,7 +19,7 @@ echo "PASS return42"
 
 # stage 1: straight-line integer arithmetic against gcc -fwrapv
 $PYTCC -nostdlib "$here/arith1.c" -o "$t/a1"
-$PYMAT "$t/a1" -o "$t/arith1.py"
+$PYMOD "$t/a1" -o "$t/arith1.py"
 $CC -O1 -fwrapv -I"$here" "$here/arith1_ref.c" -o "$t/ref"
 "$t/ref" > "$t/ref.txt"
 python3 - "$t" <<'PY'
@@ -40,7 +41,7 @@ python3 "$here/gen_alu2.py" "$t"
 $CC -w -O0 -fwrapv -I"$t" "$t/alu2_ref.c" -o "$t/alu2_ref"
 "$t/alu2_ref" > "$t/ref.txt"
 $PYTCC -nostdlib "$t/alu2.c" -o "$t/alu2.elf"
-$PYMAT "$t/alu2.elf" -o "$t/alu2.py"
+$PYMOD "$t/alu2.elf" -o "$t/alu2.py"
 python3 "$here/alu2_check.py" "$t"
 
 # stage 3: control flow (if/loops/switch/&&/||/?:/break/continue, goto via the
@@ -49,7 +50,7 @@ python3 "$here/gen_grid_ref.py" ctl "$t/ctl_ref.c"
 $CC -w -O0 -fwrapv -I"$here" "$t/ctl_ref.c" -o "$t/ctl_ref"
 "$t/ctl_ref" > "$t/ctl_ref.txt"
 $PYTCC -nostdlib "$here/ctl.c" -o "$t/ctl.elf"
-$PYMAT "$t/ctl.elf" -o "$t/ctl.py"
+$PYMOD "$t/ctl.elf" -o "$t/ctl.py"
 python3 "$here/grid_check.py" "$t/ctl.py" "$t/ctl_ref.txt"
 
 # stage 3: random nested loops and switches (fixed seed) against gcc
@@ -58,8 +59,14 @@ python3 "$here/gen_grid_ref.py" "$t/fuzz" "$t/fuzz_ref.c"
 $CC -w -O0 -fwrapv -I"$t" "$t/fuzz_ref.c" -o "$t/fuzz_ref"
 "$t/fuzz_ref" > "$t/fuzz_ref.txt"
 $PYTCC -nostdlib "$t/fuzz.c" -o "$t/fuzz.elf"
-$PYMAT "$t/fuzz.elf" -o "$t/fuzz.py"
+$PYMOD "$t/fuzz.elf" -o "$t/fuzz.py"
 python3 "$here/grid_check.py" "$t/fuzz.py" "$t/fuzz_ref.txt"
+python3 "$top/tools/pycabi.py" -o "$t/libpy.a"
+# the same as a whole program that prints the table itself: arguments known at every call
+$PYTCC -w -nostdlib -nostdinc -I"$LIBPY/libpy/include" -I"$top/include" -I"$t" "$t/fuzz_ref.c" \
+    "$t/libpy.a" -o "$t/fuzz_w.elf"
+$PYMAT "$t/fuzz_w.elf" -o "$t/fuzz_w.py"
+PYTHONPATH="$LIBPY" python3 "$t/fuzz_w.py" | cmp - "$t/fuzz_ref.txt" && echo "PASS fuzz, whole program"
 
 # stage 4: memory (frame objects, arrays, structs, unions, bitfields, packed,
 # globals, pointers) through LibPy's intrinsics
@@ -69,7 +76,7 @@ python3 "$here/gen_grid_ref.py" mem "$t/mem_ref.c"
 $CC -w -O0 -fwrapv -I"$here" "$t/mem_ref.c" -o "$t/mem_ref"
 "$t/mem_ref" > "$t/mem_ref.txt"
 $PYTCC -nostdlib "$here/mem.c" -o "$t/mem.elf"
-$PYMAT "$t/mem.elf" -o "$t/mem.py"
+$PYMOD "$t/mem.elf" -o "$t/mem.py"
 PYTHONPATH="$LIBPY" python3 "$here/grid_check.py" "$t/mem.py" "$t/mem_ref.txt"
 
 # stage 5: calls (recursion, every parameter/result width, structures by
@@ -78,7 +85,7 @@ python3 "$here/gen_grid_ref.py" call "$t/call_ref.c"
 $CC -w -O0 -fwrapv -I"$here" "$t/call_ref.c" -o "$t/call_ref"
 "$t/call_ref" > "$t/call_ref.txt"
 $PYTCC -nostdlib "$here/call.c" -o "$t/call.elf"
-$PYMAT "$t/call.elf" -o "$t/call.py"
+$PYMOD "$t/call.elf" -o "$t/call.py"
 PYTHONPATH="$LIBPY" python3 "$here/grid_check.py" "$t/call.py" "$t/call_ref.txt"
 
 # alignment (docs/PYGEN.md, 21.12): forks (flag, versioned loops), slow where the
@@ -88,7 +95,7 @@ python3 "$here/gen_grid_ref.py" align "$t/align_ref.c"
 $CC -w -O0 -fwrapv -I"$here" "$t/align_ref.c" -o "$t/align_ref"
 "$t/align_ref" > "$t/align_ref.txt"
 $PYTCC -nostdlib "$here/align.c" -o "$t/align.elf"
-$PYMAT "$t/align.elf" -o "$t/align.py"
+$PYMOD "$t/align.elf" -o "$t/align.py"
 grep -q '_ok' "$t/align.py" || { echo "FAIL align: no fork in the code"; exit 1; }
 PYTHONPATH="$LIBPY" python3 "$here/grid_check.py" "$t/align.py" "$t/align_ref.txt"
 python3 - "$top/tools" "$t/align.elf" "$t/align_slow.py" "$LIBPY" <<'PY'
@@ -96,7 +103,7 @@ import sys
 sys.path.insert(0, sys.argv[1])
 import pyalign, pymat
 pyalign.BUDGET = 0.0
-src = pymat.materialize(open(sys.argv[2], "rb").read(), sys.argv[4])
+src = pymat.materialize(open(sys.argv[2], "rb").read(), sys.argv[4], pymat.Options(whole=False))
 assert "if _ok" not in src, "avalanche: a loop is still versioned"
 open(sys.argv[3], "w").write(src)
 PY
@@ -127,16 +134,15 @@ python3 "$here/gen_flt.py" "$t"
 $CC -w -O0 -I"$t" "$t/flt_ref.c" -o "$t/flt_ref"
 "$t/flt_ref" > "$t/flt_ref.txt"
 $PYTCC -nostdlib "$t/flt.c" -o "$t/flt.elf"
-$PYMAT "$t/flt.elf" -o "$t/flt.py"
+$PYMOD "$t/flt.elf" -o "$t/flt.py"
 PYTHONPATH="$LIBPY" python3 "$here/flt_check.py" "$t"
 
 # float -> integer out of range: trap (against gcc's sanitizer) or saturate; the same
 # in a constant and at run time
-python3 "$here/f2i_check.py" "$t" "$CC" $PYTCC $PYMAT
+python3 "$here/f2i_check.py" "$t" "$CC" $PYTCC $PYMOD
 
 # stage 6: setjmp / longjmp against gcc (output and exit status), and the UB of
 # ISO C 7.13 that pygen stops: a compile error or a trap
-python3 "$top/tools/pycabi.py" -o "$t/libpy.a"
 LCC="$PYTCC -nostdlib -nostdinc -I$LIBPY/libpy/include -I$top/include"
 $CC -w -O0 "$here/sj.c" -o "$t/sj_ref"
 rc=0; "$t/sj_ref" > "$t/sj_ref.txt" || rc=$?

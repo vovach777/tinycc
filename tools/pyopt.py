@@ -16,8 +16,11 @@ offsets, or both have constant addresses.
 Python ints are exact: nothing here relies on overflow being undefined, a conversion goes
 only when the range proves it."""
 import ast
+import bisect
 import copy
+import math
 import re
+import struct
 import sys
 
 INF = None                      # an unknown range
@@ -27,6 +30,10 @@ VIEWS = {"buf": ("u8", 0), "i8": ("i8", 0), "i16": ("i16", 1), "u16": ("u16", 1)
          "f32": ("f32", 2), "f64": ("f64", 3)}
 SIZE = {"i8": 1, "u8": 1, "i16": 2, "u16": 2, "i32": 4, "u32": 4, "i64": 8, "u64": 8,
         "f32": 4, "f64": 8}
+FORMAT = {"i8": "b", "u8": "B", "i16": "h", "u16": "H", "i32": "i", "u32": "I", "i64": "q",
+          "u64": "Q", "f32": "f", "f64": "d"}
+OPS = {k.__name__: k for k in (ast.Add, ast.Sub, ast.Mult, ast.BitAnd, ast.BitOr, ast.BitXor,
+                               ast.LShift, ast.RShift)}
 # helpers of pymat without side effects (a trap repeats itself)
 PURE = {"_f32", "_i2f32", "_fdiv", "_fbits", "_sdiv", "_srem"}
 UNPACK = re.compile(r"(un)?pack_(b?)([iuf]\d+)$")
@@ -137,13 +144,53 @@ def op_range(op, a, b):
         p = [x >> y for x in a for y in b]
         return min(p), max(p)
     if isinstance(op, (ast.BitAnd, ast.BitOr, ast.BitXor)):
-        n = max(abs(x).bit_length() for x in a + b)
+        n = max((x if x >= 0 else ~x).bit_length() for x in a + b)
         return (0 if a[0] >= 0 and b[0] >= 0 else -(1 << n)), (1 << n) - 1
     if isinstance(op, ast.Mod) and b[0] > 0:
         return 0, b[1] - 1
     if isinstance(op, ast.FloorDiv) and b[0] > 0 and a[0] >= 0:
         return 0, a[1] // b[0]
     return INF
+
+
+class Program:
+    """What is known about the whole program: read-only data, types of results, and the
+    ranges of arguments seen at every call of a function whose callers are all optimized."""
+
+    def __init__(self, sections=(), results=None):
+        self.ro = sorted(sections)          # (address, bytes)
+        self.results = results or {}        # function -> C type
+        self.args = {}                      # function -> [range of each argument]
+
+    def read(self, ty, a):
+        """The value of a cell in read-only data, or None."""
+        k = bisect.bisect_right(self.ro, a, key=lambda s: s[0]) - 1
+        if k < 0 or a + SIZE[ty] > self.ro[k][0] + len(self.ro[k][1]):
+            return None
+        v = struct.unpack_from("<" + FORMAT[ty], self.ro[k][1], a - self.ro[k][0])[0]
+        return v if type(v) is int or math.isfinite(v) else None
+
+    def unseen(self, nodes):
+        """Calls in something the walk does not enter: nothing is known of their arguments."""
+        for n in nodes:
+            for x in ast.walk(n):
+                if isinstance(x, ast.Call) and isinstance(x.func, ast.Name):
+                    self.args[x.func.id] = []
+
+    def called(self, f, ranges):
+        old = self.args.get(f)
+        self.args[f] = ranges if old is None else \
+            [hull(x, y) for x, y in zip(old, ranges)] if len(old) == len(ranges) else \
+            [INF] * len(old)
+
+
+class Loop:
+    """A loop being walked: the state before it, and what is computed there for it."""
+
+    def __init__(self, pre, depth):
+        self.pre, self.depth = pre, depth
+        self.hoist = {}                     # value number -> [id, variable]
+        self.stmts = []
 
 
 class State:
@@ -284,8 +331,12 @@ class Numbering:
     """One walk over a function.  mode 0: simplify; 1: also count the uses of values that
     are already there; 2: bind and use temporaries."""
 
-    def __init__(self, types, volatile, mode, plan, first_tmp=0):
+    def __init__(self, types, volatile, mode, plan, first_tmp=0, prog=None):
         self.types, self.volatile = types, volatile
+        self.prog = prog or Program()
+        self.inside = []        # the loops around this point, outermost first
+        self.depth = 0          # conditions around this point
+        self.hoists = 0
         self.mode, self.plan = mode, plan
         self.table = {}         # key -> value number
         self.range = []         # value number -> range
@@ -423,6 +474,9 @@ class Numbering:
             if e.id in self.volatile:
                 return e, self.fresh()
             n = self.var(st, e.id)
+            r = self.rng(st, n)
+            if r is not INF and r[0] == r[1]:
+                return const(r[0]), self.number(("const", "int", repr(r[0])), r)
             k = self.known(n, st)
             if k is None:
                 st.hold[n] = e.id
@@ -471,6 +525,20 @@ class Numbering:
             return k, n
         if not self.mode or isinstance(node, ast.UnaryOp) and is_int(node.operand):
             return node, n
+        for lp in self.inside:
+            a = lp.hoist.get(n)
+            if a is not None:
+                self.undo(st, mark)
+                return load(a[1]) if self.mode == 2 else node, n
+        for lp in self.inside:
+            if lp.depth == self.depth and self.before(n, lp):
+                self.undo(st, mark)
+                x = self.rebuild(n, lp, True)
+                self.hoists += 1
+                a = lp.hoist[n] = [0, f"_l{self.hoists}"]
+                self.new.append((lp, n))
+                lp.stmts.append((n, ast.Assign([ast.Name(a[1], ast.Store())], x)))
+                return load(a[1]) if self.mode == 2 else node, n
         a = st.avail.get(n)
         if a is not None:
             self.undo(st, mark)
@@ -494,11 +562,52 @@ class Numbering:
             self.plan[i] -= 1
         del self.log[mark[0]:]
         for n in self.new[mark[1]:]:
-            st.avail.pop(n, None)
+            if isinstance(n, tuple):
+                lp, n = n
+                del lp.hoist[n]
+                lp.stmts = [x for x in lp.stmts if x[0] != n]
+            else:
+                st.avail.pop(n, None)
         del self.new[mark[1]:]
+
+    def before(self, n, lp, top=True):
+        """Value n can be computed before loop lp: arithmetic on values known there."""
+        if self.known(n, lp.pre) is not None:
+            return not top
+        k = self.key[n]
+        if k is not None and k[0] in OPS and len(k) == 3:
+            if k[0] in ("LShift", "RShift") and not within(self.rng(lp.pre, k[2]), 0, 64):
+                return False
+            return self.before(k[1], lp, False) and self.before(k[2], lp, False)
+        if k is not None and k[0] in ("conv", "neg", "inv"):
+            return self.before(k[1], lp, False)
+        return not top and n in lp.pre.avail
+
+    def rebuild(self, n, lp, top=False):
+        x = self.known(n, lp.pre)
+        if x is not None:
+            return x
+        if not top and n in lp.hoist:
+            return load(lp.hoist[n][1])
+        k = self.key[n]
+        if k is not None and k[0] in OPS and len(k) == 3:
+            return ast.BinOp(self.rebuild(k[1], lp), OPS[k[0]](), self.rebuild(k[2], lp))
+        if k is not None and k[0] == "conv":
+            x, r = self.rebuild(k[1], lp), self.rng(lp.pre, k[1])
+            return x if within(r, -k[2], k[2] - 1) else make_conv(x, k[2])
+        if k is not None and k[0] in ("neg", "inv"):
+            return ast.UnaryOp(ast.USub() if k[0] == "neg" else ast.Invert(), self.rebuild(k[1], lp))
+        a = lp.pre.avail[n]
+        if self.mode == 1 and a[0]:
+            self.log.append(a[0])
+            self.plan[a[0]] = self.plan.get(a[0], 0) + 1
+        return load(a[1] or "?")
 
     def known(self, n, st):
         """A constant or a variable with value n."""
+        r = self.rng(st, n)
+        if r is not INF and r[0] == r[1]:
+            return const(r[0])
         k = self.key[n]
         if k is not None and k[0] == "const" and k[1] == "int":
             return const(int(k[2]))
@@ -519,9 +628,17 @@ class Numbering:
         """(node, key or number or None, range) of an operation on evaluated operands."""
         if isinstance(e, ast.IfExp):
             test, t, f = self.cond(e.test, st)
+            if t is None or f is None:
+                x, n = self.ev(e.body if f is None else e.orelse, t or f)
+                self.replace(st, t or f)
+                if isinstance(test, ast.Constant):
+                    return x, ("same", n), INF
+                return ast.IfExp(test, x, x), None, self.rng(st, n)
             ca, cb = self.cell_of(e.body, t), self.cell_of(e.orelse, f)
+            self.depth += 1
             a, x = self.ev(e.body, t)
             b, y = self.ev(e.orelse, f)
+            self.depth -= 1
             rg = hull(self.rng(t, x), self.rng(f, y))
             self.replace(st, self.join(t, f))
             if ca is not None and ca == cb:         # the two accesses of an alignment fork
@@ -567,6 +684,7 @@ class Numbering:
         if isinstance(e, ast.Starred):
             return ast.Starred(self.ev(e.value, st)[0], e.ctx), None, INF
         self.eff += 1
+        self.prog.unseen([e])
         names, _ = assigned([e])                    # not ours: leave it, forget what it may do
         self.forget(st, names, True)
         return e, None, INF
@@ -727,13 +845,31 @@ class Numbering:
                     x, a = inner, k[1]
                     y, b = ast.Constant(v), self.number(("const", "int", repr(v)), (v, v))
         key = (type(op).__name__, a, b)
-        return ast.Compare(x, [op], [y]), key, (0, 1)
+        return ast.Compare(x, [op], [y]), key, self.decided(op, a, b, st)
+
+    def decided(self, op, a, b, st):
+        ra, rb = self.rng(st, a), self.rng(st, b)
+        if ra is not INF and rb is not INF:
+            k = type(op).__name__
+            if k in ("Gt", "GtE"):
+                k, ra, rb = {"Gt": "Lt", "GtE": "LtE"}[k], rb, ra
+            if k == "Lt" and (ra[1] < rb[0] or ra[0] >= rb[1]):
+                return (int(ra[1] < rb[0]),) * 2
+            if k == "LtE" and (ra[1] <= rb[0] or ra[0] > rb[1]):
+                return (int(ra[1] <= rb[0]),) * 2
+            if k in ("Eq", "NotEq") and (ra[1] < rb[0] or ra[0] > rb[1]):
+                return (int(k == "NotEq"),) * 2
+            if k in ("Eq", "NotEq") and ra[0] == ra[1] == rb[0] == rb[1]:
+                return (int(k == "Eq"),) * 2
+        return 0, 1
 
     def subscript(self, e, st):
         v = e.value
         if isinstance(v, ast.Attribute) and isinstance(v.value, ast.Name) and v.value.id == "M" \
                 and v.attr in VIEWS and not isinstance(e.slice, ast.Slice):
             c = self.cell_of(e, st)
+            if (x := self.constant(c)) is not None:
+                return x
             i = self.index(e.slice, v.attr, st)
             ty = VIEWS[v.attr][0]
             return ast.Subscript(v, i, e.ctx), ("ld", c) if c is not None else None, type_range(ty)
@@ -743,6 +879,8 @@ class Numbering:
             m = UNPACK.match(v.func.attr)
             if m and m[1]:
                 c = self.cell(m[3], v.args[1], st)
+                if not m[2] and (x := self.constant(c)) is not None:
+                    return x
                 a, _ = self.ev(v.args[1], st)
                 node = ast.Subscript(ast.Call(v.func, [v.args[0], a], []), e.slice, e.ctx)
                 if m[2]:
@@ -754,6 +892,15 @@ class Numbering:
             return ast.Subscript(v, ast.Slice(*parts), e.ctx), None, INF
         x = v if isinstance(v, (ast.Name, ast.Attribute)) else self.ev(v, st)[0]
         return ast.Subscript(x, self.ev(e.slice, st)[0], e.ctx), None, INF
+
+    def constant(self, c):
+        """What a load from read-only data at a constant address gives, for build."""
+        v = self.prog.read(c[0], c[2]) if c is not None and c[1] == -1 else None
+        if v is None:
+            return None
+        node = const(v) if type(v) is int else ast.Constant(v)
+        return node, ("same", self.number(("const", type(v).__name__, repr(v)),
+                                          (v, v) if type(v) is int else INF)), INF
 
     def cell_of(self, e, st):
         """The memory cell that e loads, or None."""
@@ -807,35 +954,57 @@ class Numbering:
             return node, ("call", f.id, *ns) if isinstance(f, ast.Name) else None, INF
         self.eff += 1
         st.mem.clear()
-        return node, None, INF
+        if not isinstance(f, ast.Name) or kw:
+            return node, None, INF
+        if self.mode == 2:
+            self.prog.called(f.id, [] if any(isinstance(x, ast.Starred) for x in args) else
+                             [self.rng(st, n) for n in ns])
+        return node, None, type_range(self.prog.results.get(f.id))
 
     # conditions: (node, state if true, state if false); st itself is used up
 
     def cond(self, e, st, value=False):
+        """A state is None when that way is not taken."""
         if isinstance(e, ast.BoolOp):
             is_and = isinstance(e.op, ast.And)
             vals, out = [], None
             for i, v in enumerate(e.values):
-                last = i == len(e.values) - 1
+                self.depth += i > 0
                 node, t, f = self.cond(v, st, value)
-                vals.append(node)
+                self.depth -= i > 0
                 go, stop = (t, f) if is_and else (f, t)
                 out = stop if out is None else self.join(out, stop)
+                if not (isinstance(node, ast.Constant) and stop is None):
+                    vals.append(node)           # a value that always goes on is dropped
                 st = go
-                if last:
+                if go is None:
                     break
-            node = ast.BoolOp(e.op, vals)
+            node = ast.BoolOp(e.op, vals) if len(vals) > 1 else vals[0] if vals else \
+                ast.Constant(is_and)
             return (node, st, out) if is_and else (node, out, st)
         if isinstance(e, ast.UnaryOp) and isinstance(e.op, ast.Not):
             node, t, f = self.cond(e.operand, st, False)
+            if isinstance(node, ast.Constant):
+                return ast.Constant(not node.value), f, t
             return ast.UnaryOp(e.op, node), f, t
+        eff = self.eff
         node, n = self.ev(e, st)
+        r = self.rng(st, n)
+        if r is not INF and (r[0] > 0 or r[1] < 0 or r[0] == r[1] == 0):
+            yes = r[0] != 0 or r[1] != 0
+            if self.eff == eff and not any(isinstance(x, ast.NamedExpr) for x in walk(node)):
+                node = ast.Constant(yes)
+            return node, st if yes else None, None if yes else st
         t, f = st, st.copy()
         x = self.plain(node)
         k = self.key[n]
         if k is not None and k[0] in FLIP and len(k) == 3:
             self.refine(t, k[0], k[1], k[2])
             self.refine(f, FLIP[k[0]], k[1], k[2])
+        elif r is not INF:                      # a plain value: zero or not
+            zero = self.number(("const", "int", "0"), (0, 0))
+            self.refine(t, "NotEq", n, zero)
+            self.refine(f, "Eq", n, zero)
         if not value and isinstance(node, ast.Compare) and is_int(x.comparators[0]) and \
                 x.comparators[0].value == 0 and isinstance(x.ops[0], (ast.Eq, ast.NotEq)):
             node = x.left if isinstance(x.ops[0], ast.NotEq) else ast.UnaryOp(ast.Not(), x.left)
@@ -922,8 +1091,12 @@ class Numbering:
             return [s], None
         if isinstance(s, ast.If):
             test, t, f = self.cond(s.test, st)
-            a, t = self.block(s.body, t)
-            b, f = self.block(s.orelse, f)
+            if isinstance(test, ast.Constant):
+                return self.block(s.body if test.value else s.orelse, t if test.value else f)
+            self.depth += 1
+            a, t = self.block(s.body, t) if t is not None else ([], None)
+            b, f = self.block(s.orelse, f) if f is not None else ([], None)
+            self.depth -= 1
             return [ast.If(test, a or [ast.Pass()], b)], self.join(t, f)
         if isinstance(s, ast.While):
             return self.loop(s, st)
@@ -946,6 +1119,7 @@ class Numbering:
             return [ast.Try(a, hs, els, fin)], st
         if isinstance(s, (ast.Global, ast.Pass, ast.Nonlocal)):
             return [s], st
+        self.prog.unseen([s])
         if isinstance(s, ast.Raise):
             return [s], None
         names, _ = assigned([s])
@@ -955,32 +1129,43 @@ class Numbering:
     def loop(self, s, st):
         names, mem, up = self.written(s)
         before = {v: self.rng(st, self.var(st, v)) for v in up}
+        lp = Loop(st.copy(), self.depth)
         self.forget(st, names, mem)
         for v, r in before.items():
             t = self.range[st.vn[v]]
             if r is not INF and t is not INF:
-                self.range[st.vn[v]] = max(r[0], t[0]), t[1]
+                self.range[st.vn[v]] = (max(r[0], t[0]), t[1]) if up[v] > 0 else \
+                    (t[0], min(r[1], t[1]))
         head = st.copy()
+        self.inside.append(lp)
         test, t, f = self.cond(s.test, st)
-        body, _ = self.block(s.body, t)
-        forever = isinstance(s.test, ast.Constant) and bool(s.test.value)
+        if t is None and isinstance(test, ast.Constant):
+            self.inside.pop()
+            return self.block(s.orelse, f)      # never entered
+        body = self.block(s.body, t)[0] if t is not None else []
+        self.inside.pop()
+        forever = f is None
         if has_break(s.body):
             f = head
         elif forever:
             f = None
+        pre = [x[1] for x in lp.stmts] if self.mode == 2 else []
+        if f is not None:
+            for n, a in lp.hoist.items():
+                f.avail.setdefault(n, a)
         if s.orelse:
             els, f = self.block(s.orelse, f or head)
-            return [ast.While(test, body, els)], f
-        return [ast.While(test, body or [ast.Pass()], [])], f
+            return [*pre, ast.While(test, body, els)], f
+        return [*pre, ast.While(test, body or [ast.Pass()], [])], f
 
     def written(self, s):
-        """(variables a loop writes, whether it writes memory, variables it only ever adds a
-        constant to, exactly: `v = v + c` whose conversion is gone).  The last do not get
-        below their value at the entry."""
+        """(variables a loop writes, whether it writes memory, +1 or -1 for a variable it only
+        ever moves that way by a constant, exactly: `v = v + c` whose conversion is gone).
+        The last do not get below, above, their value at the entry."""
         r = self.loops.get(id(s))
         if r is not None:
             return r[1:]
-        names, mem, good, bad, ok = set(), False, set(), set(), set()
+        names, mem, way, bad, ok = set(), False, {}, set(), set()
         for b in [s.test, *s.body]:
             for x in walk(b):
                 if isinstance(x, ast.Name):
@@ -992,14 +1177,16 @@ class Numbering:
                     t, e = x.targets[0], x.value
                     if isinstance(t, ast.Name) and is_op(e, ast.Add) and is_int(e.right) and \
                             isinstance(e.left, ast.Name) and e.left.id == t.id and t.id in self.types:
-                        good.add(t.id)
-                        ok.add(id(t))       # met before its target
+                        c = 1 if e.right.value >= 0 else -1
+                        if way.setdefault(t.id, c) == c:
+                            ok.add(id(t))   # met before its target
                 elif isinstance(x, ast.Subscript):
                     mem = mem or not isinstance(x.ctx, ast.Load)
                 elif isinstance(x, ast.Call):
                     mem = mem or not pure_call(x)
-        self.loops[id(s)] = s, names, mem, good - bad
-        return names, mem, good - bad
+        way = {v: c for v, c in way.items() if v not in bad}
+        self.loops[id(s)] = s, names, mem, way
+        return names, mem, way
 
 
 FLIP = {"Lt": "GtE", "GtE": "Lt", "Gt": "LtE", "LtE": "Gt", "Eq": "NotEq", "NotEq": "Eq"}
@@ -1039,8 +1226,9 @@ def unbind(e, dead):
 
 
 class Live:
-    def __init__(self, keep):
+    def __init__(self, keep, last=False):
         self.keep = keep                # globals: never dropped
+        self.last = last                # the last time: loops become counted
         self.always = frozenset()       # read by a handler or a finally
         self.seen = {}                  # expression -> what `names` found in it
         self.drop = {}
@@ -1132,7 +1320,8 @@ class Live:
                     break
                 head = new
             t, _ = self.uses(s.test, head)
-            return ast.While(t, body or [ast.Pass()], s.orelse), head
+            s = ast.While(t, body or [ast.Pass()], s.orelse)
+            return self.last and counted(s, after | self.always) or s, head
         if isinstance(s, ast.Try):
             old = self.always
             late = {x.id for y in s.handlers + s.finalbody + s.orelse for x in walk(y)
@@ -1156,9 +1345,201 @@ class Live:
         return ast.Expr(e), live
 
 
+# ---------------------------------------------------------------- counted loops
+
+def reads(nodes, v):
+    return any(isinstance(x, ast.Name) and x.id == v for n in nodes for x in walk(n))
+
+
+def writes_memory(nodes):
+    return assigned(nodes)[1]
+
+
+def test_loads(body):
+    """`while i < M.i32[a]` where the loop writes no memory and leaves a alone: load once."""
+    out = []
+    for s in body:
+        for f in ("body", "orelse", "finalbody"):
+            if getattr(s, f, None):
+                setattr(s, f, test_loads(getattr(s, f)))
+        if isinstance(s, ast.While) and isinstance(s.test, ast.Compare) and len(s.test.ops) == 1:
+            x = s.test.comparators[0]
+            if any(isinstance(y, ast.Subscript) for y in walk(x)) and droppable(x):
+                names, mem = assigned([s])
+                if not mem and not any(isinstance(y, ast.Name) and y.id in names for y in walk(x)):
+                    test_loads.count += 1
+                    v = f"_n{test_loads.count}"
+                    out.append(ast.Assign([ast.Name(v, ast.Store())], x))
+                    s.test = ast.Compare(s.test.left, s.test.ops, [load(v)])
+        out.append(s)
+    return out
+
+
+test_loads.count = 0
+
+
+def counted(s, live):
+    """`while i < n: ...; i = i + c` as `for i in range(i, n, c)`, or None.  live: variables
+    read after the loop."""
+    t = s.test
+    if s.orelse or not (isinstance(t, ast.Compare) and len(t.ops) == 1 and isinstance(t.left, ast.Name)):
+        return None
+    v, n, op = t.left.id, t.comparators[0], type(t.ops[0])
+    if op not in (ast.Lt, ast.LtE, ast.Gt, ast.GtE):
+        return None
+    if any(not isinstance(x, (ast.Name, ast.Constant, ast.BinOp, ast.UnaryOp)) or
+           isinstance(x, ast.BinOp) and type(x.op).__name__ not in OPS or
+           isinstance(x, ast.Constant) and type(x.value) is not int for x in walk(n)):
+        return None
+    step = []
+
+    def is_step(x):
+        if not (isinstance(x, ast.Assign) and isinstance(x.targets[0], ast.Name) and
+                x.targets[0].id == v and isinstance(x.value, ast.BinOp) and
+                isinstance(x.value.left, ast.Name) and x.value.left.id == v):
+            return False
+        y, c = x.value.right, None
+        if is_int(y):
+            c = y.value
+        elif isinstance(y, ast.UnaryOp) and isinstance(y.op, ast.USub) and is_int(y.operand):
+            c = -y.operand.value
+        if c is None or not isinstance(x.value.op, (ast.Add, ast.Sub)):
+            return False
+        step.append(c if isinstance(x.value.op, ast.Add) else -c)
+        return True
+
+    def strip(block, tail):
+        """block without the step on every way that goes on with the loop; None: some way
+        has no step, or uses the variable after it.  tail: its end is the end of the body."""
+        for k, x in enumerate(block):
+            if is_step(x):
+                rest = block[k + 1:]
+                if rest and isinstance(rest[-1], ast.Continue):
+                    rest = rest[:-1]
+                    ends = True
+                else:
+                    ends = tail
+                if not ends or reads(rest, v) or has_break(rest) or has_continue(rest) or \
+                        any(isinstance(y, ast.Return) for z in rest for y in ast.walk(z)):
+                    return None
+                return block[:k] + rest + ([] if tail else [ast.Continue()])
+            if isinstance(x, ast.Continue):
+                return None
+            if isinstance(x, (ast.Return, ast.Break, ast.Raise)):
+                return block
+            if isinstance(x, ast.If):
+                last = tail and k == len(block) - 1
+                if last or has_continue([x]):
+                    a, b = strip(x.body, last), strip(x.orelse, last)
+                    if not last:                # an arm that falls through needs no step
+                        a = x.body if a is None and not has_continue(x.body) and \
+                            not reads_store(x.body, v) else a
+                        b = x.orelse if b is None and not has_continue(x.orelse) and \
+                            not reads_store(x.orelse, v) else b
+                    if a is None or b is None:
+                        return None
+                    block = block[:k] + [ast.If(x.test, a or [ast.Pass()], b)] + block[k + 1:]
+                    if last:
+                        return block
+            elif has_continue([x]):
+                return None
+        return None
+
+    body = strip(s.body, True)
+    if body is None or len(set(step)) != 1:
+        return None
+    c = step[0]
+    names, _ = assigned(body)
+    if v in names or any(isinstance(x, ast.Name) and (x.id in names or x.id == v or x.id in
+                                                      ("_sp", "_sl", "M")) for x in walk(n)):
+        return None
+    if (c > 0) != (op in (ast.Lt, ast.LtE)) or c == 0:
+        return None
+    stop = n
+    if op is ast.LtE:
+        stop = ast.BinOp(n, ast.Add(), ast.Constant(1))
+    elif op is ast.GtE:
+        stop = ast.BinOp(n, ast.Sub(), ast.Constant(1))
+    args = [load(v), stop] + ([const(c)] if c != 1 else [])
+    after = []
+    if v in live:                               # one step past the last one, if there was one
+        after = [ast.If(ast.Compare(load(v), [op()], [n]), [ast.Assign(
+            [ast.Name(v, ast.Store())], ast.BinOp(load(v), ast.Add() if c > 0 else ast.Sub(),
+                                                  ast.Constant(abs(c))))], [])]
+    return ast.For(ast.Name(v, ast.Store()), ast.Call(load("range"), args, []),
+                   body or [ast.Pass()], after)
+
+
+def reads_store(nodes, v):
+    return any(isinstance(x, ast.Name) and x.id == v and not isinstance(x.ctx, ast.Load)
+               for n in nodes for x in walk(n))
+
+
+# ---------------------------------------------------------------- views in local variables
+
+def local_views(body, top=True):
+    """In code that calls nothing the memory cannot grow, so its views stay: M.i32 is a
+    local variable there.  body: statements of a function or a loop."""
+    def impure(x):
+        return any(isinstance(y, ast.Call) and not pure_call(y) and not (
+            isinstance(y.func, ast.Name) and y.func.id == "range") for y in ast.walk(x))
+
+    k = len(body)
+    while k and not impure(body[k - 1]):
+        k -= 1
+    out = []
+    for s in body[:k]:
+        if isinstance(s, (ast.While, ast.For)) and not impure(s):
+            out += bind_views([s], 1)
+            continue
+        for f in ("body", "orelse", "finalbody"):
+            b = getattr(s, f, None)
+            if b and (f != "body" or not isinstance(s, (ast.While, ast.For)) or impure(s)):
+                setattr(s, f, local_views(b, False))
+        out.append(s)
+    return out + bind_views(body[k:], 3)
+
+
+def bind_views(body, least):
+    weight = {}
+
+    def count(x, w):
+        if isinstance(x, (ast.While, ast.For)):
+            w *= 8
+        if isinstance(x, ast.Attribute) and isinstance(x.value, ast.Name) and (
+                x.value.id == "M" and x.attr in VIEWS or
+                x.value.id == "_lp" and UNPACK.match(x.attr)):
+            weight[x.value.id, x.attr] = weight.get((x.value.id, x.attr), 0) + w
+        for y in ast.iter_child_nodes(x):
+            count(y, w)
+    for s in body:
+        count(s, 1)
+    use = {k: ("_m_" if k[0] == "M" else "_") + k[1] for k, w in weight.items() if w >= max(least, 3)}
+    if not use:
+        return body
+
+    class Local(ast.NodeTransformer):
+        def visit_Attribute(self, x):
+            if isinstance(x.value, ast.Name) and (x.value.id, x.attr) in use:
+                return load(use[x.value.id, x.attr])
+            self.generic_visit(x)
+            return x
+    body = [Local().visit(copy.deepcopy(s)) for s in body]
+    return [ast.Assign([ast.Name(v, ast.Store())], ast.Attribute(load(m), a, ast.Load()))
+            for (m, a), v in sorted(use.items())] + body
+
+
 class Last(ast.NodeTransformer):
-    """x + c + H & M: one constant."""
+    """One constant in x + c + H & M; a conversion to a signed type asks first whether the
+    value is in range: two comparisons cost half of three operations on long ints."""
     def visit_BinOp(self, e):
+        c = conv_of(e)
+        if c is not None:
+            x, h = self.visit(c[0]), c[1]
+            bind = x if isinstance(x, ast.Name) else ast.NamedExpr(ast.Name("_t", ast.Store()), x)
+            v = x if isinstance(x, ast.Name) else load("_t")
+            return ast.IfExp(ast.Compare(const(-h), [ast.LtE(), ast.LtE()], [bind, const(h - 1)]),
+                             v, make_conv(v, h))
         self.generic_visit(e)
         if is_op(e, ast.BitAnd) and is_int(e.right) and is_op(e.left, ast.Add) and \
                 is_int(e.left.right) and isinstance(e.left.left, ast.BinOp) and \
@@ -1170,8 +1551,9 @@ class Last(ast.NodeTransformer):
         return e
 
 
-def optimize(fn, types):
-    """fn: the FunctionDef of a translated function; types: variable -> C type of its values."""
+def optimize(fn, types, prog=None, params=None):
+    """fn: the FunctionDef of a translated function; types: variable -> C type of its values;
+    prog: what is known about the program; params: ranges of the arguments at every call."""
     nodes, forks, names = 0, 0, set()
     for s in fn.body:
         for x in walk(s):
@@ -1181,21 +1563,34 @@ def optimize(fn, types):
             elif isinstance(x, (ast.If, ast.While, ast.BoolOp, ast.IfExp)):
                 forks += 1
     if nodes > MAXNODES or forks * len(names) > MAXWORK:
-        return fn                       # a giant (tests2/101_cleanup: 65536 variables)
-    volatile = {"_sp", "_sl", "M"} | {n for x in walk(fn) if isinstance(x, ast.Global) for n in x.names}
+        return False                    # a giant (tests2/101_cleanup: 65536 variables)
+    volatile = {"_sp", "_sl", "M"} | {n for x in ast.walk(fn) if isinstance(x, ast.Global) for n in x.names}
     limit = sys.getrecursionlimit()
     sys.setrecursionlimit(max(limit, 100000))
     try:
+        def start(num):
+            st = State()
+            for a, r in zip(fn.args.args, params or ()):
+                t = type_range(types.get(a.arg))
+                if t is not INF and within(r, *t) and a.arg not in volatile:
+                    st.vn[a.arg] = num.fresh(r)
+            return st
+
+        def number(body, mode, plan):
+            num = Numbering(types, volatile, mode, plan, prog=prog)
+            return num.block(body, start(num))[0]
+
+        def live(body, last=False):
+            return Live(volatile, last).block(body, frozenset(), frozenset(), frozenset())[0]
+        test_loads.count = 0
         body = shape(fn.body)
-        for mode in (0, 0):
-            body, _ = Numbering(types, volatile, mode, {}).block(body, State())
-            body, _ = Live(volatile).block(body, frozenset(), frozenset(), frozenset())
+        body = live(number(body, 0, {}))
+        body = live(number(test_loads(body), 0, {}))
         plan = {}
-        Numbering(types, volatile, 1, plan).block(body, State())
-        body, _ = Numbering(types, volatile, 2, plan).block(body, State())
-        body, _ = Live(volatile).block(body, frozenset(), frozenset(), frozenset())
-        body = [Last().visit(s) for s in body]
+        number(body, 1, plan)
+        body = live(number(body, 2, plan), True)
+        body = [Last().visit(s) for s in local_views(body)]
         fn.body = body or [ast.Pass()]
     finally:
         sys.setrecursionlimit(limit)
-    return fn
+    return True
