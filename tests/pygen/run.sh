@@ -65,8 +65,11 @@ python3 "$top/tools/pycabi.py" -o "$t/libpy.a"
 # the same as a whole program that prints the table itself: arguments known at every call
 $PYTCC -w -nostdlib -nostdinc -I"$LIBPY/libpy/include" -I"$top/include" -I"$t" "$t/fuzz_ref.c" \
     "$t/libpy.a" -o "$t/fuzz_w.elf"
-$PYMAT "$t/fuzz_w.elf" -o "$t/fuzz_w.py"
-PYTHONPATH="$LIBPY" python3 "$t/fuzz_w.py" | cmp - "$t/fuzz_ref.txt" && echo "PASS fuzz, whole program"
+for f in "" -finline-functions; do
+    $PYMAT $f "$t/fuzz_w.elf" -o "$t/fuzz_w.py"
+    PYTHONPATH="$LIBPY" python3 "$t/fuzz_w.py" > "$t/fuzz_w.txt"
+    cmp "$t/fuzz_w.txt" "$t/fuzz_ref.txt" && echo "PASS fuzz, whole program $f"
+done
 
 # stage 4: memory (frame objects, arrays, structs, unions, bitfields, packed,
 # globals, pointers) through LibPy's intrinsics
@@ -182,9 +185,11 @@ for k in errno dead cond exits opt inline; do
     $CC -w "$here/$k.c" -o "$t/${k}_ref"
     "$t/${k}_ref" > "$t/${k}_ref.txt"
     $LCC "$here/$k.c" "$t/libpy.a" -o "$t/$k.elf"
-    $PYMAT "$t/$k.elf" -o "$t/$k.py"
-    PYTHONPATH="$LIBPY" python3 "$t/$k.py" > "$t/$k.txt"
-    cmp "$t/$k.txt" "$t/${k}_ref.txt" && echo "PASS $k"
+    for f in "" -finline-functions; do
+        $PYMAT $f "$t/$k.elf" -o "$t/$k.py"
+        PYTHONPATH="$LIBPY" python3 "$t/$k.py" > "$t/$k.txt"
+        cmp "$t/$k.txt" "$t/${k}_ref.txt" && echo "PASS $k $f"
+    done
 done
 
 # variable length arrays: scopes, UB, jumps

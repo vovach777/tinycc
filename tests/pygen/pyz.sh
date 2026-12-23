@@ -24,6 +24,13 @@ cmp one.txt ../lk_ref.txt || fail "output"
 $Z main.c add.c mul.c -o one.elf && [ "$(head -c 4 one.elf | tail -c 3)" = ELF ] || fail "-o x.elf"
 $Z -c add.c -o obj.py && cmp obj.py add.o || fail "an object file stays one"
 
+# -finline-functions reaches pymat, the last one counts, off by default
+cp "$here/inline.c" .
+$Z inline.c -o i0.py; $Z -finline-functions inline.c -o i1.py
+$Z -finline-functions inline.c -fno-inline-functions -o i2.py
+cmp i0.py i2.py && ! cmp -s i0.py i1.py || fail "-finline-functions"
+run i0.py > i0.txt; run i1.py | cmp - i0.txt || fail "-finline-functions: output"
+
 # errors: the exit code, the message, no output file
 echo '#include <nothing.h>' > e1.c
 echo 'int f(void); int main(void) { return f(); }' > e2.c

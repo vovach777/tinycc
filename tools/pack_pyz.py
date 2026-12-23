@@ -49,7 +49,16 @@ def output(argv):
     return out if out and out.endswith(".py") else None
 
 
-def to_python(path):
+def inline(argv):
+    """The last of -finline-functions and -fno-inline-functions; tcc itself passes them by."""
+    on = False
+    for a in argv:
+        if a in ("-finline-functions", "-fno-inline-functions"):
+            on = a == "-finline-functions"
+    return on
+
+
+def to_python(path, argv):
     with open(path, "rb") as fp:
         elf = fp.read()
     if elf[:4] != b"\\x7fELF" or elf[16] != 2:           # an object file, -E, -v
@@ -57,7 +66,7 @@ def to_python(path):
     os.unlink(path)
     import pymat
     try:
-        src = pymat.materialize(elf, None)
+        src = pymat.materialize(elf, None, pymat.Options(inline=inline(argv)))
     except pymat.PymatError as e:
         print(f"pymat: {path}: {e}", file=sys.stderr)
         return 1
@@ -155,7 +164,7 @@ def main():
     except SystemExit as e:
         rc = e.code
     if not rc and out and os.path.isfile(out):
-        rc = to_python(out)
+        rc = to_python(out, sys.argv[1:])
     sys.exit(rc)
 
 

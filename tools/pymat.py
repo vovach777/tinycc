@@ -2134,7 +2134,7 @@ def py_name(f):
 class Options:
     """pymat options: -fsanitize=alignment, -Walign, --align-refuted=warn, -ffast-float."""
     def __init__(self, sanitize=False, warn_align=False, refuted_warn=False, fast_float=False,
-                 optimize=True, whole=True, inline=True):
+                 optimize=True, whole=True, inline=False):
         self.inline = inline            # True, False or "report"
         self.optimize = optimize
         self.whole = whole              # nobody outside calls its functions
@@ -2203,7 +2203,7 @@ def analyze(elf_bytes, libpy_root=LIBPY, opts=None):
     return elf, funcs, gens, defs, prog, lp, helpers
 
 
-def optimize(elf, elf_bytes, funcs, gens, defs, entry, inline=True):
+def optimize(elf, elf_bytes, funcs, gens, defs, entry, inline=False):
     """pyopt over the program: (funcs, defs) without functions nothing leads to."""
     by_addr = {f.addr: f for f in funcs}
     sections = [(s["addr"], s["flags"], elf_bytes[s["off"]:s["off"] + s["size"]])
@@ -2313,7 +2313,7 @@ def materialize(elf_bytes, libpy_root=LIBPY, opts=None):
     if opts is None or opts.optimize:
         whole = entry is not None and (opts is None or opts.whole)
         funcs, defs = optimize(elf, elf_bytes, funcs, gens, defs, entry if whole else None,
-                               opts is None or opts.inline)
+                               opts is not None and opts.inline)
     mod = ast.Module(body=[], type_ignores=[])
     if prog.need_cabi or any(g.uses_memory for g in gens):
         # the memory image: allocated data sections at their addresses, a stack above
@@ -2396,10 +2396,13 @@ def main(argv):
     ap.add_argument("-fno-whole-program", dest="whole", action="store_false",
                     help="the functions of the module are called from outside: keep them all, "
                          "assume nothing about their arguments")
-    ap.add_argument("-fno-inline", dest="inline", action="store_false", default=True,
-                    help="keep every function: for reading and for tracebacks")
+    ap.add_argument("-finline-functions", dest="inline", action="store_true", default=False,
+                    help="put the bodies of small functions in place of their calls: some 5%% "
+                         "faster, slower to translate")
+    ap.add_argument("-fno-inline-functions", dest="inline", action="store_false",
+                    help="keep every function (default)")
     ap.add_argument("--inline-report", dest="inline", action="store_const", const="report",
-                    help="print what was inlined, what was not and why")
+                    help="-finline-functions, and print what was inlined, what was not and why")
     o = ap.parse_args(argv)
     san = set(filter(None, o.sanitize.split(",")))
     if san - {"alignment"}:
