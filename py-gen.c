@@ -7,7 +7,7 @@
  *  are built after linking by tools/pymat.py.  See docs/PYGEN.md.
  *
  *  IR (one line each):
- *    .func <name>                  function start; its address is the function's address
+ *    .func <name> [always_inline]  function start; its address is the function's address
  *    .param L<off> <T>             parameter i lives in local slot <off>
  *                                  (a structure return adds a first u64 parameter:
  *                                  the hidden pointer; a structure parameter is
@@ -766,7 +766,8 @@ ST_FUNC void gfunc_prolog(Sym *func_sym)
     int size, align;
 
     loc = 0;
-    py_emit(".func %s", funcname);
+    py_emit(".func %s%s", funcname,
+            func_sym->type.ref->f.func_alwinl ? " always_inline" : "");
     py_file = NULL;
     if ((func_vt.t & VT_BTYPE) == VT_STRUCT) {
         /* the hidden structure-return pointer is the first parameter */

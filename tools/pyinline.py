@@ -1,8 +1,10 @@
 """pyinline: bodies of small functions in place of their calls, over the Python AST.
 
 A call of a Python function costs about as much as six operations, often more than the body
-of the C function; after inlining pyopt also sees the arguments.  Nothing here depends on
-`inline` or `static` in the source: what counts is what the translated body costs.
+of the C function; after inlining pyopt also sees the arguments.  A function
+marked always_inline goes into every call it can, whatever it costs, without any key; for the
+others (-finline-functions) `inline` or `static` in the source means nothing, what counts is
+what the translated body costs.
 
 The estimate, in operations of the simplified body (names and constants are free):
 - the only call of a function nobody has a pointer to: the function goes away, so the program
@@ -104,10 +106,12 @@ class Callee:
 
 class Inliner:
     """fns: name -> (FunctionDef, types), simplified; order: callees before callers; pointed:
-    functions that may be called through a pointer or from outside."""
+    functions that may be called through a pointer or from outside; marked: always_inline;
+    others: the estimate decides about the rest (False: they stay)."""
 
-    def __init__(self, fns, order, pointed):
+    def __init__(self, fns, order, pointed, marked=(), others=True):
         self.fns, self.order, self.pointed = fns, order, pointed
+        self.marked, self.others = marked, others
         self.sites = {}                 # function -> number of calls left
         self.calls = {}                 # function -> {callee: calls}
         for n, (fn, _) in fns.items():
@@ -137,7 +141,8 @@ class Inliner:
                 fn.body = self.block(fn.body, 0, ready)
                 if self.count:
                     simplify(n)
-            ready[n] = Callee(fn, types)
+            if self.others or n in self.marked:
+                ready[n] = Callee(fn, types)
         return self.report
 
     def wanted(self, c, call, depth):
@@ -148,6 +153,8 @@ class Inliner:
         if len(call.args) != len(c.params) or call.keywords or \
                 any(isinstance(a, ast.Starred) for a in call.args):
             return "arguments"
+        if f in self.marked:
+            return None
         if self.size + c.size > BIG:
             return "caller too big"
         if self.sites[f] == 1 and f not in self.pointed:

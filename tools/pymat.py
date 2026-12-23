@@ -172,6 +172,7 @@ class Func:
         self.frame = 0
         self.locals = []        # [(offset, size)] objects of the frame
         self.vlas = []          # slots with the address of a variable length array
+        self.always_inline = False      # __attribute__((always_inline))
         self.vararg = False     # takes `...`: Python *_va
         self.lines = set()      # addresses of every line (a jump may land on a marker)
         self.file = None        # source position of the function (.file / .line)
@@ -197,7 +198,9 @@ def parse_ir(text_bytes, base):
         head, _, rest = line.partition(" ")
         args = [a.strip() for a in rest.split(",")] if rest else []
         if head == ".func":
-            cur = Func(rest, addr)
+            name, *marks = rest.split()
+            cur = Func(name, addr)
+            cur.always_inline = "always_inline" in marks
             funcs.append(cur)
             src_line = None
             continue
@@ -2253,9 +2256,11 @@ def optimize(elf, elf_bytes, funcs, gens, defs, entry, inline=False):
     def callees(d):
         return dict.fromkeys(x.func.id for s in d.body for x in pyopt.walk(s) if isinstance(
             x, ast.Call) and isinstance(x.func, ast.Name) and x.func.id in names)
-    if inline:
+    marked = {n for n in small if names[n].always_inline}
+    if inline or marked:
         after = postorder({n: callees(d) for n, (d, _) in fns.items()}, sorted(everyone))
-        inl = pyinline.Inliner(small, [n for n in after if n in small], everyone | set(fns) - set(small))
+        inl = pyinline.Inliner(small, [n for n in after if n in small], everyone | set(fns) - set(small),
+                                marked, bool(inline))
         report = inl.run(lambda n: pyopt.simplify(*fns[n], prog))
         if inline == "report":
             pyinline.show(report, sys.stderr)
@@ -2400,7 +2405,7 @@ def main(argv):
                     help="put the bodies of small functions in place of their calls: some 5%% "
                          "faster, slower to translate")
     ap.add_argument("-fno-inline-functions", dest="inline", action="store_false",
-                    help="keep every function (default)")
+                    help="only the functions marked always_inline (default)")
     ap.add_argument("--inline-report", dest="inline", action="store_const", const="report",
                     help="-finline-functions, and print what was inlined, what was not and why")
     o = ap.parse_args(argv)

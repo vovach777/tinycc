@@ -192,6 +192,19 @@ for k in errno dead cond exits opt inline; do
     done
 done
 
+# always_inline: from the source to the module, without a key
+$CC -w -fno-builtin -Dinline= "-D__attribute__(x)=" "$here/ainline.c" -o "$t/ai_ref"
+$LCC "$here/ainline.c" "$t/libpy.a" -o "$t/ai.elf"
+for f in "" -fno-inline-functions -finline-functions; do
+    $PYMAT $f "$t/ai.elf" -o "$t/ai.py"
+    PYTHONPATH="$LIBPY" python3 "$t/ai.py" > "$t/ai.txt"
+    "$t/ai_ref" | cmp - "$t/ai.txt"
+    if grep "^def in_" "$t/ai.py"; then echo "FAIL ainline $f: still there"; exit 1; fi
+    [ "$f" = -finline-functions ] || [ "$(grep -c "^def out_" "$t/ai.py")" = 4 ] \
+        || { echo "FAIL ainline $f: too much is gone"; exit 1; }
+    echo "PASS ainline $f"
+done
+
 # variable length arrays: scopes, UB, jumps
 python3 "$here/vla_check.py" "$t" "$CC" "$t/libpy.a" "$LIBPY" "$top/tools/pymat.py" $LCC
 

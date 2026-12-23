@@ -1260,6 +1260,8 @@ static void merge_funcattr(struct FuncAttr *fa, struct FuncAttr *fa1)
       fa->func_args = fa1->func_args;
     if (fa1->func_noreturn)
       fa->func_noreturn = 1;
+    if (fa1->func_alwinl)
+      fa->func_alwinl = 1;
     if (fa1->func_ctor)
       fa->func_ctor = 1;
     if (fa1->func_dtor)
