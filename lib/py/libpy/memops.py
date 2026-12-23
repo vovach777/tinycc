@@ -17,10 +17,22 @@ Contracts (FlatMemory):
 
 from __future__ import annotations
 
+import struct
+import sys
+
 from .abi import intrinsic, pure
 
 M = None
 _ABI_HASH = None
+
+# unpack_u32(M.buf, a)[0], pack_u32(M.buf, a, v): what an unaligned access is, without a
+# call of a Python function; unpack_bu32: big endian.  `_lp` is this module in generated code.
+_lp = sys.modules[__name__]
+for _t, _f in (("i16", "h"), ("u16", "H"), ("i32", "i"), ("u32", "I"), ("i64", "q"),
+               ("u64", "Q"), ("f32", "f"), ("f64", "d")):
+    globals()["unpack_" + _t] = struct.Struct("<" + _f).unpack_from
+    globals()["pack_" + _t] = struct.Struct("<" + _f).pack_into
+    globals()["unpack_b" + _t] = struct.Struct(">" + _f).unpack_from
 
 
 def abi_hash() -> str:
@@ -148,92 +160,92 @@ def st_bool(a, v):
 @pure
 @intrinsic("ldu.i8", mode="inline")
 def ldu_i8(a):
-    return M.rd_u_i8(a)
+    return M.i8[a]
 
 @pure
 @intrinsic("ldu.u8", mode="inline")
 def ldu_u8(a):
-    return M.rd_u_u8(a)
+    return M.buf[a]
 
 @pure
 @intrinsic("ldu.i16", mode="inline")
 def ldu_i16(a):
-    return M.rd_u_i16(a)
+    return _lp.unpack_i16(M.buf, a)[0]
 
 @pure
 @intrinsic("ldu.u16", mode="inline")
 def ldu_u16(a):
-    return M.rd_u_u16(a)
+    return _lp.unpack_u16(M.buf, a)[0]
 
 @pure
 @intrinsic("ldu.i32", mode="inline")
 def ldu_i32(a):
-    return M.rd_u_i32(a)
+    return _lp.unpack_i32(M.buf, a)[0]
 
 @pure
 @intrinsic("ldu.u32", mode="inline")
 def ldu_u32(a):
-    return M.rd_u_u32(a)
+    return _lp.unpack_u32(M.buf, a)[0]
 
 @pure
 @intrinsic("ldu.i64", mode="inline")
 def ldu_i64(a):
-    return M.rd_u_i64(a)
+    return _lp.unpack_i64(M.buf, a)[0]
 
 @pure
 @intrinsic("ldu.u64", mode="inline")
 def ldu_u64(a):
-    return M.rd_u_u64(a)
+    return _lp.unpack_u64(M.buf, a)[0]
 
 @pure
 @intrinsic("ldu.f32", mode="inline")
 def ldu_f32(a):
-    return M.rd_u_f32(a)
+    return _lp.unpack_f32(M.buf, a)[0]
 
 @pure
 @intrinsic("ldu.f64", mode="inline")
 def ldu_f64(a):
-    return M.rd_u_f64(a)
+    return _lp.unpack_f64(M.buf, a)[0]
 
 @intrinsic("stu.i8", mode="inline")
 def stu_i8(a, v):
-    M.wr_u_i8(a, ((v + 0x80) & 0xFF) - 0x80)
+    M.i8[a] = ((v + 0x80) & 0xFF) - 0x80
 
 @intrinsic("stu.u8", mode="inline")
 def stu_u8(a, v):
-    M.wr_u_u8(a, v & 0xFF)
+    M.buf[a] = v & 0xFF
 
 @intrinsic("stu.i16", mode="inline")
 def stu_i16(a, v):
-    M.wr_u_i16(a, ((v + 0x8000) & 0xFFFF) - 0x8000)
+    _lp.pack_i16(M.buf, a, ((v + 0x8000) & 0xFFFF) - 0x8000)
 
 @intrinsic("stu.u16", mode="inline")
 def stu_u16(a, v):
-    M.wr_u_u16(a, v & 0xFFFF)
+    _lp.pack_u16(M.buf, a, v & 0xFFFF)
 
 @intrinsic("stu.i32", mode="inline")
 def stu_i32(a, v):
-    M.wr_u_i32(a, ((v + 0x80000000) & 0xFFFFFFFF) - 0x80000000)
+    _lp.pack_i32(M.buf, a, ((v + 0x80000000) & 0xFFFFFFFF) - 0x80000000)
 
 @intrinsic("stu.u32", mode="inline")
 def stu_u32(a, v):
-    M.wr_u_u32(a, v & 0xFFFFFFFF)
+    _lp.pack_u32(M.buf, a, v & 0xFFFFFFFF)
 
 @intrinsic("stu.i64", mode="inline")
 def stu_i64(a, v):
-    M.wr_u_i64(a, ((v + 0x8000000000000000) & 0xFFFFFFFFFFFFFFFF) - 0x8000000000000000)
+    _lp.pack_i64(M.buf, a, ((v + 0x8000000000000000) & 0xFFFFFFFFFFFFFFFF) - 0x8000000000000000)
 
 @intrinsic("stu.u64", mode="inline")
 def stu_u64(a, v):
-    M.wr_u_u64(a, v & 0xFFFFFFFFFFFFFFFF)
+    _lp.pack_u64(M.buf, a, v & 0xFFFFFFFFFFFFFFFF)
 
 @intrinsic("stu.f32", mode="inline")
 def stu_f32(a, v):
-    M.wr_u_f32(a, v)
+    _lp.pack_f32(M.buf, a, v)
 
 @intrinsic("stu.f64", mode="inline")
 def stu_f64(a, v):
-    M.wr_u_f64(a, v)
+    _lp.pack_f64(M.buf, a, v)
 
 @pure
 @intrinsic("ldu.bool", mode="inline")

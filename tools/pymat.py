@@ -23,6 +23,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import pyalign  # noqa: E402
+import pyopt  # noqa: E402
 from pyalign import Align  # noqa: E402
 
 if sys.version_info < (3, 13):
@@ -1383,7 +1384,12 @@ class FuncGen(Align):
         self.mem_objects = [(o, o + n) for o, n in objects
                             if bisect.bisect_left(taken_s, o) < bisect.bisect_left(taken_s, o + n)
                             or self.overlapped(o, n)]
-        self.frame_of = {}
+        self.frame_spans = []               # the same, merged and in order, for in_frame
+        for lo, hi in sorted(self.mem_objects):
+            if self.frame_spans and lo <= self.frame_spans[-1][1]:
+                self.frame_spans[-1][1] = max(hi, self.frame_spans[-1][1])
+            else:
+                self.frame_spans.append([lo, hi])
         self.uses_memory = bool(self.mem_objects) or any(
             ins.op in ("copy", "vastart", "vla") or bool(self.alloca_sites) or (ins.op in ("ld", "st") and not
                                  (ins.args[1] if ins.op == "ld" else ins.args[0]).startswith("[L"))
@@ -1761,10 +1767,8 @@ class FuncGen(Align):
     def in_frame(self, ref):
         """Local L<off> lives in the frame memory (its object has its address taken)."""
         off = int(ref[1:])
-        r = self.frame_of.get(off)
-        if r is None:
-            r = self.frame_of[off] = any(lo <= off < hi for lo, hi in self.mem_objects)
-        return r
+        k = bisect.bisect_right(self.frame_spans, off, key=lambda s: s[0]) - 1
+        return k >= 0 and off < self.frame_spans[k][1]
 
     def mem_ref(self, base, tag, ty, kind, i=None):
         """Address Val and intrinsic name for a memory access."""
@@ -2127,7 +2131,9 @@ def py_name(f):
 
 class Options:
     """pymat options: -fsanitize=alignment, -Walign, --align-refuted=warn, -ffast-float."""
-    def __init__(self, sanitize=False, warn_align=False, refuted_warn=False, fast_float=False):
+    def __init__(self, sanitize=False, warn_align=False, refuted_warn=False, fast_float=False,
+                 optimize=True):
+        self.optimize = optimize
         self.sanitize, self.warn_align, self.refuted_warn = sanitize, warn_align, refuted_warn
         self.fast_float = fast_float
 
@@ -2190,6 +2196,8 @@ def analyze(elf_bytes, libpy_root=LIBPY, opts=None):
     prog = Prog(elf, funcs)
     gens = [FuncGen(f, helpers, lp, prog, opts) for f in funcs]
     defs = [g.gen() for g in gens]
+    if opts is None or opts.optimize:
+        defs = [pyopt.optimize(d, g.slot_norm | {"_fb": "u64"}) for d, g in zip(defs, gens)]
     return elf, funcs, gens, defs, prog, lp, helpers
 
 
@@ -2285,12 +2293,15 @@ def main(argv):
     ap.add_argument("-ffast-float", dest="fast_float", action="store_true",
                     help="FLT_EVAL_METHOD 1: float operations in double, rounded only by "
                          "stores and casts")
+    ap.add_argument("-O", dest="level", type=int, choices=(0, 1), default=1,
+                    help="0: the translation as it is; 1: optimized by pyopt (default)")
     o = ap.parse_args(argv)
     san = set(filter(None, o.sanitize.split(",")))
     if san - {"alignment"}:
         ap.error("-fsanitize: only alignment")
     opts = Options(sanitize="alignment" in san, warn_align=o.Walign,
-                   refuted_warn=o.align_refuted == "warn", fast_float=o.fast_float)
+                   refuted_warn=o.align_refuted == "warn", fast_float=o.fast_float,
+                   optimize=o.level > 0)
     try:
         src = materialize(open(o.elf, "rb").read(), o.libpy, opts)
     except PymatError as e:
