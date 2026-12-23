@@ -344,6 +344,8 @@ class Ctx:
         self.special = {}
         self.escape = None
         self.pdom = None
+        self.falls = False          # special statements do not jump (switch dispatch)
+        self.edges = {}
 
 
 class FuncGen(Align):
@@ -844,6 +846,62 @@ class FuncGen(Align):
         ctx.pdom = ipdom
         return ipdom
 
+    def reach(self, k, cut, stop, ctx):
+        """Blocks of the region reachable from k short of `cut`: (blocks, falls), falls if
+        some path gets to `stop` or off the end of the function.  Other ways out are
+        statements that jump: break, continue, return."""
+        seen, work, falls = set(), [k], False
+        while work:
+            k = work.pop()
+            if k == cut or k in seen:
+                continue
+            if k is None or k == stop:
+                falls = True
+                continue
+            if k in ctx.special or not ctx.inside(k):
+                continue
+            seen.add(k)
+            if k not in ctx.edges:
+                ce = self.construct_exit(k, ctx)
+                ctx.edges[k] = self.blocks[k].succ if ce is None else \
+                    [ce[1]] if ce[1] is not None else []
+            work += ctx.edges[k]
+        return seen, falls
+
+    def merge(self, n, yes, no, stop, ctx):
+        """Where the two ways of a branch come together: the block after its `if`.  The
+        post-dominator is that block when no way leaves by return, break or continue.
+        One that does never comes back, so what the others share need not be written
+        twice (`if (a) { if (b) return; } rest`: rest, 2**n in a row of them)."""
+        m = self.region_pdom(ctx).get(n)
+        m = None if m == -1 else m
+        if ctx.falls:
+            return m
+        def shared(cut):
+            a, fa = self.reach(yes, cut, stop, ctx)
+            b, fb = self.reach(no, cut, stop, ctx)
+            return {k for k in a & b if not self.short_return(k)}, fa or fb
+        twice, falls = shared(m)
+        if not twice and not (falls and m != stop):
+            return m
+        for c in sorted(twice if m is None else shared(None)[0]):
+            again, f = shared(c)
+            if not again and not f:
+                return c
+        return stop if falls and stop is not None else m
+
+    def short_return(self, k):
+        """A return that is as well written again as jumped to."""
+        size = 0
+        if not self.returns(k):
+            return False
+        while True:
+            b = self.blocks[k]
+            size += b.end - b.start
+            if b.term == "ret":
+                return size <= 16
+            k = b.succ[0]
+
     def emit_seq(self, n, stop, ctx, first=False):
         out = []
         while True:
@@ -877,9 +935,8 @@ class FuncGen(Align):
                 n = blk.succ[0]
                 continue
             taken, fall = blk.succ
-            m = self.region_pdom(ctx).get(n)
-            m = None if m == -1 else m
             test, yes, no = self.short_circuit(n, cond, ctx)
+            m = self.merge(n, yes, no, stop, ctx)
             then = self.emit_seq(yes, m, ctx) or [ast.Pass()]
             orelse = self.emit_seq(no, m, ctx)
             out.append(ast.If(test, then, orelse))
@@ -910,13 +967,13 @@ class FuncGen(Align):
                 want = is_and, no if is_and else yes
                 key = y, chain, want
                 if key not in memo:
-                    code, ycond = self.block_code(y)
+                    code, (yv, ynz) = self.block_code(y)
+                    ytest = self.embed(code, yv.node)
                     memo[key] = None
-                    if not code:
-                        yv, ynz = ycond
+                    if ytest is not None:
                         yt, yf = self.blocks[y].succ
                         y_yes, y_no = (yt, yf) if ynz else (yf, yt)
-                        memo[key] = self.fold(yv.node, y_yes, y_no, chain | {y}, ctx, memo, want)
+                        memo[key] = self.fold(ytest, y_yes, y_no, chain | {y}, ctx, memo, want)
                 if memo[key] is None:
                     continue
                 ytest, y_yes, y_no, chain = memo[key]
@@ -934,8 +991,71 @@ class FuncGen(Align):
             return ast.BoolOp(op(), a.values + [b])
         return ast.BoolOp(op(), [a, b])
 
+    @staticmethod
+    def embed(code, test):
+        """The statements of a condition block inside its test: `r = f(x)`, `r != 0` is
+        `(r := f(x)) != 0`.  None if that would change the order of evaluation, or a
+        statement is more than a register.  Without it the tail behind `a() && b()` is
+        translated for both branches, 2**n in an else-if chain."""
+        for s in reversed(code):
+            if not (isinstance(s, ast.Assign) and len(s.targets) == 1
+                    and isinstance(s.targets[0], ast.Name)):
+                return None
+            test, done = FuncGen.first_use(test, s.targets[0].id, s.value)
+            if done is not True:
+                return None
+        return test
+
+    @staticmethod
+    def first_use(e, var, value):
+        """Put (var := value) at the first use of var in e: (e, True), if nothing but
+        constants, other locals and arithmetic that cannot trap is evaluated before it.
+        (e, None): not used yet, go on; (e, False): no."""
+        go = FuncGen.first_use
+        if isinstance(e, ast.Name):
+            return (ast.NamedExpr(name(var, True), value), True) if e.id == var else (e, None)
+        if isinstance(e, ast.Constant):
+            return e, None
+        if isinstance(e, ast.Attribute):
+            if isinstance(e.value, ast.Name) and e.value.id in ("_lp", "_c"):
+                return e, None
+            fields, pure = ["value"], False
+        elif isinstance(e, ast.BinOp):
+            fields = ["left", "right"]
+            pure = isinstance(e.op, (ast.Add, ast.Sub, ast.Mult, ast.BitAnd, ast.BitOr, ast.BitXor))
+        elif isinstance(e, ast.UnaryOp):
+            fields, pure = ["operand"], True
+        elif isinstance(e, ast.Compare):
+            fields, pure = ["left", "comparators"], len(e.ops) == 1
+        elif isinstance(e, ast.BoolOp):
+            fields, pure = ["values"], False
+        elif isinstance(e, ast.IfExp):
+            fields, pure = ["test"], False
+        elif isinstance(e, ast.Call) and not e.keywords:
+            fields, pure = ["func", "args"], False
+        elif isinstance(e, ast.Subscript):
+            fields, pure = ["value", "slice"], False
+        elif isinstance(e, ast.NamedExpr):
+            fields, pure = ["value"], False
+        else:
+            return e, False
+        for f in fields:
+            old = getattr(e, f)
+            items = old if isinstance(old, list) else [old]
+            if isinstance(e, (ast.BoolOp, ast.Compare)):
+                items = items[:1]                       # the rest may not be evaluated
+            for i, x in enumerate(items):
+                new, done = go(x, var, value)
+                if done is None:
+                    continue
+                if done:
+                    e = copy.copy(e)                    # nodes are shared
+                    setattr(e, f, old[:i] + [new] + old[i + 1:] if isinstance(old, list) else new)
+                return e, done
+        return e, None if pure else False
+
     def pure_branch(self, y, chain, ctx):
-        """Block y is a bare condition reached only from the chain."""
+        """Block y is a condition, with calls or without, reached only from the chain."""
         if y is None or y in ctx.special or not ctx.inside(y):
             return False
         b = self.blocks[y]
@@ -944,7 +1064,7 @@ class FuncGen(Align):
         if any(p not in chain for p in b.preds):
             return False
         body = self.f.body
-        return all(body[i].op not in ("st", "ret", "arg", "call", "vastart", "copy")
+        return all(body[i].op not in ("st", "ret", "vastart", "copy")
                    for i in range(b.start, b.end))
 
     def emit_state_machine(self):
@@ -1162,6 +1282,7 @@ class FuncGen(Align):
         out, _ = self.block_code(n)                 # code before the entry jump
         # dispatch: a DAG whose exits are the case entries (their index) or the exit
         dctx = Ctx(disp, lambda t: disp <= t < ex)
+        dctx.falls = True
         for k, c in enumerate(cases):
             dctx.special[c] = (lambda k=k: [ast.Assign([name(var, True)], const(k))])
         dctx.special[ex] = lambda: [ast.Assign([name(var, True)], const(len(cases)))]
