@@ -24,6 +24,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import pyalign  # noqa: E402
+import pyinline  # noqa: E402
 import pyopt  # noqa: E402
 from pyalign import Align  # noqa: E402
 
@@ -2133,7 +2134,8 @@ def py_name(f):
 class Options:
     """pymat options: -fsanitize=alignment, -Walign, --align-refuted=warn, -ffast-float."""
     def __init__(self, sanitize=False, warn_align=False, refuted_warn=False, fast_float=False,
-                 optimize=True, whole=True):
+                 optimize=True, whole=True, inline=True):
+        self.inline = inline            # True, False or "report"
         self.optimize = optimize
         self.whole = whole              # nobody outside calls its functions
         self.sanitize, self.warn_align, self.refuted_warn = sanitize, warn_align, refuted_warn
@@ -2201,7 +2203,7 @@ def analyze(elf_bytes, libpy_root=LIBPY, opts=None):
     return elf, funcs, gens, defs, prog, lp, helpers
 
 
-def optimize(elf, elf_bytes, funcs, gens, defs, entry):
+def optimize(elf, elf_bytes, funcs, gens, defs, entry, inline=True):
     """pyopt over the program: (funcs, defs) without functions nothing leads to."""
     by_addr = {f.addr: f for f in funcs}
     sections = [(s["addr"], s["flags"], elf_bytes[s["off"]:s["off"] + s["size"]])
@@ -2240,34 +2242,57 @@ def optimize(elf, elf_bytes, funcs, gens, defs, entry):
     if entry is not None:
         pointed.add(entry.addr)
     prog = pyopt.Program([(a, d) for a, fl, d in sections if not fl & 1], results)
+    names = {f.pyname: f for f in funcs if f.addr in alive}
+    fns = {g.f.pyname: (d, g.slot_norm | {"_fb": "u64"}) for g, d in zip(gens, defs)
+           if g.f.pyname in names}
+    everyone = {n for n, f in names.items() if entry is None or f.addr in pointed}
+    small = {n: x for n, x in fns.items() if not pyopt.giant(x[0])}
+    for d, types in small.values():
+        pyopt.simplify(d, types, prog)
+
+    def callees(d):
+        return dict.fromkeys(x.func.id for s in d.body for x in pyopt.walk(s) if isinstance(
+            x, ast.Call) and isinstance(x.func, ast.Name) and x.func.id in names)
+    if inline:
+        after = postorder({n: callees(d) for n, (d, _) in fns.items()}, sorted(everyone))
+        inl = pyinline.Inliner(small, [n for n in after if n in small], everyone | set(fns) - set(small))
+        report = inl.run(lambda n: pyopt.simplify(*fns[n], prog))
+        if inline == "report":
+            pyinline.show(report, sys.stderr)
     # callers first: then the arguments of a function are known at every call of it
+    calls = {n: callees(d) for n, (d, _) in fns.items()}
     callers = {}
-    for a in alive:
+    order = postorder(calls, sorted(everyone))[::-1]
+    for a in order:
         for b in calls[a]:
             callers.setdefault(b, set()).add(a)
+    done = set()
+    for n in order:
+        if n in small and not pyopt.giant(fns[n][0]):
+            known = entry is not None and n not in everyone and callers.get(n, set()) <= done
+            pyopt.optimize(*fns[n], prog, prog.args.get(n) if known else None)
+            done.add(n)
+    kept = set(order)                   # the others were inlined everywhere
+    return [f for f in funcs if f.pyname in kept], [fns[f.pyname][0] for f in funcs if f.pyname in kept]
+
+
+def postorder(calls, roots):
+    """Functions reachable from roots, callees first."""
     order, seen = [], set()
-    for root in [entry.addr] if entry is not None else []:
-        stack = [(root, iter(calls[root]))]
+    for root in roots:
+        if root in seen:
+            continue
         seen.add(root)
+        stack = [(root, iter(calls[root]))]
         while stack:
             a, it = stack[-1]
-            b = next((b for b in it if b in by_addr and b not in seen), None)
+            b = next((b for b in it if b not in seen), None)
             if b is None:
                 order.append(stack.pop()[0])
             else:
                 seen.add(b)
                 stack.append((b, iter(calls[b])))
-    order.reverse()
-    order = [a for a in alive if a not in seen] + order
-    gen = {g.f.addr: (g, d) for g, d in zip(gens, defs)}
-    done = set()
-    for a in order:
-        g, d = gen[a]
-        known = entry is not None and a not in pointed and callers.get(a, set()) <= done
-        types = g.slot_norm | {"_fb": "u64"}
-        if pyopt.optimize(d, types, prog, prog.args.get(by_addr[a].pyname) if known else None):
-            done.add(a)
-    return [f for f in funcs if f.addr in alive], [gen[f.addr][1] for f in funcs if f.addr in alive]
+    return order
 
 
 def materialize(elf_bytes, libpy_root=LIBPY, opts=None):
@@ -2287,7 +2312,8 @@ def materialize(elf_bytes, libpy_root=LIBPY, opts=None):
     entry = by_addr.get(elf["entry"])
     if opts is None or opts.optimize:
         whole = entry is not None and (opts is None or opts.whole)
-        funcs, defs = optimize(elf, elf_bytes, funcs, gens, defs, entry if whole else None)
+        funcs, defs = optimize(elf, elf_bytes, funcs, gens, defs, entry if whole else None,
+                               opts is None or opts.inline)
     mod = ast.Module(body=[], type_ignores=[])
     if prog.need_cabi or any(g.uses_memory for g in gens):
         # the memory image: allocated data sections at their addresses, a stack above
@@ -2370,13 +2396,17 @@ def main(argv):
     ap.add_argument("-fno-whole-program", dest="whole", action="store_false",
                     help="the functions of the module are called from outside: keep them all, "
                          "assume nothing about their arguments")
+    ap.add_argument("-fno-inline", dest="inline", action="store_false", default=True,
+                    help="keep every function: for reading and for tracebacks")
+    ap.add_argument("--inline-report", dest="inline", action="store_const", const="report",
+                    help="print what was inlined, what was not and why")
     o = ap.parse_args(argv)
     san = set(filter(None, o.sanitize.split(",")))
     if san - {"alignment"}:
         ap.error("-fsanitize: only alignment")
     opts = Options(sanitize="alignment" in san, warn_align=o.Walign,
                    refuted_warn=o.align_refuted == "warn", fast_float=o.fast_float,
-                   optimize=o.level > 0, whole=o.whole)
+                   optimize=o.level > 0, whole=o.whole, inline=o.inline)
     try:
         src = materialize(open(o.elf, "rb").read(), o.libpy, opts)
     except PymatError as e:

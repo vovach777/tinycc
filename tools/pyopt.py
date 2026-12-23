@@ -120,6 +120,11 @@ def within(r, lo, hi):
 
 def op_range(op, a, b):
     """The range of `a op b`."""
+    if a is not INF and b is not INF and a[0] == a[1] and b[0] == b[1] and \
+            isinstance(op, (ast.BitAnd, ast.BitOr, ast.BitXor)):
+        x, y = a[0], b[0]
+        v = x & y if isinstance(op, ast.BitAnd) else x | y if isinstance(op, ast.BitOr) else x ^ y
+        return v, v
     if isinstance(op, ast.BitAnd):
         if a is not INF and b is not INF and a[0] >= 0 and b[0] >= 0:
             return 0, min(a[1], b[1])
@@ -1551,9 +1556,8 @@ class Last(ast.NodeTransformer):
         return e
 
 
-def optimize(fn, types, prog=None, params=None):
-    """fn: the FunctionDef of a translated function; types: variable -> C type of its values;
-    prog: what is known about the program; params: ranges of the arguments at every call."""
+def giant(fn):
+    """Too much for the walks here: left as it is (tests2/101_cleanup: 65536 variables)."""
     nodes, forks, names = 0, 0, set()
     for s in fn.body:
         for x in walk(s):
@@ -1562,35 +1566,53 @@ def optimize(fn, types, prog=None, params=None):
                 names.add(x.id)
             elif isinstance(x, (ast.If, ast.While, ast.BoolOp, ast.IfExp)):
                 forks += 1
-    if nodes > MAXNODES or forks * len(names) > MAXWORK:
-        return False                    # a giant (tests2/101_cleanup: 65536 variables)
-    volatile = {"_sp", "_sl", "M"} | {n for x in ast.walk(fn) if isinstance(x, ast.Global) for n in x.names}
-    limit = sys.getrecursionlimit()
-    sys.setrecursionlimit(max(limit, 100000))
-    try:
-        def start(num):
-            st = State()
-            for a, r in zip(fn.args.args, params or ()):
-                t = type_range(types.get(a.arg))
-                if t is not INF and within(r, *t) and a.arg not in volatile:
-                    st.vn[a.arg] = num.fresh(r)
-            return st
+    return nodes > MAXNODES or forks * len(names) > MAXWORK
 
-        def number(body, mode, plan):
-            num = Numbering(types, volatile, mode, plan, prog=prog)
-            return num.block(body, start(num))[0]
 
-        def live(body, last=False):
-            return Live(volatile, last).block(body, frozenset(), frozenset(), frozenset())[0]
-        test_loads.count = 0
-        body = shape(fn.body)
-        body = live(number(body, 0, {}))
-        body = live(number(test_loads(body), 0, {}))
-        plan = {}
-        number(body, 1, plan)
-        body = live(number(body, 2, plan), True)
-        body = [Last().visit(s) for s in local_views(body)]
-        fn.body = body or [ast.Pass()]
-    finally:
-        sys.setrecursionlimit(limit)
-    return True
+def deep(f):
+    """f with room for recursion over a deep tree."""
+    def g(*args, **kw):
+        limit = sys.getrecursionlimit()
+        sys.setrecursionlimit(max(limit, 100000))
+        try:
+            return f(*args, **kw)
+        finally:
+            sys.setrecursionlimit(limit)
+    return g
+
+
+def globals_of(fn):
+    return {"_sp", "_sl", "M"} | {n for x in ast.walk(fn) if isinstance(x, ast.Global) for n in x.names}
+
+
+def live(body, volatile, last=False):
+    return Live(volatile, last).block(body, frozenset(), frozenset(), frozenset())[0]
+
+
+@deep
+def simplify(fn, types, prog=None):
+    """The first pass alone: what the function costs is seen after it."""
+    volatile = globals_of(fn)
+    body = Numbering(types, volatile, 0, {}, prog=prog).block(shape(fn.body), State())[0]
+    fn.body = live(body, volatile) or [ast.Pass()]
+
+
+@deep
+def optimize(fn, types, prog=None, params=None):
+    """fn: a translated function after simplify; types: variable -> C type of its values;
+    prog: what is known about the program; params: ranges of the arguments at every call."""
+    volatile = globals_of(fn)
+
+    def number(body, mode, plan):
+        num, st = Numbering(types, volatile, mode, plan, prog=prog), State()
+        for a, r in zip(fn.args.args, params or ()):
+            t = type_range(types.get(a.arg))
+            if t is not INF and within(r, *t) and a.arg not in volatile:
+                st.vn[a.arg] = num.fresh(r)
+        return num.block(body, st)[0]
+    test_loads.count = 0
+    body = live(number(test_loads(shape(fn.body)), 0, {}), volatile)
+    plan = {}
+    number(body, 1, plan)
+    body = live(number(body, 2, plan), volatile, True)
+    fn.body = [Last().visit(s) for s in local_views(body)] or [ast.Pass()]
