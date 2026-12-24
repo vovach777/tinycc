@@ -136,4 +136,6 @@ int *__errno_location(void);
 #define ENOTRECOVERABLE 131
 #define ERFKILL 132
 #define EWOULDBLOCK 11
+#define EDEADLK 35
+#define EOPNOTSUPP 95
 #endif

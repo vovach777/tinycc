@@ -1834,6 +1834,7 @@ ST_FUNC void py_vla(int addr);
 ST_FUNC void py_local(int addr, int size);
 ST_FUNC void py_claim(int align);
 ST_FUNC void gen_struct_copy(int size);
+ST_FUNC void gen_struct_copy_volatile(int size);
 ST_FUNC void gen_va_start(void);
 #endif
 

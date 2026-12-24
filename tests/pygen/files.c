@@ -4,7 +4,7 @@
 #include <unistd.h>
 #include <fcntl.h>
 
-int main(void)
+int main(int argc, char **argv)
 {
     static const char name[] = "\320\261\320\260\320\267\320\260.tmp";
     FILE *f = fopen("/dev/full", "w");
@@ -18,5 +18,13 @@ int main(void)
     fd = open(name, O_RDONLY); printf("%d", fd >= 0);
     printf(" %d %s", (int)read(fd, b, 3), b); close(fd);
     printf(" %d", unlink(name)); printf(" %d\n", open(name, O_RDONLY));
+    /* stdout itself: run.sh gives it a full disk with an argument */
+    if (argc > 1) {
+        int a = printf("lost\n") >= 0, c = fflush(stdout), e = errno == 28, d = ferror(stdout) != 0;
+        clearerr(stdout);
+        int p = puts("more") >= 0, q = fclose(stdout);
+        fprintf(stderr, "%d %d %d %d %d %d\n", a, c, e, d, p, q);
+        return 3;
+    }
     return 0;
 }

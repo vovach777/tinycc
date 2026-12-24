@@ -1907,6 +1907,20 @@ static int adjust_bf(SValue *sv, int bit_pos, int bit_size)
     return t;
 }
 
+/* The value of a volatile object is read once, where C says so (5.1.2.3): before its type
+   changes under it, and also when it is not used.  Native targets keep no such record. */
+static void gv_volatile(void)
+{
+#ifdef TCC_TARGET_PY
+    int t = vtop->type.t, bt = t & VT_BTYPE;
+    if ((vtop->r & VT_LVAL) && (t & VT_VOLATILE) && !(t & VT_ARRAY_MASK)
+        && bt != VT_STRUCT && bt != VT_FUNC && bt != VT_VOID) {
+        gv(is_float(t) ? RC_FLOAT : RC_INT);
+        vtop->type.t &= ~VT_QUAL;
+    }
+#endif
+}
+
 /* store vtop a register belonging to class 'rc'. lvalues are
    converted to values. Cannot be used if cannot be converted to
    register value (such as structures). */
@@ -3431,6 +3445,14 @@ ST_FUNC void gen_op(int op)
     CType type1, combtype;
     int op_class = op;
 
+#ifdef TCC_TARGET_PY
+    if ((vtop[-1].type.t | vtop->type.t) & VT_VOLATILE) {
+        vswap();                /* x * 0 reads x too */
+        gv_volatile();
+        vswap();
+        gv_volatile();
+    }
+#endif
     if (op == TOK_SHR || op == TOK_SAR || op == TOK_SHL)
         op_class = SHIFT_OP;
     else if (TOK_ISCOND(op)) /* == != > ... */
@@ -3758,10 +3780,13 @@ static void gen_cast(CType *type)
 {
     int sbt, dbt, sf, df, c;
     int dbt_bt, sbt_bt, ds, ss, bits, trunc;
-    CType orig_src_type = vtop->type;
+    CType orig_src_type;
     int orig_is_const = ((vtop->r & (VT_VALMASK | VT_LVAL | VT_SYM)) == VT_CONST);
     uint64_t orig_const_val = orig_is_const ? (uint64_t)vtop->c.i : 0;
     unsigned char orig_int_tz = svalue_int_tz(vtop);
+
+    gv_volatile();
+    orig_src_type = vtop->type;
 
     /* special delayed cast for char/short */
     if (vtop->r & VT_MUSTCAST)
@@ -4369,6 +4394,9 @@ ST_FUNC void vstore(void)
     if (sbt == VT_STRUCT) {
         /* if structure, only generate pointer */
         /* structure assignment : generate memcpy */
+#ifdef TCC_TARGET_PY
+        int is_volatile = (ft | vtop->type.t) & VT_VOLATILE;
+#endif
         size = type_size(&vtop->type, &align);
         /* destination, keep on stack() as result */
         vpushv(vtop - 1);
@@ -4393,6 +4421,11 @@ ST_FUNC void vstore(void)
             && !tcc_state->do_bounds_check
 #endif
             ) {
+#ifdef TCC_TARGET_PY
+            if (is_volatile)
+                gen_struct_copy_volatile(size);
+            else
+#endif
             gen_struct_copy(size);
         } else
 #endif
@@ -4417,6 +4450,10 @@ ST_FUNC void vstore(void)
 
         /* save lvalue as expression result (example: s.b = s.a = n;) */
         vdup(), vtop[-1] = vtop[-2];
+#ifdef TCC_TARGET_PY
+        /* the result is the stored value, a volatile field is not read for it */
+        vtop[-2].type.t &= ~VT_VOLATILE;
+#endif
 
         bit_pos = BIT_POS(ft);
         bit_size = BIT_SIZE(ft);
@@ -7787,10 +7824,12 @@ ST_FUNC void gexpr(void)
     expr_eq();
     if (tok == ',') {
         do {
+            gv_volatile();
             vpop();
             next();
             expr_eq();
         } while (tok == ',');
+        gv_volatile();
 
         /* convert array & function to pointer */
         vtop->type.t &= ~VT_QUAL;
@@ -8396,6 +8435,7 @@ static void block(int flags)
                 e = gjmp(0);
                 d = gind();
                 gexpr();
+                gv_volatile();
                 vpop();
                 gjmp_addr(c);
                 gsym(e);
@@ -8576,10 +8616,12 @@ static void block(int flags)
                     if (!has_value)
                         unget_tok(t);
                     if (flags & STMT_EXPR) {
+                        gv_volatile();
                         vpop();
                         gexpr();
                     } else {
                         gexpr();
+                        gv_volatile();
                         vpop();
                     }
                     skip(';');

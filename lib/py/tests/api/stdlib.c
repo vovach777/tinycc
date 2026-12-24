@@ -20,6 +20,8 @@ void api_stdlib(void) {
     (void)np;
     double (*p_atof)(const char *) = atof; (void)p_atof;
     int (*p_system)(const char *) = system; (void)p_system;
+    int (*p_mkstemp)(char *) = mkstemp; (void)p_mkstemp;
+    void *(*p_bsearch)(const void *, const void *, size_t, size_t, int (*)(const void *, const void *)) = bsearch; (void)p_bsearch;
     (void)p_malloc; (void)p_calloc; (void)p_realloc; (void)p_free;
     (void)p_exit; (void)p_atoi; (void)p_strtol; (void)p_strtoll;
     (void)p_strtod; (void)p_strtoul; (void)p_strtoull; (void)p_getenv;

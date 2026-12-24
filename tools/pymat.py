@@ -157,10 +157,12 @@ TYPE_SIZE = {"i8": 1, "u8": 1, "i16": 2, "u16": 2, "i32": 4, "u32": 4, "i64": 8,
 
 
 class Insn:
-    __slots__ = ("addr", "op", "ty", "args", "text", "target", "line")
+    __slots__ = ("addr", "op", "ty", "args", "text", "target", "line", "volatile")
 
     def __init__(self, addr, op, ty, args, text, line=None):
-        self.addr, self.op, self.ty, self.args, self.text = addr, op, ty, args, text
+        self.volatile = args[-1:] == ["volatile"]
+        self.addr, self.op, self.ty, self.text = addr, op, ty, text
+        self.args = args[:-1] if self.volatile else args
         self.line = line
 
 
@@ -1540,8 +1542,12 @@ class FuncGen(Align):
                                      self.lp.use(sop, [addr.node]))
                 else:
                     node = self.lp.use(op_, [addr.node])
-                self.define(i, a[0], Val(node, ty if ty in INT_TYPES else None,
-                                         addr.reads | {"mem"}))
+                norm = ty if ty in INT_TYPES else None
+                if ins.volatile:        # read here and now, used or not; pyopt sees a call
+                    self.materialize(a[0], Val(ast.Call(name("_volatile"), [node], []), norm,
+                                               addr.reads | {"mem"}))
+                else:
+                    self.define(i, a[0], Val(node, norm, addr.reads | {"mem"}))
         elif op == "st":
             base = a[0].strip("[]")
             self.sp_var = "_vp"         # the address of the array just made, or
@@ -2300,6 +2306,16 @@ def postorder(calls, roots):
     return order
 
 
+class Volatile(ast.NodeTransformer):
+    """`_volatile(x)` kept a volatile read apart from the others while the program was
+    optimized; what is left of it is x.  Stores and copies need nothing: they are statements,
+    nobody removes, joins or moves them.  Nor does a volatile local that lives in a Python
+    variable: no pointer to it, so no signal handler either."""
+    def visit_Call(self, x):
+        self.generic_visit(x)
+        return x.args[0] if isinstance(x.func, ast.Name) and x.func.id == "_volatile" else x
+
+
 def materialize(elf_bytes, libpy_root=LIBPY, opts=None):
     elf, funcs, gens, defs, prog, lp, helpers = analyze(elf_bytes, libpy_root, opts)
     if any(f.name == "main" and f.params for f in funcs):
@@ -2319,6 +2335,8 @@ def materialize(elf_bytes, libpy_root=LIBPY, opts=None):
         whole = entry is not None and (opts is None or opts.whole)
         funcs, defs = optimize(elf, elf_bytes, funcs, gens, defs, entry if whole else None,
                                opts is not None and opts.inline)
+    if any(ins.volatile for f in funcs for ins in f.body):
+        defs = [Volatile().visit(d) for d in defs]
     mod = ast.Module(body=[], type_ignores=[])
     if prog.need_cabi or any(g.uses_memory for g in gens):
         # the memory image: allocated data sections at their addresses, a stack above

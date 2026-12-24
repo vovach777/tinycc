@@ -948,6 +948,14 @@ class Numbering:
         pure = pure_call(e)
         if not isinstance(f, (ast.Name, ast.Attribute)):
             f = self.ev(f, st)[0]
+        if isinstance(f, ast.Name) and f.id == "_volatile":    # pymat: a read of its own
+            ro, self.prog.ro = self.prog.ro, []                 # const volatile is read too
+            st.mem.clear()
+            x, n = self.ev(e.args[0], st)
+            st.mem.clear()
+            self.prog.ro = ro
+            self.eff += 1
+            return ast.Call(f, [x], []), None, self.rng(st, n)
         args, ns = [], []
         for x in e.args:
             x, n = self.ev(x, st)

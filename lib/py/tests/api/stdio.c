@@ -45,6 +45,8 @@ void api_stdio(void) {
     (void)f0; (void)f1; (void)f2; (void)np;
     FILE *(*p_popen)(const char *, const char *) = popen; (void)p_popen;
     int (*p_pclose)(FILE *) = pclose; (void)p_pclose;
+    int (*p_rename)(const char *, const char *) = rename; (void)p_rename;
+    void (*p_perror)(const char *) = perror; (void)p_perror;
     (void)p_printf; (void)p_fprintf; (void)p_sprintf; (void)p_snprintf;
     (void)p_sscanf; (void)p_putchar; (void)p_getchar; (void)p_puts;
     (void)p_fopen; (void)p_fclose; (void)p_fgets; (void)p_fputc;

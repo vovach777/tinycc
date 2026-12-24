@@ -29,5 +29,7 @@ unsigned long strtoul(const char *s, char **endp, int base);
 unsigned long long strtoull(const char *s, char **endp, int base);
 char *getenv(const char *name);
 char *realpath(const char *path, char *resolved_path);
+int mkstemp(char *name_template);
+void *bsearch(const void *key, const void *base, size_t nmemb, size_t size, int (*compar)(const void *, const void *));
 void qsort(void *base, size_t nmemb, size_t size, int (*compar)(const void *, const void *));
 #endif

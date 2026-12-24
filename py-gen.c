@@ -46,6 +46,9 @@
  *    copy rD, rS, #size            struct copy (memmove)
  *    ld/st through a register end with `, a<N>` (aligned by type) or `, u<N>`
  *    (poisoned, known alignment N)
+ *    ld, st and copy of a volatile object end with `, volatile` (after the alignment):
+ *    each is done exactly once, in this order with the other volatile ones, whatever a
+ *    materializer thinks it knows about the memory (ISO C 5.1.2.3)
  *
  *  A call of LibPy's setjmp is setjmp itself (pymat: a resume point of the
  *  function's state machine); longjmp is a C function of LibPy.
@@ -252,27 +255,29 @@ static void py_align_tag(char *buf, int n, SValue *sv)
     }
 }
 
+#define PY_VOLATILE(t) ((t) & VT_VOLATILE ? ", volatile" : "")
+
 ST_FUNC void load(int r, SValue *sv)
 {
     int fr = sv->r, v = fr & VT_VALMASK, ft = sv->type.t, fc = sv->c.i;
     char head[64];
 
     if (fr & VT_LVAL) {
-        const char *t = py_ty(ft);
+        const char *t = py_ty(ft), *vol = PY_VOLATILE(ft);
         char tag[16] = "";
         if (v == VT_LLOCAL) {
             py_align_tag(tag, sizeof tag, sv);
             snprintf(head, sizeof head, "ld.u64 r%d, [", PY_RT);
             py_emit_ref(head, VT_LOCAL, fc, NULL, "]");
-            py_emit("ld.%s r%d, [r%d]%s", t, r, PY_RT, tag);
+            py_emit("ld.%s r%d, [r%d]%s%s", t, r, PY_RT, tag, vol);
             return;
         }
         if (v < VT_CONST)
             py_align_tag(tag, sizeof tag, sv);
         snprintf(head, sizeof head, "ld.%s r%d, [", t, r);
         {
-            char tail[24];
-            snprintf(tail, sizeof tail, "]%s", tag);
+            char tail[32];
+            snprintf(tail, sizeof tail, "]%s%s", tag, vol);
             py_emit_ref(head, fr, v < VT_CONST ? 0 : fc, sv->sym, tail);
         }
         return;
@@ -322,8 +327,8 @@ ST_FUNC void load(int r, SValue *sv)
 ST_FUNC void store(int r, SValue *sv)
 {
     int fr = sv->r, v = fr & VT_VALMASK, ft = sv->type.t, fc = sv->c.i;
-    const char *t = py_ty(ft);
-    char head[64], tail[32];
+    const char *t = py_ty(ft), *vol = PY_VOLATILE(ft);
+    char head[64], tail[40];
 
     if (!(fr & VT_LVAL) && v != VT_LOCAL && !(v == VT_CONST && (fr & VT_SYM)))
         tcc_error("pygen: store to a non-lvalue 0x%x", fr);
@@ -331,11 +336,11 @@ ST_FUNC void store(int r, SValue *sv)
         char tag[16] = "";
         if (v < VT_CONST || v == VT_LLOCAL)
             py_align_tag(tag, sizeof tag, sv);
-        snprintf(tail, sizeof tail, "], r%d%s", r, tag);
+        snprintf(tail, sizeof tail, "], r%d%s%s", r, tag, vol);
         if (v == VT_LLOCAL) {
             snprintf(head, sizeof head, "ld.u64 r%d, [", PY_RT);
             py_emit_ref(head, VT_LOCAL, fc, NULL, "]");
-            py_emit("st.%s [r%d], r%d%s", t, PY_RT, r, tag);
+            py_emit("st.%s [r%d], r%d%s%s", t, PY_RT, r, tag, vol);
             return;
         }
     }
@@ -804,12 +809,23 @@ ST_FUNC void gfunc_epilog(void)
     py_emit(".end %d", (-loc + 7) & -8);
 }
 
-ST_FUNC void gen_struct_copy(int size)
+static void py_copy(int size, const char *vol)
 {
     gv2(RC_INT, RC_INT);
-    py_emit("copy r%d, r%d, #%d", vtop[-1].r & VT_VALMASK, vtop->r & VT_VALMASK, size);
+    py_emit("copy r%d, r%d, #%d%s", vtop[-1].r & VT_VALMASK, vtop->r & VT_VALMASK, size, vol);
     vpop();
     vpop();
+}
+
+ST_FUNC void gen_struct_copy(int size)
+{
+    py_copy(size, "");
+}
+
+/* one of the two structures is volatile */
+ST_FUNC void gen_struct_copy_volatile(int size)
+{
+    py_copy(size, ", volatile");
 }
 
 /* a local object of the frame: L<off> .. L<off+size> */

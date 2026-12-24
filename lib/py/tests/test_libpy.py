@@ -727,6 +727,18 @@ def test_glibc_cross_include():
             "conflicting types for \u2018fstat\u2019",
             "before \u2018.\u2019 token",     # glibc: st_atime is a macro
         ],
+        "signal.h": [
+            "redefinition of \u2018struct sigaction\u2019",
+            "before \u2018.\u2019 token",     # glibc: sa_handler is a macro
+            "conflicting types for \u2018sigset_t\u2019",
+            "conflicting types for \u2018sigaction\u2019",
+            "conflicting types for \u2018sigemptyset\u2019",
+            "conflicting types for \u2018sigfillset\u2019",
+            "conflicting types for \u2018sigaddset\u2019",
+            "conflicting types for \u2018sigdelset\u2019",
+            "conflicting types for \u2018sigismember\u2019",
+            "conflicting types for \u2018sigprocmask\u2019",
+        ],
         "utime.h": [
             "redefinition of \u2018struct utimbuf\u2019",
             "conflicting types for \u2018utime\u2019",

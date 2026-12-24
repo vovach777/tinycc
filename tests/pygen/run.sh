@@ -200,6 +200,26 @@ rc=0; (cd "$t"; ./px_ref) > "$t/px_ref.txt" || rc=$?; [ "$rc" = 7 ]
 rc=0; (cd "$t"; PYTHONPATH="$LIBPY" python3 "$t/px.py") > "$t/px.txt" || rc=$?; [ "$rc" = 7 ]
 cmp "$t/px.txt" "$t/px_ref.txt" && echo "PASS posix"
 
+# signals: handlers and masks as with glibc; without a handler the signal ends the program
+$CC -w "$here/signals.c" -o "$t/sg_ref"
+$LCC "$here/signals.c" "$t/libpy.a" -o "$t/sg.elf"
+$PYMAT "$t/sg.elf" -o "$t/sg.py"
+"$t/sg_ref" > "$t/sg_ref.txt" 2>&1
+PYTHONPATH="$LIBPY" python3 "$t/sg.py" > "$t/sg.txt" 2>&1
+cmp "$t/sg.txt" "$t/sg_ref.txt"
+PYTHONPATH="$LIBPY" python3 "$here/signals_check.py" "$t/sg_ref" "$t/sg.py"
+
+# volatile: every access in the IR, and as many reads in the module
+$CC -w "$here/volatile.c" -o "$t/vol_ref"
+$LCC "$here/volatile.c" "$t/libpy.a" -o "$t/vol.elf"
+rc=0; "$t/vol_ref" || rc=$?
+for o in -O0 -O1 -fno-whole-program; do
+    $PYMAT $o "$t/vol.elf" -o "$t/vol$o.py"
+    rc2=0; PYTHONPATH="$LIBPY" python3 "$t/vol$o.py" || rc2=$?
+    [ $rc = $rc2 ] || { echo "FAIL volatile $o: exit $rc2, gcc $rc"; exit 1; }
+done
+python3 "$here/volatile_check.py" "$here/volatile.c" "$t/vol.elf" "$t"/vol-*.py
+
 # always_inline: from the source to the module, without a key
 $CC -w -fno-builtin -Dinline= "-D__attribute__(x)=" "$here/ainline.c" -o "$t/ai_ref"
 $LCC "$here/ainline.c" "$t/libpy.a" -o "$t/ai.elf"
@@ -212,6 +232,11 @@ for f in "" -fno-inline-functions -finline-functions; do
         || { echo "FAIL ainline $f: too much is gone"; exit 1; }
     echo "PASS ainline $f"
 done
+
+rc=0; rc2=0
+"$t/files_ref" full 2> "$t/files_ref.txt" > /dev/full || rc=$?
+PYTHONPATH="$LIBPY" python3 "$t/files.py" full 2> "$t/files.txt" > /dev/full || rc2=$?
+cmp "$t/files.txt" "$t/files_ref.txt" && [ "$rc $rc2" = "3 3" ] && echo "PASS files, stdout to a full disk"
 
 # variable length arrays: scopes, UB, jumps
 python3 "$here/vla_check.py" "$t" "$CC" "$t/libpy.a" "$LIBPY" "$top/tools/pymat.py" $LCC

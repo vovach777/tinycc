@@ -4,7 +4,7 @@ Functions of the C ABI like those of `cabi.py` (ISO C lives there), found by too
 the same way.  Each is Python's own `os` over the program's memory: OSError becomes -1 and
 errno, a function the host does not have is ENOSYS.  Structures have the layout of
 include/ (offsets: lib/py/tests/api).  What the memory of a program cannot give is an error, never a
-pretended success: mmap is ENODEV, the C memory is not mapped by the kernel.
+pretended success: a file mapped MAP_SHARED is ENODEV, the kernel does not see this memory.
 """
 
 from __future__ import annotations
@@ -12,6 +12,7 @@ from __future__ import annotations
 import errno as _errno
 import functools as _functools
 import os as _os
+import secrets as _secrets
 import signal as _signal
 import stat as _stat
 import struct as _struct
@@ -30,14 +31,14 @@ try:
 except ImportError:
     _resource = None
 
-_mem = _heap = _io = _lc = None
+_mem = _heap = _io = _lc = _fn = None
 _FAILED = (1 << 64) - 1             # MAP_FAILED
 
 
-def bind(mem, heap, io, lc):
-    """The process runtime (cabi.memory)."""
-    global _mem, _heap, _io, _lc
-    _mem, _heap, _io, _lc = mem, heap, io, lc
+def bind(mem, heap, io, lc, fn=None):
+    """The process runtime (cabi.memory); fn: address of a C function -> the function."""
+    global _mem, _heap, _io, _lc, _fn
+    _mem, _heap, _io, _lc, _fn = mem, heap, io, lc, fn
 
 
 def _path(p):
@@ -171,16 +172,43 @@ def isatty(fd):
     return 1
 
 
+_maps: dict = {}                                # address -> length
+
+
 @cfunc
+@_posix(error=_FAILED)
 def mmap(addr, n, prot, flags, fd, off):
-    _lc._set_errno(_errno.ENODEV)
-    return _FAILED
+    """A private mapping is a copy; one shared with a file would need the kernel."""
+    anonymous = flags & 0x20
+    if n == 0 or off & 4095 or flags & 0x10 or flags & 3 not in (1, 2):    # MAP_FIXED
+        raise _fail(_errno.EINVAL)
+    if not anonymous and flags & 1:
+        raise _fail(_errno.ENODEV)
+    data = b""
+    if not anonymous:
+        fh = _vfs.fd_stream(fd)
+        if fh is not None:
+            data = fh.getvalue()[off:off + n]
+        else:
+            while len(data) < n and (b := _os.pread(fd, n - len(data), off + len(data))):
+                data += b
+    size = n + 4095 & -4096
+    p = _heap.memalign(4096, size)
+    if not p:
+        raise _fail(_errno.ENOMEM)
+    _mem.write_bytes(p, data + bytes(size - len(data)))
+    _maps[p] = size
+    return p
 
 
 @cfunc
+@_posix
 def munmap(addr, n):
-    _lc._set_errno(_errno.EINVAL)
-    return -1
+    """The whole mapping, not a part of it."""
+    if _maps.get(addr) != n + 4095 & -4096:
+        raise _fail(_errno.EINVAL)
+    del _maps[addr]
+    _heap.free(addr)
 
 
 # ---------------------------------------------------------------- FILE * over them
@@ -325,6 +353,23 @@ def rmdir(path):
 @_posix
 def unlink(path):
     _os.unlink(_path(path))
+
+
+@cfunc
+@_posix
+def mkstemp(template):
+    t = _mem.read_cstr(template)
+    if t[-6:] != b"XXXXXX":
+        raise _fail(_errno.EINVAL)
+    for _ in range(1000):
+        name = t[:-6] + _secrets.token_hex(3).encode()
+        try:
+            fd = _os.open(_os.fsdecode(name), _os.O_RDWR | _os.O_CREAT | _os.O_EXCL, 0o600)
+        except FileExistsError:
+            continue
+        _mem.write_bytes(template, name)
+        return fd
+    raise _fail(_errno.EEXIST)
 
 
 @cfunc
@@ -491,6 +536,145 @@ def getrusage(who, buf):
     _mem.write_bytes(buf, _struct.pack(
         "<18q", int(r.ru_utime), int(r.ru_utime % 1 * 10**6), int(r.ru_stime),
         int(r.ru_stime % 1 * 10**6), *map(int, r[2:16])))
+
+
+# ---------------------------------------------------------------- signals
+# Python runs a handler between two operations of the program, never inside one, and
+# restarts an interrupted call by itself (PEP 475): that is SA_RESTART.  Without it C
+# expects EINTR, which Python does not show, so sigaction refuses it.  What else Python
+# cannot do (SA_SIGINFO) is not in signal.h.
+
+SA_RESTART, SA_NODEFER, SA_RESETHAND = 0x10000000, 0x40000000, 0x80000000
+_actions: dict = {}                             # signal -> (handler, mask, flags)
+
+
+def _signals(mask):
+    return [n for n in _signal.valid_signals() if mask >> n - 1 & 1]
+
+
+def _mask_of(signals):
+    return sum(1 << n - 1 for n in signals)
+
+
+def _with_mask(mask, f, *args):
+    if not hasattr(_signal, "pthread_sigmask"):
+        return f(*args)
+    old = _signal.pthread_sigmask(_signal.SIG_BLOCK, _signals(mask))
+    try:
+        return f(*args)
+    finally:
+        _signal.pthread_sigmask(_signal.SIG_SETMASK, old)
+
+
+def install(sig, handler, mask=0, flags=SA_RESTART):
+    """The old (handler, mask, flags)."""
+    old = _actions.get(sig, (0, 0, 0))
+
+    def run(n, frame):
+        if flags & SA_RESETHAND:
+            install(sig, 0)
+        _with_mask(mask | (0 if flags & SA_NODEFER else 1 << n - 1), _fn[handler], n)
+    try:
+        _signal.signal(sig, (_signal.SIG_DFL, _signal.SIG_IGN)[handler] if handler < 2 else run)
+    except ValueError:                          # no such signal; not the main thread
+        raise _fail(_errno.EINVAL)
+    _actions[sig] = handler, mask, flags
+    return old
+
+
+@cfunc
+@_posix
+def sigaction(sig, act, old):
+    was = _actions.get(sig, (0, 0, 0))
+    if act:
+        handler, mask, flags = _struct.unpack("<QQI", _mem.read_bytes(act, 20))
+        if flags & ~(SA_RESTART | SA_NODEFER | SA_RESETHAND) or \
+                handler > 1 and not flags & SA_RESTART or sig in (9, 19):
+            raise _fail(_errno.EINVAL)
+        install(sig, handler, mask, flags)
+    elif not 0 < sig < 65:
+        raise _fail(_errno.EINVAL)
+    if old:
+        _mem.write_bytes(old, _struct.pack("<QQIxxxx", *was))
+
+
+@cfunc
+def sigemptyset(s):
+    _mem.write_bytes(s, bytes(8))
+    return 0
+
+
+@cfunc
+def sigfillset(s):
+    _mem.write_bytes(s, b"\xff" * 8)
+    return 0
+
+
+def _set_bit(s, sig, on):
+    if not 0 < sig < 65:
+        raise _fail(_errno.EINVAL)
+    v = int.from_bytes(_mem.read_bytes(s, 8), "little")
+    if on is None:
+        return v >> sig - 1 & 1
+    v = v | 1 << sig - 1 if on else v & ~(1 << sig - 1)
+    _mem.write_bytes(s, v.to_bytes(8, "little"))
+
+
+@cfunc
+@_posix
+def sigaddset(s, sig):
+    return _set_bit(s, sig, True)
+
+
+@cfunc
+@_posix
+def sigdelset(s, sig):
+    return _set_bit(s, sig, False)
+
+
+@cfunc
+@_posix
+def sigismember(s, sig):
+    return _set_bit(s, sig, None)
+
+
+@cfunc
+@_posix
+def sigprocmask(how, s, old):
+    new = _signals(int.from_bytes(_mem.read_bytes(s, 8), "little")) if s else []
+    was = _signal.pthread_sigmask(how if s else _signal.SIG_BLOCK, new)
+    if old:
+        _mem.write_bytes(old, _mask_of(was).to_bytes(8, "little"))
+
+
+@cfunc
+@_posix
+def kill(pid, sig):
+    _os.kill(pid, sig)
+
+
+class DefaultSignals:
+    """While a C program is the process: Ctrl-C and a closed pipe end it, as the kernel does
+    it, instead of a KeyboardInterrupt and an EPIPE.  Put back after it."""
+
+    def __enter__(self):
+        self.old = []
+        for n in "SIGINT", "SIGPIPE", "SIGXFSZ":
+            sig = getattr(_signal, n, None)
+            was = None if sig is None else _signal.getsignal(sig)
+            if was is _signal.default_int_handler or was == _signal.SIG_IGN and n != "SIGINT":
+                try:
+                    _signal.signal(sig, _signal.SIG_DFL)
+                    self.old.append((sig, was))
+                except ValueError:              # not the main thread: not our process
+                    return
+
+    def __exit__(self, *exc):
+        for sig in list(_actions):
+            install(sig, 0)
+        _actions.clear()
+        for sig, was in self.old:
+            _signal.signal(sig, was)
 
 
 # ---------------------------------------------------------------- clocks

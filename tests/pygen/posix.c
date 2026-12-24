@@ -10,6 +10,7 @@
 #include <dirent.h>
 #include <pwd.h>
 #include <signal.h>
+#include <math.h>
 #include <time.h>
 #include <utime.h>
 #include <sys/types.h>
@@ -24,6 +25,8 @@
 static int got;
 static void on_sig(int s) { got = s; }
 static int by_name(const void *a, const void *b) { return strcmp(*(char **)a, *(char **)b); }
+
+static int by_int(const void *a, const void *b) { return *(int *)a - *(int *)b; }
 
 int main(void)
 {
@@ -50,6 +53,12 @@ int main(void)
     T(fd = open(f, O_RDWR | O_CREAT | O_EXCL, 0640) < 0);
     fd = open(f, O_RDWR);
     T(write(fd, "0123456789", 10));
+    p = mmap(0, 10, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+    p[1] = 'x'; printf("%.10s %d %d\n", p, p[10], (int)((unsigned long)p & 4095)); T(munmap(p, 10));
+    T(pread(fd, b, 3, 0)); printf("%.3s\n", b);
+    p = mmap(0, 5000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    p[4999] = 7; printf("%d %d\n", p[0], p[4999]); T(munmap(p, 5000));
+    T(mmap(0, 0, PROT_READ, MAP_PRIVATE, fd, 0) == MAP_FAILED); T(mmap(0, 9, PROT_READ, MAP_PRIVATE, 999, 0) == MAP_FAILED);
     T(pwrite(fd, "AB", 2, 4));
     T(pread(fd, b, 5, 3)); puts(b);
     T(pread(fd, b, 5, 100));
@@ -111,5 +120,17 @@ int main(void)
            strcasecmp("a", "B") < 0);
     strcpy(b, "a,b;;c"); for (p = strtok_r(b, ",;", &names[0]); p; p = strtok_r(0, ",;", &names[0])) printf("(%s)", p);
     printf("\n%d %.2f\n", sscanf("12 ab 3.5", "%d %3s", &i, b), atof(" 2.25x"));
+    {
+        static const int sorted[] = { 1, 3, 5, 7, 9, 11 };
+        char tmp[] = "px_XXXXXX"; int key = 7, none = 4;
+        printf("%d %d\n", (int)((int *)bsearch(&key, sorted, 6, sizeof(int), by_int) - sorted),
+               bsearch(&none, sorted, 6, sizeof(int), by_int) == 0);
+        fd = mkstemp(tmp); printf("%d %d %d\n", fd >= 0, strcmp(tmp, "px_XXXXXX") != 0, (int)strlen(tmp));
+        T(write(fd, "t", 1)); close(fd); stat(tmp, &st); printf("%o\n", st.st_mode & 0777);
+        close(creat("px_new", 0644)); T(rename(tmp, "px_new")); T(access(tmp, F_OK));
+        stat("px_new", &st); printf("%d\n", (int)st.st_size); T(rename("px_none", "px_x")); T(unlink("px_new"));
+        strcpy(tmp, "px_XXXXX"); T(mkstemp(tmp));
+    }
+    printf("%g %g\n", scalbn(3, 4), scalbln(1, -2));
     printf("not flushed by _exit"); fflush(stdout); printf("lost"); _exit(7);
 }

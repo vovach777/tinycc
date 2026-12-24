@@ -51,6 +51,8 @@ void api_math(void) {
     float (*p_powf)(float, float) = powf;
     float (*p_fmodf)(float, float) = fmodf;
     double c = M_PI + M_E + HUGE_VAL + INFINITY + NAN;
+    double (*p_scalbn)(double, int) = scalbn; (void)p_scalbn;
+    double (*p_scalbln)(double, long) = scalbln; (void)p_scalbln;
     (void)p_sin; (void)p_cos; (void)p_tan; (void)p_asin; (void)p_acos;
     (void)p_atan; (void)p_atan2; (void)p_sinh; (void)p_cosh; (void)p_tanh;
     (void)p_exp; (void)p_log; (void)p_log10; (void)p_log2; (void)p_pow;

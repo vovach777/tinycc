@@ -404,6 +404,24 @@ def format_c(fmt, args, read_cstr, mlong=64, on_error=None):
     return format_parsed(parsed, args, read_cstr, mlong=mlong, on_error=on_error)
 
 
+def _put(stream, data):
+    """All of data past the buffer of the Python stream: after an error nothing stays there to
+    fail again when Python exits."""
+    b = stream.buffer
+    raw = getattr(b, "raw", None)
+    if raw is None:                             # not a file: what the host put there
+        b.write(data)
+        b.flush()
+        return
+    b.flush()
+    data = memoryview(data)
+    while data:
+        n = raw.write(data)
+        if n is None:
+            raise BlockingIOError(11, "")
+        data = data[n:]
+
+
 class FileObj:
     __slots__ = ("kind", "fh", "eof", "err", "pushback")
 
@@ -521,28 +539,26 @@ class Stdio:
             return f
         return None
 
+    def _failed(self, f, exc):
+        self._files[f].err = True
+        self._set_errno(exc.errno or 5)
+        return -1
+
     def flush_out(self):
+        """-1 and errno if it cannot be written; what was in the buffer is lost."""
         out = self._out
         if not out:
-            return
-        if self._capture:
-            self.out_captured.extend(out)
-            del out[:]
-            return
-        try:
-            sys.stdout.buffer.write(out)
-            sys.stdout.buffer.flush()
-        except BrokenPipeError:
-            del out[:]
-            try:
-                fd = sys.stdout.fileno()
-                dn = os.open(os.devnull, os.O_WRONLY)
-                os.dup2(dn, fd)
-                os.close(dn)
-            except Exception:
-                pass
-            sys.exit(141)
+            return 0
+        data = bytes(out)
         del out[:]
+        if self._capture:
+            self.out_captured.extend(data)
+            return 0
+        try:
+            _put(sys.stdout, data)
+        except OSError as e:
+            return self._failed(2, e)
+        return 0
 
     # --- POSIX fd I/O (libpy/posix.py): past the stdio buffers, as in C --------------------
 
@@ -552,13 +568,7 @@ class Stdio:
             if self._capture:
                 (self.out_captured if fd == 1 else self.err_captured).extend(data)
                 return len(data)
-            try:
-                return os.write((sys.stdout if fd == 1 else sys.stderr).fileno(), data)
-            except BrokenPipeError:
-                if fd == 1:
-                    del self._out[:]
-                    sys.exit(141)
-                return -1
+            return os.write((sys.stdout if fd == 1 else sys.stderr).fileno(), data)
         return os.write(fd, data)
 
     def raw_read(self, fd, n):
@@ -601,8 +611,8 @@ class Stdio:
     def write_stdout(self, data):
         out = self._out
         out.extend(data)
-        if (self._lb and 10 in data) or len(out) >= self._bs:
-            self.flush_out()
+        if ((self._lb and 10 in data) or len(out) >= self._bs) and self.flush_out():
+            return -1
         return len(data)
 
     def write_stderr(self, data):
@@ -612,10 +622,9 @@ class Stdio:
             self.err_captured.extend(data)
             return len(data)
         try:
-            sys.stderr.buffer.write(data)
-            sys.stderr.buffer.flush()
-        except BrokenPipeError:
-            pass
+            _put(sys.stderr, data)
+        except OSError as e:
+            return self._failed(3, e)
         return len(data)
 
     def write_stream(self, dest, data):
@@ -632,7 +641,10 @@ class Stdio:
         if fo.kind == "err":
             return self.write_stderr(data)
         if fo.kind == "file" and fo.fh is not None:
-            fo.fh.write(data)
+            try:
+                fo.fh.write(data)
+            except OSError as e:
+                return self._failed(dest, e)
             return len(data)
         self._on_error("bad FILE*")
         return 0
@@ -641,8 +653,8 @@ class Stdio:
         b = int(c) & 255
         out = self._out
         out.append(b)
-        if (self._lb and b == 10) or len(out) >= self._bs:
-            self.flush_out()
+        if ((self._lb and b == 10) or len(out) >= self._bs) and self.flush_out():
+            return -1
         return b
 
     def fputc(self, c, f):
@@ -650,16 +662,14 @@ class Stdio:
         if f == 2:
             out = self._out
             out.append(b)
-            if (self._lb and b == 10) or len(out) >= self._bs:
-                self.flush_out()
+            if ((self._lb and b == 10) or len(out) >= self._bs) and self.flush_out():
+                return -1
             return b
-        self.write_stream(f, bytes([b]))
-        return b
+        return -1 if self.write_stream(f, bytes([b])) < 0 else b
 
     def puts(self, s):
         data = self._read_cstr(s) + b"\n"
-        self.write_stdout(data)
-        return 0
+        return min(self.write_stdout(data), 0)
 
     def puts_lit(self, data):
         """Fast path for puts("literal"): data already includes trailing newline."""
@@ -668,8 +678,7 @@ class Stdio:
 
     def fputs(self, s, f):
         data = self._read_cstr(s)
-        self.write_stream(f, data)
-        return 0
+        return min(self.write_stream(f, data), 0)
 
     def fputs_lit(self, data, f):
         """Fast path for fputs("literal", stream)."""
@@ -851,8 +860,7 @@ class Stdio:
         if need <= 0:
             return 0
         data = self._read_bytes(ptr, need)
-        self.write_stream(f, data)
-        return nmemb
+        return 0 if self.write_stream(f, data) < 0 else nmemb
 
     def fopen(self, path, mode):
         p = os.fsdecode(self._read_cstr(path))
@@ -897,14 +905,12 @@ class Stdio:
                 return -1
             return 0
         if fo is not None and fo.kind == "out":
-            self.flush_out()
-            return 0
+            return self.flush_out()
         return -1
 
     def fflush(self, f):
         if f == 0 or f is None:
-            self.flush_out()
-            rc = 0
+            rc = self.flush_out()
             for fo in self._files.values():
                 if fo.fh is not None:
                     try:
@@ -914,8 +920,7 @@ class Stdio:
                         self._set_errno(exc.errno or 5)
             return rc
         if f == 2:
-            self.flush_out()
-            return 0
+            return self.flush_out()
         if f == 3:
             if not self._capture:
                 try:

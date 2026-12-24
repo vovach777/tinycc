@@ -51,7 +51,7 @@ def memory(top: int):
     if _rt is None:
         _rt = get_runtime(brk=top)
         _mem, _heap, _io, _lc = _rt.mem, _rt.heap, _rt.stdio, _rt.libc
-        _px.bind(_mem, _heap, _io, _lc)
+        _px.bind(_mem, _heap, _io, _lc, FN)
         _mem.reserve(top)
     return _mem
 
@@ -76,14 +76,15 @@ def start(main, nparams: int, argv) -> int:
         args = (len(ptrs), vec, 0)[:nparams]
     else:
         args = ()
-    try:
-        status = main(*args)
-        if status is None:
-            status = 0
-    except _Exit as e:
-        status = e.status
-    _run_atexit()
-    _io.flush_out()
+    with _px.DefaultSignals():
+        try:
+            status = main(*args)
+            if status is None:
+                status = 0
+        except _Exit as e:
+            status = e.status
+        _run_atexit()
+        _io.flush_out()
     return status & 0xFF
 
 
@@ -257,6 +258,23 @@ def qsort(base, nmemb, size, cmp):
 # ---------------------------------------------------------------- string
 
 @cfunc
+def bsearch(key, base, n, size, cmp):
+    f = FN[cmp]
+    lo, hi = 0, n
+    while lo < hi:
+        mid = lo + hi >> 1
+        p = base + mid * size
+        c = f(key, p)
+        if c == 0:
+            return p
+        if c < 0:
+            hi = mid
+        else:
+            lo = mid + 1
+    return 0
+
+
+@cfunc
 def strlen(s):
     return len(_cstr(s))
 
@@ -356,6 +374,13 @@ def strtok(s, delim):
 @cfunc
 def strerror(e):
     return _lc.strerror(e)
+
+
+@cfunc
+def perror(s):
+    e = int.from_bytes(_mem.read_bytes(_lc.errno_location(), 4), "little")
+    text = _cstr(_lc.strerror(e)) + b"\n"
+    _io.write_stderr(_cstr(s) + b": " + text if s and _cstr(s) else text)
 
 
 @cfunc
@@ -579,6 +604,17 @@ def remove(path):
     return _lc.remove(path)
 
 
+@cfunc
+def rename(old, new):
+    """The new name is taken over, as POSIX has it."""
+    import os
+    try:
+        os.replace(os.fsdecode(_cstr(old)), os.fsdecode(_cstr(new)))
+    except OSError as e:
+        return _lc._err(e)
+    return 0
+
+
 # ---------------------------------------------------------------- math (libm)
 # libpy.libm has the C99/glibc edge cases (+-0, inf, NaN, errno); a `float` function
 # rounds its result to binary32 here, as its C caller expects an f32 value.
@@ -680,6 +716,8 @@ def ldexp(x, e):
 
 
 ldexpl = ldexp
+scalbn = ldexp                      # FLT_RADIX is 2
+scalbln = ldexp
 
 
 @cfunc
@@ -745,21 +783,26 @@ def clock():
 
 # ---------------------------------------------------------------- signal.h
 
-_handlers: dict = {}
+@cfunc
+def signal(sig, handler):
+    """As in glibc: the handler stays, its signal is blocked while it runs, calls restart."""
+    try:
+        return _px.install(sig, handler)[0]
+    except OSError as e:
+        _lc._set_errno(e.errno)
+        return _M64                             # SIG_ERR
 
 
 @cfunc
-def signal(sig, handler):
-    """A handler runs between two operations of the Python program, not inside one."""
+def __libpy_raise(sig):
+    """raise(), a word of Python (signal.h); returns after the handler."""
     import signal as s
     try:
-        s.signal(sig, (s.SIG_DFL, s.SIG_IGN)[handler] if handler < 2 else
-                 lambda n, frame: FN[handler](n))
-    except (OSError, ValueError):
-        _lc._set_errno(22)                      # EINVAL
-        return _M64                             # SIG_ERR
-    old, _handlers[sig] = _handlers.get(sig, 0), handler
-    return old
+        s.raise_signal(sig)
+    except OSError as e:
+        _lc._set_errno(e.errno)
+        return -1
+    return 0
 
 
 # ---------------------------------------------------------------- setjmp / longjmp
