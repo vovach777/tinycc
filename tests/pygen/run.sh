@@ -318,6 +318,8 @@ t.start()
 t.join()
 EOF
     cmp "$t/tk.txt" "$t/tk_ref.txt" && echo "PASS $n, not in the main thread"
+    cp "$t/tk.py" "$t/$n.py"
+    cp "$t/tk_ref.txt" "$t/$n.txt"
 done
 # a task that waits for a pipe, stdin or a process does not hold the others
 feed() { sleep .3; echo one; sleep .3; printf 'two\nthree'; }
@@ -344,6 +346,16 @@ $PYMAT "$t/tk.elf" -o "$t/tk.py"
 drip | PYTHONPATH="$LIBPY" python3 "$t/tk.py" | slow > "$t/tk.txt"
 cmp "$t/tk.txt" "$t/tk_ref.txt"
 echo "PASS waits for the system"
+# Windows, played on Linux: a warning, a question at a terminal, and the program goes on
+PYTHONPATH="$LIBPY" python3 "$here/windows.py" "$t/pthreads.py" < /dev/null > "$t/tk.txt" 2> "$t/win.txt"
+cmp "$t/tk.txt" "$t/pthreads.txt"
+grep -q "blocking I/O stops all threads" "$t/win.txt"
+PYTHONPATH="$LIBPY" python3 "$here/windows.py" "$t/pthreads.py" y 2> "$t/win.txt" | cmp - "$t/pthreads.txt"
+grep -q "at your own risk" "$t/win.txt"
+if PYTHONPATH="$LIBPY" python3 "$here/windows.py" "$t/pthreads.py" n > "$t/tk.txt" 2> /dev/null || [ -s "$t/tk.txt" ]; then
+    echo "FAIL Windows: went on after no"; exit 1
+fi
+echo "PASS threads on Windows: at your own risk"
 $CC -w "$here/lonely.c" -o "$t/tk_ref" -pthread
 "$t/tk_ref" > "$t/tk_ref.txt"
 $LCC "$here/lonely.c" "$t/libpy.a" -o "$t/tk.elf"

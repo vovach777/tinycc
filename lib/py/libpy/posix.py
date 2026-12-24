@@ -768,7 +768,8 @@ def _put(p, v, size):
 
 def _sleeps(fd):
     """A call on fd may wait: a pipe, a terminal; not a file of the disk or in memory."""
-    return _tk.others() and _vfs.fd_stream(fd) is None and not _stat.S_ISREG(_os.fstat(fd).st_mode)
+    return _tk.can_wait() and _tk.others() and _vfs.fd_stream(fd) is None and \
+        not _stat.S_ISREG(_os.fstat(fd).st_mode)
 
 
 def read_gen(fd, buf, n):

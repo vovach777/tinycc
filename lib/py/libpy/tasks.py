@@ -187,12 +187,22 @@ def functions(table):
 
 # ---------------------------------------------------------------- the scheduler
 
+def _windows():
+    """There asyncio waits neither for a terminal nor for a pipe that others opened."""
+    _sys.stdout.flush()
+    print("pygen: warning: pthread.h on Windows: blocking I/O stops all threads", file=_sys.stderr)
+    if _sys.stdin and _sys.stdin.isatty():      # else there is nobody to ask: go on
+        print("continue at your own risk? [y/N] ", end="", file=_sys.stderr, flush=True)
+        if _sys.stdin.readline().strip().lower() not in ("y", "yes"):
+            raise SystemExit(1)
+
+
 async def run(g, main, args, tls=None):
     """main and every task it makes; ends when main does.  tls: address and size of the
     thread-local block in the image, main's own."""
     global _g, _rng, _cur, _count, _tls, _loop, _slice
     if _sys.platform == "win32":
-        trap("a program with threads does not run on Windows")
+        _windows()
     import asyncio
     _loop, _slice = asyncio.get_running_loop(), _time.time()
     _g = g
@@ -306,6 +316,11 @@ def _ring():
 
 
 # ---------------------------------------------------------------- waiting for the system
+
+def can_wait():
+    """Whether asyncio can tell when a descriptor is ready.  On Windows the call blocks."""
+    return _sys.platform != "win32"
+
 
 def others():
     """Whether there is a task to run while this one waits for the system."""
