@@ -330,8 +330,19 @@ for seed in "" 1 2; do
     cmp "$t/tk.txt" "$t/tk_ref.txt"
 done
 rc=0
-PYTHONPATH="$LIBPY" timeout 4 python3 "$t/tk.py" leave > "$t/tk.txt" || rc=$?
-[ $rc = 7 ] || { echo "FAIL waits: exit $rc with a helper waiting"; exit 1; }
+sleep 5 | PYTHONPATH="$LIBPY" timeout 4 python3 "$t/tk.py" leave > "$t/tk.txt" || rc=$?
+[ $rc = 7 ] || { echo "FAIL waits: exit $rc with a task waiting"; exit 1; }
+# the same program as a guest of asyncio
+feed | PYTHONPATH="$LIBPY" python3 "$here/host.py" "$t/tk.py" > "$t/tk.txt"
+echo "status 0, beside True, OS threads 1" | cat "$t/tk_ref.txt" - | cmp - "$t/tk.txt"
+drip() { for k in 1 2 3 4 5 6 7 8; do printf 'abcdefg'; sleep .03; done; }
+slow() { sleep .5; cat; }
+$CC -w "$here/pipes.c" -o "$t/tk_ref" -pthread
+drip | "$t/tk_ref" | slow > "$t/tk_ref.txt"
+$LCC "$here/pipes.c" "$t/libpy.a" -o "$t/tk.elf"
+$PYMAT "$t/tk.elf" -o "$t/tk.py"
+drip | PYTHONPATH="$LIBPY" python3 "$t/tk.py" | slow > "$t/tk.txt"
+cmp "$t/tk.txt" "$t/tk_ref.txt"
 echo "PASS waits for the system"
 $CC -w "$here/lonely.c" -o "$t/tk_ref" -pthread
 "$t/tk_ref" > "$t/tk_ref.txt"

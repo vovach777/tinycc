@@ -2402,15 +2402,19 @@ def materialize(elf_bytes, libpy_root=LIBPY, opts=None):
             mod.body += ast.parse("_GN = _c.tasks.functions(_FN)\n_FN = _c.FN" if tasks else
                                   "_c.FN.update(_FN)\n_FN = _c.FN").body
     if entry is not None and prog.need_cabi:
-        main = entry.pyname
+        main, n = entry.pyname, len(entry.params)
+        call = f"_c.start({main}, {n}, sys.argv)"
         if tasks:
             tls = prog.tls and f", ({prog.tls[2]}, {prog.tls[1] - prog.tls[2]})" or ""
-            main = f"lambda *a: _c.tasks.run(globals(), {main}, a{tls})"
+            call = f"_c.start_tasks(globals(), {main}, {n}, sys.argv{tls})"
+            mod.body += ast.parse(          # for a program that runs asyncio itself
+                "async def _run_async(argv):\n"
+                f"    return await _c.start_async(globals(), {main}, {n}, argv{tls})\n").body
         mod.body += ast.parse(
             "if __name__ == '__main__':\n"
             "    import sys\n"
             "    sys.setrecursionlimit(20000)\n"
-            f"    sys.exit(_c.start({main}, {len(entry.params)}, sys.argv))\n").body
+            f"    sys.exit({call})\n").body
     elif entry is not None:
         mod.body += ast.parse(
             "if __name__ == '__main__':\n"

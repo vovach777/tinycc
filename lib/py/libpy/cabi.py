@@ -69,21 +69,55 @@ class _Exit(Exception):
         self.status = status
 
 
+def _arguments(nparams, argv):
+    """What main gets, argv laid out in the heap."""
+    if not nparams:
+        return ()
+    ptrs = []
+    for a in argv:
+        b = a.encode("utf-8", "surrogateescape") + b"\0"
+        p = _heap.malloc(len(b))
+        _mem.write_bytes(p, b)
+        ptrs.append(p)
+    vec = _heap.malloc(8 * (len(ptrs) + 1))
+    for i, p in enumerate(ptrs + [0]):
+        _mem.write_bytes(vec + 8 * i, p.to_bytes(8, "little"))
+    return (len(ptrs), vec, 0)[:nparams]
+
+
+async def start_async(g, main, nparams: int, argv, tls=None) -> int:
+    """A program with tasks, main of the module g, inside a running asyncio loop."""
+    try:
+        status = await tasks.run(g, main, _arguments(nparams, argv), tls)
+    except _Exit as e:
+        status = e.status
+    except tasks.ThreadExit:
+        status = 0
+    _run_atexit()
+    _io.flush_out()
+    return status & 0xFF
+
+
+def start_tasks(g, main, nparams: int, argv, tls=None) -> int:
+    """The same with a loop of its own."""
+    import asyncio
+    with _px.DefaultSignals():
+        loop = asyncio.new_event_loop()
+        program = start_async(g, main, nparams, argv, tls)
+        try:
+            return loop.run_until_complete(program)
+        except RuntimeError as e:
+            if "another loop" not in str(e):
+                raise
+            program.close()
+            raise SystemExit("pygen: asyncio runs here already: await module._run_async(argv)")
+        finally:
+            loop.close()
+
+
 def start(main, nparams: int, argv) -> int:
-    """Run main(argc, argv[, envp]) with argv laid out in the heap; flush; status & 0xff."""
-    if nparams:
-        ptrs = []
-        for a in argv:
-            b = a.encode("utf-8", "surrogateescape") + b"\0"
-            p = _heap.malloc(len(b))
-            _mem.write_bytes(p, b)
-            ptrs.append(p)
-        vec = _heap.malloc(8 * (len(ptrs) + 1))
-        for i, p in enumerate(ptrs + [0]):
-            _mem.write_bytes(vec + 8 * i, p.to_bytes(8, "little"))
-        args = (len(ptrs), vec, 0)[:nparams]
-    else:
-        args = ()
+    """Run main(argc, argv[, envp]); flush; status & 0xff."""
+    args = _arguments(nparams, argv)
     with _px.DefaultSignals():
         try:
             status = main(*args)
@@ -546,7 +580,8 @@ def _read_gen(f, n, line, read):
     if f == 1:
         _io.flush_out()
     while not _io.has(f, n, line):
-        data = yield from tasks.blocking("input", os.read, src, 65536)
+        yield from tasks.ready(src, "input")
+        data = os.read(src, 65536)
         if not data:
             return _io.at_end(f, read)
         _io.feed(f, data)
@@ -574,7 +609,11 @@ def fread_gen(p, sz, n, f):
 
 def system_gen(cmd):
     _io.flush_out()
-    return (yield from tasks.blocking("the end of a process", _lc.system, cmd))
+    if not cmd or not tasks.others():
+        return _lc.system(cmd)
+    import subprocess
+    rc = yield from tasks.ended(subprocess.Popen(os.fsdecode(_cstr(cmd)), shell=True))
+    return rc << 8 if rc >= 0 else -rc          # as wait() reports it
 
 
 @cfunc

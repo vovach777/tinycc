@@ -11,11 +11,11 @@ Between two points nothing else runs, so everything here is written without lock
 A program that makes no tasks stays without generators; `alone` gives it these functions as
 ordinary ones, for the only task it has.
 
-A call of the system that may sleep for long, read() of a pipe, goes to a helper, an OS thread
-that does this one call and nothing else: no C code runs there and the program's memory is not
-touched.  A helper serves one call at a time and is used again; there are at most HELPERS, made
-when needed, further calls stand in line.  So calls that wait for each other never end if HELPERS
-of them wait for one that stands in line.  Where Python has no threads the call is made in place and everything waits.
+The scheduler is a coroutine of asyncio, `run`; asyncio sees one coroutine and knows nothing of
+the tasks.  It is there for the waits: a pipe or a terminal with nothing to read, a process
+that has not ended (its pidfd becomes readable), the clock.  No other OS thread is made.  It
+gets its turn every quantum, so coroutines of the program around it live on
+(cabi.start_async).
 
 A mutex or a condition variable keeps in its first 8 bytes the number under which it is known
 here: memory cleared or used for something else is not taken for the old one.
@@ -35,7 +35,9 @@ from __future__ import annotations
 
 import os as _os
 import random as _random
+import select as _select
 import signal as _signal
+import sys as _sys
 import time as _time
 from collections import deque as _deque
 
@@ -44,7 +46,6 @@ from .abi import cfunc, cgen
 QUANTUM = 0.01                      # seconds of CPU time
 POINTS = 2000                       # the same without a clock
 STACK = 16384
-HELPERS = 4                         # at most; made when needed, further calls stand in line
 NS = 1000000000
 
 _mem = _heap = _lc = _FN = None
@@ -62,12 +63,10 @@ _tss: dict = {}
 _ids = 0
 _rng = None
 _count = False                      # the quantum is a number of points
-_idle: list = []                    # helpers without work
-_helpers = 0
-_line: _deque = _deque()            # (task, function, arguments) waiting for a helper
-_busy = 0                           # calls at work or in line
-_done: _deque = _deque()            # (task, helper, result, exception)
-_bell = None                        # rung when something gets there
+_loop = None                        # asyncio's
+_bell = None                        # a future, while the scheduler has nobody to run
+_slice = 0.0                        # when asyncio had its last turn
+_fds: dict = {}                     # (descriptor, for writing) -> tasks that wait for it
 _nested = 0                         # calls of `alone`: nobody to switch to
 
 
@@ -89,7 +88,7 @@ class ThreadExit(Exception):
 
 class Task:
     __slots__ = ("id", "name", "gen", "sp", "sl", "tp", "block", "errno", "waits", "wake", "timedout",
-                 "done", "result", "joiner", "detached", "tss", "ticket", "reply")
+                 "done", "result", "joiner", "detached", "tss", "ticket")
 
     def __init__(self, name, gen):
         global _ids
@@ -131,7 +130,7 @@ def alone(f):
                     if len(_tasks) > 1:
                         trap(f"{f.__name__} waits for {_cur.waits} inside a call from the C "
                               "library")
-                    _next()
+                    _wait_alone()
         except StopIteration as e:
             return e.value
         finally:
@@ -139,6 +138,17 @@ def alone(f):
             _g["_T"] = _g["_T"] or up
     call.__name__ = f.__name__
     return call
+
+
+def _wait_alone():
+    t = _cur
+    if t.wake is not None:
+        _time.sleep(max(0, t.wake - _time.time()))
+        t.timedout = True
+        wake(t)
+    elif t not in _ready:                       # not thrd_yield
+        trap(f"deadlock: {t.name} waits for {t.waits}")
+    _ready.clear()
 
 
 class Registry(dict):
@@ -177,10 +187,14 @@ def functions(table):
 
 # ---------------------------------------------------------------- the scheduler
 
-def run(g, main, args, tls=None):
-    """main and every task it makes; returns when main does.  tls: address and size of the
+async def run(g, main, args, tls=None):
+    """main and every task it makes; ends when main does.  tls: address and size of the
     thread-local block in the image, main's own."""
-    global _g, _rng, _cur, _count, _tls
+    global _g, _rng, _cur, _count, _tls, _loop, _slice
+    if _sys.platform == "win32":
+        trap("a program with threads does not run on Windows")
+    import asyncio
+    _loop, _slice = asyncio.get_running_loop(), _time.time()
     _g = g
     if tls:
         _tls = (*tls, _mem.read_bytes(*tls))
@@ -219,122 +233,133 @@ def run(g, main, args, tls=None):
                 t.sp, t.sl, t.errno = g["_sp"], g["_sl"], _errno()
                 if not t.waits:
                     _ready.append(t)
-            t = _next()
+            now = _time.time()
+            if now - _slice > QUANTUM:
+                await asyncio.sleep(0)
+                _slice = now = _time.time()
+            while (t := _next(now)) is None:
+                if not (_sleep or _fds or _polled):
+                    break
+                await _idle(now)
+                _slice = now = _time.time()
             if t is None:                       # main left by thrd_exit, the others are done
                 return 0
     finally:
         _tick(False)
+        for fd, write in list(_fds):
+            _forget(fd, write)
         for t in list(_tasks.values()):
             t.gen.close()
         _tasks.clear()
         _tasks[first.id] = first
+        _sleep.clear()
+        _ready.clear()
+        _polled.clear()
+        _loop = None
 
 
 def _errno():
     return int.from_bytes(_mem.read_bytes(_lc.errno_location(), 4), "little")
 
 
-def _next():
-    while True:
-        if _done:
-            _collect()
-        if _sleep:
-            now = _time.time()
-            for t in [t for t in _sleep if t.wake <= now]:
-                t.timedout = True
+def _next(now):
+    """The task to run; None: all wait, or there are none."""
+    if _sleep:
+        for t in [t for t in _sleep if t.wake <= now]:
+            t.timedout = True
+            wake(t)
+    if _polled:
+        for t, p in list(_polled.items()):
+            if p.poll() is not None:
+                del _polled[t]
                 wake(t)
-        if _ready:
-            if _rng and len(_ready) > 1:
-                k = _rng.randrange(len(_ready))
-                t = _ready[k]
-                del _ready[k]
-                return t
-            return _ready.popleft()
-        rest = max(0, min(t.wake for t in _sleep) - _time.time()) if _sleep else None
-        if _busy:
-            _bell.clear()
-            if not _done:
-                _bell.wait(rest)
-        elif rest is not None:
-            _time.sleep(rest)
-        else:
-            left = [t for t in _tasks.values() if not t.done]
-            if not left:
-                return None
+    if _ready:
+        if _rng and len(_ready) > 1:
+            k = _rng.randrange(len(_ready))
+            t = _ready[k]
+            del _ready[k]
+            return t
+        return _ready.popleft()
+    if not (_sleep or _fds or _polled):
+        left = [t for t in _tasks.values() if not t.done]
+        if left:
             trap("deadlock: " + "; ".join(f"{t.name} waits for {t.waits}" for t in left))
 
 
-# ---------------------------------------------------------------- helpers
-
-def _help(h):
-    while True:
-        h.go.acquire()
-        t, f, args = h.job
-        r = err = None
-        try:
-            r = f(*args)
-        except Exception as e:
-            err = e
-        h.job = f = args = None
-        _done.append((t, h, r, err))
-        _g["_T"] = True                         # the task goes on at the next point
-        _bell.set()
+async def _idle(now):
+    """Until a descriptor is ready or the first of the sleepers wakes."""
+    global _bell
+    _bell = _loop.create_future()
+    rest = [t.wake - now for t in _sleep] + [0.01] * bool(_polled)
+    alarm = _loop.call_later(max(0, min(rest)), _ring) if rest else None
+    try:
+        await _bell
+    finally:
+        _bell = None
+        if alarm:
+            alarm.cancel()
 
 
-class _Helper:
-    __slots__ = "go", "job"
+def _ring():
+    if _bell and not _bell.done():
+        _bell.set_result(None)
 
 
-def _collect():
-    global _busy
-    while _done:
-        t, h, r, err = _done.popleft()
-        _busy -= 1
-        if _line:
-            h.job = _line.popleft()
-            h.go.release()
-        else:
-            _idle.append(h)
-        t.reply = r, err
-        wake(t)
-
+# ---------------------------------------------------------------- waiting for the system
 
 def others():
     """Whether there is a task to run while this one waits for the system."""
-    return not _nested and sum(not t.done for t in _tasks.values()) > 1
+    return not _nested and _loop is not None and sum(not t.done for t in _tasks.values()) > 1
 
 
-def blocking(what, f, *args):
-    """f(*args), a call of the system, while the other tasks run."""
-    global _bell, _busy, _helpers
-    if not others():
-        return f(*args)
-    t = _cur
-    if not _idle and _helpers < HELPERS:
+def _is_ready(fd, write):
+    p = _select.poll()
+    p.register(fd, _select.POLLOUT if write else _select.POLLIN)
+    return bool(p.poll(0))                      # also when it is closed: the call says so
+
+
+def ready(fd, what, write=False):
+    """Until fd can be read (written) without a wait."""
+    while not _is_ready(fd, write):             # again: another task may have been faster
+        q = _fds.get((fd, write))
+        if q is None:
+            q = _fds[fd, write] = []
+            (_loop.add_writer if write else _loop.add_reader)(fd, _forget, fd, write)
+        q.append(_cur)
+        yield from pause(what)
+
+
+def _forget(fd, write):
+    """fd is ready, or it is being closed: who waits for it looks again."""
+    (_loop.remove_writer if write else _loop.remove_reader)(fd)
+    for t in _fds.pop((fd, write), ()):
+        wake(t)
+    _ring()
+
+
+def closing(fd):
+    for write in False, True:
+        if (fd, write) in _fds:
+            _forget(fd, write)
+
+
+_polled: dict = {}                              # task -> Popen, where there is no pidfd
+
+
+def ended(p):
+    """The return code of the process p (subprocess.Popen)."""
+    if others() and p.poll() is None:
         try:
-            import threading
-            h = _Helper()
-            h.go = threading.Lock()
-            h.go.acquire()
-            _bell = _bell or threading.Event()
-            threading.Thread(target=_help, args=(h,), daemon=True, name="libpy helper").start()
-            _helpers += 1
-            _idle.append(h)
-        except (ImportError, RuntimeError):     # no threads here
-            if not _helpers:
-                return f(*args)
-    if _idle:
-        h = _idle.pop()
-        h.job = t, f, args
-        h.go.release()
-    else:
-        _line.append((t, f, args))
-    _busy += 1
-    yield from pause(what)
-    (r, err), t.reply = t.reply, None
-    if err is not None:
-        raise err
-    return r
+            fd = _os.pidfd_open(p.pid)
+        except (AttributeError, OSError):
+            _polled[_cur] = p
+            yield from pause("the end of a process")
+        else:
+            try:
+                yield from ready(fd, "the end of a process")
+            finally:
+                _os.close(fd)
+    return p.wait()
 
 
 def wake(t):

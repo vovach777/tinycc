@@ -87,6 +87,7 @@ def creat(path, mode):
 @cfunc
 @_posix
 def close(fd):
+    _tk.closing(fd)
     return _io.raw_close(fd)
 
 
@@ -778,7 +779,8 @@ def read_gen(fd, buf, n):
             src = fd if n else None
         if src is None or not _sleeps(src):
             return read(fd, buf, n)
-        data = yield from _tk.blocking(f"read({fd})", _os.read, src, n)
+        yield from _tk.ready(src, f"read({fd})")
+        data = _os.read(src, n)
     except OSError as e:
         _lc._set_errno(e.errno or _errno.EIO)
         return -1
@@ -790,7 +792,11 @@ def write_gen(fd, buf, n):
     try:
         if not n or fd in (1, 2) and _io.captured() or not _sleeps(fd):
             return write(fd, buf, n)
-        return (yield from _tk.blocking(f"write({fd})", _os.write, fd, _mem.read_bytes(buf, n)))
+        done = 0
+        while done < n:                 # that much never waits when the pipe is ready
+            yield from _tk.ready(fd, f"write({fd})", True)
+            done += _os.write(fd, _mem.read_bytes(buf + done, min(n - done, 4096)))
+        return n
     except OSError as e:
         _lc._set_errno(e.errno or _errno.EIO)
         return -1
@@ -799,8 +805,9 @@ def write_gen(fd, buf, n):
 def pclose_gen(f):
     p = _procs.get(f)
     if p is not None:
+        _tk.closing(_io.source(f))
         _io.fclose(f)
-        yield from _tk.blocking("the end of a process", p.wait)
+        yield from _tk.ended(p)
     return pclose(f)
 
 
