@@ -1,4 +1,4 @@
-"""pytask: a program with tasks (<threads.h>), after the optimizer.
+"""pytask: a program with tasks (<threads.h>, <pthread.h>), after the optimizer.
 
 A task has to stop in the middle of a function and go on later.  In Python a generator can,
 an ordinary call cannot, so every function that may run long or wait becomes a generator:
@@ -19,6 +19,10 @@ import copy
 SHORT = 64
 
 
+CREATE = "thrd_create", "pthread_create"
+SLEEP = {"sleep", "usleep", "nanosleep"}        # libpy/posix.py: *_gen for tasks
+
+
 def cgens(src):
     """Names of LibPy's functions that wait."""
     return {n.name for n in ast.parse(src).body if isinstance(n, ast.FunctionDef)
@@ -30,10 +34,6 @@ def libpy_call(x):
     if isinstance(x, ast.Call) and isinstance(x.func, ast.Attribute) and \
             isinstance(x.func.value, ast.Name) and x.func.value.id == "_c":
         return x.func.attr
-
-
-def uses_tasks(defs):
-    return any(libpy_call(x) == "thrd_create" for d in defs for x in ast.walk(d))
 
 
 def by_pointer(x):
@@ -168,6 +168,8 @@ class Convert(ast.NodeTransformer):
             f.value.id = "_GN"
             return ast.YieldFrom(x)
         elif libpy_call(x) in self.waits:
+            if f.attr in SLEEP:
+                f.attr += "_gen"
             return ast.YieldFrom(x)
         return x
 
@@ -197,8 +199,30 @@ def _more_gen(f, args):
 '''
 
 
+class Alone(ast.NodeTransformer):
+    """A program without tasks: what waits is an ordinary function (tasks.alone)."""
+    def __init__(self, waits):
+        self.waits, self.used = waits, set()
+
+    def visit_Call(self, x):
+        self.generic_visit(x)
+        if (n := libpy_call(x)) in self.waits:
+            self.used.add(n)
+            x.func = ast.Name("_now_" + n, ast.Load())
+        return x
+
+
+def ordinary(defs, waits):
+    """defs in place; definitions to put before them"""
+    a = Alone(waits)
+    for d in defs:
+        a.visit(d)
+    return ast.parse("\n".join(f"_now_{n} = _c.tasks.alone(_c.{n})" for n in sorted(a.used))).body
+
+
 def convert(defs, waits, stack):
     """defs in place; (names of the generators, definitions to put before them)"""
+    waits = waits | SLEEP
     gens = generators(defs, waits)
     conv = Convert(gens, waits)
     for d in defs:

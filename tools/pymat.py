@@ -104,16 +104,7 @@ class LibPy:
 
     def __init__(self, root):
         self.root = root
-        try:
-            if root is None:            # the libpy of this process (in a .pyz)
-                import pkgutil
-                path, src = "memops.py", pkgutil.get_data("libpy", "memops.py").decode()
-            else:
-                path = os.path.join(root, "libpy", "memops.py")
-                src = open(path).read()
-            tree = ast.parse(src, path)
-        except OSError as e:
-            raise PymatError(f"LibPy not found: {e}")
+        tree = ast.parse(self.source("memops.py"), "memops.py")
         self.ops = {}
         for fn in tree.body:
             if not isinstance(fn, ast.FunctionDef):
@@ -126,6 +117,16 @@ class LibPy:
                         if kw.arg == "mode":
                             mode = kw.value.value
                     self.ops[op] = (fn, mode)
+
+    def source(self, module):
+        try:
+            if self.root is None:       # the libpy of this process (in a .pyz)
+                import pkgutil
+                return pkgutil.get_data("libpy", module).decode()
+            with open(os.path.join(self.root, "libpy", module)) as fp:
+                return fp.read()
+        except OSError as e:
+            raise PymatError(f"LibPy not found: {e}")
 
     def use(self, op, args, stmt=False):
         """Expression (or statement) for intrinsic `op` applied to args."""
@@ -1575,7 +1576,7 @@ class FuncGen(Align):
                     raise PymatError(f"{self.f.name}: address of {ref} outside any local")
                 v = Val(binop(name("_fb"), ast.Add(), const(int(ref[1:]))), "u64", frozenset())
             elif ref.startswith("$"):
-                v = Val(const(int(ref[1:], 16)), "u64")
+                v = self.prog.symbol(int(ref[1:], 16))
                 if int(ref[1:], 16) in self.prog.cabi:
                     self.prog.need_cabi = True      # a C library function's address
             else:
@@ -1781,8 +1782,8 @@ class FuncGen(Align):
             aligned = off % size == 0          # the frame base is 16-aligned
         elif base.startswith("$"):
             v = int(base[1:], 16)
-            addr = Val(const(v), "u64")
-            aligned = v % size == 0
+            addr = self.prog.symbol(v)
+            aligned = v % size == 0         # `_tp` has the alignment of the block, 16
         elif base.startswith("#"):
             v = int(base[1:])
             addr = Val(const(v), "u64")
@@ -2161,6 +2162,20 @@ class Prog:
                     pos += len(nm) + 1
         self.need_fn = False
         self.need_cabi = False
+        # a program with tasks: thrd_create, pthread_create are called or their address taken
+        make = {a for a, n in self.cabi.items() if n in pytask.CREATE}
+        self.tasks = bool(make) and any(int(a[1:], 16) in make for f in funcs for ins in f.body
+                                        for a in ins.args if a.startswith("$"))
+        # its thread-local block: from, to, base of `_tp`; without tasks there is only the image's
+        tls = [(s["addr"], s["addr"] + s["size"]) for s in elf["sections"]
+               if s["flags"] & SHF_TLS and s["size"]] if self.tasks else []
+        self.tls = tls and (min(tls)[0], max(b for _, b in tls), min(tls)[0] & -16) or None
+
+    def symbol(self, addr):
+        """The address of a symbol: a constant, or in the block of the task."""
+        if self.tls and self.tls[0] <= addr < self.tls[1]:
+            return Val(binop(name("_tp"), ast.Add(), const(addr - self.tls[2])), "u64", frozenset())
+        return Val(const(addr), "u64")
 
     def extern(self, addr, caller):
         nm = self.cabi.get(addr)
@@ -2242,7 +2257,7 @@ def optimize(elf, elf_bytes, funcs, gens, defs, entry, inline=False):
         pointed.add(entry.addr)
     prog = pyopt.Program([(a, d) for a, fl, d in sections if not fl & 1], results)
     names = {f.pyname: f for f in funcs if f.addr in alive}
-    fns = {g.f.pyname: (d, g.slot_norm | {"_fb": "u64"}) for g, d in zip(gens, defs)
+    fns = {g.f.pyname: (d, g.slot_norm | {"_fb": "u64", "_tp": "u64"}) for g, d in zip(gens, defs)
            if g.f.pyname in names}
     everyone = {n for n, f in names.items() if entry is None or f.addr in pointed}
     small = {n: x for n, x in fns.items() if not pyopt.giant(x[0])}
@@ -2327,13 +2342,13 @@ def materialize(elf_bytes, libpy_root=LIBPY, opts=None):
                                opts is not None and opts.inline)
     if any(ins.volatile for f in funcs for ins in f.body):
         defs = [Volatile().visit(d) for d in defs]
-    tasks = entry is not None and prog.need_cabi and pytask.uses_tasks(defs)
-    if tasks:
-        for s in elf["sections"]:
-            if s["flags"] & SHF_TLS and s["size"]:
-                raise PymatError("_Thread_local in a program with tasks: not supported yet")
-        with open(os.path.join(libpy_root, "libpy", "tasks.py")) as fp:
-            _, before = pytask.convert(defs, pytask.cgens(fp.read()), STACK_SIZE)
+    tasks = entry is not None and prog.tasks
+    if prog.need_cabi:
+        waits = pytask.cgens(lp.source("tasks.py")) | pytask.cgens(lp.source("posix.py"))
+        if tasks:
+            _, before = pytask.convert(defs, waits, STACK_SIZE)
+        else:
+            before = pytask.ordinary(defs, waits)
         defs = before + defs
     mod = ast.Module(body=[], type_ignores=[])
     if prog.need_cabi or any(g.uses_memory for g in gens):
@@ -2360,6 +2375,8 @@ def materialize(elf_bytes, libpy_root=LIBPY, opts=None):
             pre.append(f"M.buf[{a}:{a + len(data)}] = {bytes(data)!r}")
         pre.append(f"_sp = {top}")
         pre.append(f"_sl = {top - STACK_SIZE}")
+        if prog.tls:
+            pre.append(f"_tp = {prog.tls[2]}")
         mod.body += ast.parse("\n".join(pre)).body
     # helpers named by the generated code (as_type and the like add no entry themselves),
     # with the helpers they call
@@ -2386,7 +2403,8 @@ def materialize(elf_bytes, libpy_root=LIBPY, opts=None):
     if entry is not None and prog.need_cabi:
         main = entry.pyname
         if tasks:
-            main = f"lambda *a: _c.tasks.run(globals(), {main}, a)"
+            tls = prog.tls and f", ({prog.tls[2]}, {prog.tls[1] - prog.tls[2]})" or ""
+            main = f"lambda *a: _c.tasks.run(globals(), {main}, a{tls})"
         mod.body += ast.parse(
             "if __name__ == '__main__':\n"
             "    import sys\n"

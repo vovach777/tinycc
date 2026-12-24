@@ -23,13 +23,13 @@ top = os.path.dirname(os.path.dirname(here))
 t2 = os.path.join(top, "tests", "tests2")
 
 # not runnable this way (see tests2/Makefile): snippet tests (-dt), bounds checking (-b),
-# several files, pthread/TLS/fork, CPU asm, ELF/DWARF linker tests, other compilers
+# several files, fork, shared objects, CPU asm, ELF/DWARF linker tests, other compilers
 SKIP = {
     "34_array_assignment", "60_errors_and_warnings", "96_nodata_wanted",
     "158_const_member_assignment", "112_backtrace", "113_btdll", "114_bound_signal",
     "115_bound_setjmp", "116_bound_setjmp2", "117_builtins", "126_bound_global",
     "132_bound_test", "125_atomic_misc", "128_run_atexit",
-    "106_versym", "124_atomic_counter", "144_tls", "146_tls_extern", "147_tls_shared",
+    "106_versym", "147_tls_shared",
     "148_linker_symbols", "159_eh_frame_dwarf", "160_r_eh_frame", "95_bitfields_ms",
     "85_asm-outside-function", "127_asm_goto", "98_al_ax_extend", "99_fastcall",
     "138_arm64_encoding", "139_arm64_errors", "140_arm64_extasm", "141_riscv_asm",
@@ -37,6 +37,10 @@ SKIP = {
 }
 # a second source file (tests2/Makefile)
 MORE = {"104_inline": ["104+_inline.c"], "120_alias": ["120+_alias.c"]}
+# the same source once more, with this
+AGAIN = {"146_tls_extern": "-DDEFS"}
+# (int *)49 is a misaligned pointer on purpose
+PYMAT = {"144_tls": ["--align-refuted=warn"]}
 ARGS = {"31_args": ["arg1", "arg2", "arg3", "arg4", "arg5"],
         "46_grep": ["[^* ]*[:a:d: ]+\\:\\*-/: $", os.path.join(t2, "46_grep.c")]}
 FLAGS = {"76_dollars_in_identifiers": ["-fdollars-in-identifiers"],
@@ -70,12 +74,16 @@ def run_one(name, pytcc, libpy, cabi, tmp):
     cc = [pytcc, "-nostdlib", "-nostdinc", "-I" + os.path.join(libpy, "libpy", "include"),
           "-I" + os.path.join(top, "include")] + FLAGS.get(name, []) + [src] \
         + [os.path.join(t2, f) for f in MORE.get(name, [])] + [cabi, "-o", exe]
+    if name in AGAIN:
+        more = os.path.join(tmp, name + "-more.o")
+        subprocess.run(cc[:5] + [AGAIN[name], "-c", src, "-o", more], check=True)
+        cc.insert(-2, more)
     r = subprocess.run(cc, capture_output=True, text=True, cwd=tmp)
     if r.returncode:
         return "ERR compile", reason(r.stderr + r.stdout), r.stderr
     warnings = r.stderr               # tcc -run prints them before the program's output
     r = subprocess.run([sys.executable, os.path.join(top, "tools", "pymat.py"),
-                        "--libpy", libpy, exe, "-o", exe + ".py"],
+                        "--libpy", libpy, exe, "-o", exe + ".py"] + PYMAT.get(name, []),
                        capture_output=True, text=True)
     if r.returncode:
         return "ERR pymat", reason(r.stderr), r.stderr

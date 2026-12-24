@@ -118,7 +118,11 @@ class Align:
         elif op == "addr":
             ref = a[1]
             if ref.startswith("$"):
-                st[a[0]] = mk(None, EXACT, int(ref[1:], 16))
+                v, tls = int(ref[1:], 16), self.prog.tls
+                if tls and tls[0] <= v < tls[1]:
+                    st[a[0]] = mk(None, 16, v - tls[2])        # a thread-local block is aligned
+                else:
+                    st[a[0]] = mk(None, EXACT, v)
             elif ref.startswith("L"):
                 st[a[0]] = mk(None, 16, int(ref[1:]))          # the frame base is 16-aligned
             else:

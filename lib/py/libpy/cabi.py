@@ -38,7 +38,7 @@ from .posix import *            # noqa: F403: one module of C functions for a pr
 from .process import get_runtime
 from .tasks import *            # noqa: F403
 
-FN: dict = {}
+FN: dict = tasks.Registry()
 
 _rt = None
 _mem = None
@@ -90,6 +90,8 @@ def start(main, nparams: int, argv) -> int:
                 status = 0
         except _Exit as e:
             status = e.status
+        except tasks.ThreadExit:        # thrd_exit of the only task
+            status = 0
         _run_atexit()
         _io.flush_out()
     return status & 0xFF

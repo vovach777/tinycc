@@ -19,8 +19,9 @@ import struct as _struct
 import subprocess as _subprocess
 import time as _time
 
+from . import tasks as _tk
 from . import vfs as _vfs
-from .abi import cfunc
+from .abi import cfunc, cgen
 
 try:
     import fcntl as _fcntl
@@ -748,4 +749,552 @@ def strtok_r(s, delim, saveptr):
     return _lc.strtok_r(s, delim, saveptr)
 
 
-__all__ = [_n for _n, _f in list(globals().items()) if hasattr(_f, "__cfunc__")]
+
+
+# ---------------------------------------------------------------- pthread
+#
+# On the tasks of tasks.py.  Results are error numbers, errno is not touched; what POSIX
+# leaves undefined is a trap there, except for mutexes of the kinds ERRORCHECK, RECURSIVE.
+
+_EPERM, _EAGAIN, _EBUSY, _EINVAL, _EDEADLK, _ENOTSUP, _ETIMEDOUT = 1, 11, 16, 22, 35, 95, 110
+
+
+def _put(p, v, size):
+    _mem.write_bytes(p, (v & (1 << 8 * size) - 1).to_bytes(size, "little"))
+
+
+# what tools/pytask.py puts in the place of the calls that would stop every task
+
+def sleep_gen(s):
+    yield from _tk.sleep(s)
+    return 0
+
+
+def usleep_gen(us):
+    yield from _tk.sleep(us / 1e6)
+    return 0
+
+
+def nanosleep_gen(req, rem):
+    sec, nsec = _struct.unpack("<qq", _mem.read_bytes(req, 16))
+    if sec < 0 or not 0 <= nsec < 10**9:
+        _lc._set_errno(_EINVAL)
+        return -1
+    yield from _tk.sleep(sec + nsec / 1e9)
+    if rem:
+        _mem.write_bytes(rem, bytes(16))
+    return 0
+
+
+@cgen
+def sched_yield():
+    yield from _tk.thrd_yield()
+    return 0
+
+
+@cfunc
+def pthread_create(t, attr, func, arg):
+    new = _tk.create(func, arg)
+    if new is None:
+        return _EAGAIN
+    if attr and _mem.u64[attr >> 3] & 1:
+        new.detached = True
+    _put(t, new.id, 8)
+    return 0
+
+
+@cgen
+def pthread_exit(res):
+    yield from _tk.thrd_exit(res)
+
+
+@cgen
+def pthread_join(t, res):
+    r = yield from _tk.join(t, "pthread_join")
+    if res:
+        _put(res, r, 8)
+    return 0
+
+
+@cfunc
+def pthread_detach(t):
+    _tk.detach(t, "pthread_detach")
+    return 0
+
+
+@cfunc
+def pthread_self():
+    return _tk.thrd_current()
+
+
+@cfunc
+def pthread_equal(a, b):
+    return int(a == b)
+
+
+@cfunc
+def pthread_setname_np(t, name):
+    """The name is what a trap calls the task."""
+    text = _mem.read_cstr(name)
+    if len(text) > 15:
+        return 34                       # ERANGE
+    _tk.task(t, "pthread_setname_np").name = f"task {t} ({_os.fsdecode(text)})"
+    return 0
+
+
+@cfunc
+def pthread_attr_init(a):
+    _mem.write_bytes(a, _struct.pack("<QQ", 0, 8 << 20))
+    return 0
+
+
+@cfunc
+def pthread_attr_destroy(a):
+    return 0
+
+
+@cfunc
+def pthread_attr_setdetachstate(a, state):
+    if state not in (0, 1):
+        return _EINVAL
+    _put(a, state, 8)
+    return 0
+
+
+@cfunc
+def pthread_attr_getdetachstate(a, state):
+    _put(state, _mem.u64[a >> 3], 4)
+    return 0
+
+
+@cfunc
+def pthread_attr_setstacksize(a, size):
+    """Kept and not used: a stack grows by itself (_more of the generated code)."""
+    if size < 16384:
+        return _EINVAL
+    _put(a + 8, size, 8)
+    return 0
+
+
+@cfunc
+def pthread_attr_getstacksize(a, size):
+    _put(size, _mem.u64[(a >> 3) + 1], 8)
+    return 0
+
+
+@cfunc
+def pthread_mutexattr_init(a):
+    _put(a, 0, 4)
+    return 0
+
+
+pthread_condattr_init = pthread_mutexattr_init
+
+
+@cfunc
+def pthread_mutexattr_destroy(a):
+    return 0
+
+
+pthread_condattr_destroy = pthread_mutexattr_destroy
+
+
+@cfunc
+def pthread_mutexattr_settype(a, kind):
+    if kind not in (0, 1, 2):
+        return _EINVAL
+    _put(a, kind, 4)
+    return 0
+
+
+@cfunc
+def pthread_mutexattr_gettype(a, kind):
+    _put(kind, _mem.i32[a >> 2], 4)
+    return 0
+
+
+@cfunc
+def pthread_mutex_init(m, attr):
+    _tk.new_mutex(m, _mem.i32[attr >> 2] if attr else 0)
+    return 0
+
+
+@cfunc
+def pthread_mutex_destroy(m):
+    _tk.destroy_mutex(m, "pthread_mutex_destroy")
+    return 0
+
+
+@cgen
+def pthread_mutex_lock(m):
+    x = _tk.mutex(m, "pthread_mutex_lock")
+    if (yield from _tk.lock(x, "pthread_mutex_lock")) is None:
+        return _EDEADLK
+    return 0
+
+
+pthread_mutex_lock.fast = _tk.mtx_lock.fast
+
+
+@cgen
+def pthread_mutex_timedlock(m, t):
+    x = _tk.mutex(m, "pthread_mutex_timedlock")
+    r = yield from _tk.lock(x, "pthread_mutex_timedlock", _tk.timespec(t))
+    return 0 if r else _EDEADLK if r is None else _ETIMEDOUT
+
+
+@cfunc
+def pthread_mutex_trylock(m):
+    return 0 if _tk.trylock(_tk.mutex(m, "pthread_mutex_trylock")) else _EBUSY
+
+
+@cfunc
+def pthread_mutex_unlock(m):
+    x = _tk.mutex(m, "pthread_mutex_unlock")
+    return 0 if _tk.unlock(x, "pthread_mutex_unlock") else _EPERM
+
+
+@cfunc
+def pthread_condattr_setclock(a, clock):
+    if clock not in (0, 1):
+        return _EINVAL
+    _put(a, clock, 4)
+    return 0
+
+
+@cfunc
+def pthread_condattr_getclock(a, clock):
+    _put(clock, _mem.i32[a >> 2], 4)
+    return 0
+
+
+@cfunc
+def pthread_cond_init(c, attr):
+    _tk.new_cond(c, bool(attr and _mem.i32[attr >> 2]))
+    return 0
+
+
+@cfunc
+def pthread_cond_destroy(c):
+    _tk.destroy_cond(c, "pthread_cond_destroy")
+    return 0
+
+
+@cgen
+def pthread_cond_wait(c, m):
+    yield from _tk.wait(c, m, 0, "pthread_cond_wait")
+    return 0
+
+
+@cgen
+def pthread_cond_timedwait(c, m, t):
+    return 0 if (yield from _tk.wait(c, m, t, "pthread_cond_timedwait")) else _ETIMEDOUT
+
+
+@cfunc
+def pthread_cond_signal(c):
+    _tk.signal(c, "pthread_cond_signal")
+    return 0
+
+
+@cfunc
+def pthread_cond_broadcast(c):
+    _tk.broadcast(c, "pthread_cond_broadcast")
+    return 0
+
+
+class _RwLock:
+    """In line, first come first served; readers next to each other go in together.  Who holds
+    it for reading may do so again past a waiting writer."""
+    def __init__(self):
+        self.writer, self.readers, self.queue = None, {}, _tk.Cond().queue
+
+    def free(self, me, write):
+        if write:
+            return not (self.writer or self.readers or self.queue)
+        return not self.writer and (not self.queue or me in self.readers)
+
+    def take(self, me, write):
+        if write:
+            self.writer = me
+        else:
+            self.readers[me] = self.readers.get(me, 0) + 1
+
+    def grant(self):
+        while self.queue and not self.writer:
+            t, write = self.queue[0]
+            if write and self.readers:
+                break
+            self.queue.popleft()
+            self.take(t.id, write)
+            _tk.wake(t)
+
+
+_rw: dict = {}
+_barriers: dict = {}
+_sems: dict = {}
+
+
+def _rwlock(p, what):
+    x = _rw.get(k := _mem.u64[p >> 3])
+    if x is None:
+        if k:
+            _tk.trap(f"{what}: no lock at {p:#x} (not initialised, or destroyed)")
+        x = _tk.number(_rw, p, _RwLock())
+    return x
+
+
+def _rw_lock(p, write, what):
+    x, t = _rwlock(p, what), _tk.current()
+    if x.writer == t.id or write and t.id in x.readers:
+        return _EDEADLK
+    if x.free(t.id, write):
+        x.take(t.id, write)
+    else:
+        x.queue.append((t, write))
+        yield from _tk.pause(f"the lock at {p:#x}")
+    return 0
+
+
+@cfunc
+def pthread_rwlock_init(p, attr):
+    _tk.number(_rw, p, _RwLock())
+    return 0
+
+
+@cfunc
+def pthread_rwlock_destroy(p):
+    x = _rwlock(p, "pthread_rwlock_destroy")
+    if x.writer or x.readers or x.queue:
+        _tk.trap(f"pthread_rwlock_destroy: the lock at {p:#x} is held")
+    del _rw[_mem.u64[p >> 3]]
+    _put(p, -1, 8)
+    return 0
+
+
+@cgen
+def pthread_rwlock_rdlock(p):
+    return (yield from _rw_lock(p, False, "pthread_rwlock_rdlock"))
+
+
+@cgen
+def pthread_rwlock_wrlock(p):
+    return (yield from _rw_lock(p, True, "pthread_rwlock_wrlock"))
+
+
+@cfunc
+def pthread_rwlock_tryrdlock(p):
+    x, me = _rwlock(p, "pthread_rwlock_tryrdlock"), _tk.thrd_current()
+    if not x.free(me, False):
+        return _EBUSY
+    x.take(me, False)
+    return 0
+
+
+@cfunc
+def pthread_rwlock_trywrlock(p):
+    x, me = _rwlock(p, "pthread_rwlock_trywrlock"), _tk.thrd_current()
+    if not x.free(me, True):
+        return _EBUSY
+    x.take(me, True)
+    return 0
+
+
+@cfunc
+def pthread_rwlock_unlock(p):
+    x, me = _rwlock(p, "pthread_rwlock_unlock"), _tk.thrd_current()
+    if x.writer == me:
+        x.writer = None
+    elif me in x.readers:
+        x.readers[me] -= 1
+        if not x.readers[me]:
+            del x.readers[me]
+    else:
+        _tk.trap(f"pthread_rwlock_unlock: {_tk.current().name} does not hold the lock at {p:#x}")
+    x.grant()
+    return 0
+
+
+@cfunc
+def pthread_barrier_init(p, attr, n):
+    if not n:
+        return _EINVAL
+    _tk.number(_barriers, p, [n, []])
+    return 0
+
+
+def _barrier(p, what):
+    b = _barriers.get(_mem.u64[p >> 3])
+    if b is None:
+        _tk.trap(f"{what}: no barrier at {p:#x}")
+    return b
+
+
+@cgen
+def pthread_barrier_wait(p):
+    b = _barrier(p, "pthread_barrier_wait")
+    if len(b[1]) + 1 == b[0]:
+        q, b[1] = b[1], []
+        for t in q:
+            _tk.wake(t)
+        return -1                       # PTHREAD_BARRIER_SERIAL_THREAD
+    b[1].append(_tk.current())
+    yield from _tk.pause(f"the barrier at {p:#x}")
+    return 0
+
+
+@cfunc
+def pthread_barrier_destroy(p):
+    if _barrier(p, "pthread_barrier_destroy")[1]:
+        _tk.trap(f"pthread_barrier_destroy: tasks wait at the barrier at {p:#x}")
+    del _barriers[_mem.u64[p >> 3]]
+    _put(p, -1, 8)
+    return 0
+
+
+# a spin lock: free 0, held: the task
+
+@cfunc
+def pthread_spin_init(p, shared):
+    _put(p, 0, 4)
+    return 0
+
+
+@cfunc
+def pthread_spin_destroy(p):
+    return 0
+
+
+@cgen
+def pthread_spin_lock(p):
+    k, me = p >> 2, _tk.thrd_current()
+    if _mem.i32[k] == me:
+        _tk.trap(f"pthread_spin_lock: {_tk.current().name} already holds the lock at {p:#x}")
+    while _mem.i32[k]:
+        yield from _tk.thrd_yield()
+    _mem.i32[k] = me
+    return 0
+
+
+@cfunc
+def pthread_spin_trylock(p):
+    if _mem.i32[p >> 2]:
+        return _EBUSY
+    _mem.i32[p >> 2] = _tk.thrd_current()
+    return 0
+
+
+@cfunc
+def pthread_spin_unlock(p):
+    if _mem.i32[p >> 2] != _tk.thrd_current():
+        _tk.trap(f"pthread_spin_unlock: {_tk.current().name} does not hold the lock at {p:#x}")
+    _mem.i32[p >> 2] = 0
+    return 0
+
+
+@cgen
+def pthread_once(once, f):
+    yield from _tk.call_once(once, f)
+    return 0
+
+
+@cfunc
+def pthread_key_create(key, drop):
+    return _tk.tss_create(key, drop)
+
+
+@cfunc
+def pthread_key_delete(key):
+    _tk.tss_delete(key)
+    return 0
+
+
+@cfunc
+def pthread_getspecific(key):
+    return _tk.tss_get(key)
+
+
+@cfunc
+def pthread_setspecific(key, val):
+    return _tk.tss_set(key, val)
+
+
+# semaphores: the value is in memory, who waits is here
+
+def _sem(p, what):
+    q = _sems.get(_mem.u32[(p >> 2) + 1])
+    if q is None:
+        _tk.trap(f"{what}: no semaphore at {p:#x} (sem_init was not called)")
+    return q
+
+
+@cfunc
+def sem_init(p, shared, value):
+    if shared or value > 0x7FFFFFFF:
+        _lc._set_errno(_EINVAL if not shared else _ENOTSUP)
+        return -1
+    k = len(_sems) + 1
+    _sems[k] = _tk.Cond().queue
+    _mem.u32[p >> 2], _mem.u32[(p >> 2) + 1] = value, k
+    return 0
+
+
+@cfunc
+def sem_destroy(p):
+    if _sem(p, "sem_destroy"):
+        _tk.trap(f"sem_destroy: tasks wait for the semaphore at {p:#x}")
+    _mem.u32[(p >> 2) + 1] = 0
+    return 0
+
+
+def _sem_wait(p, until, what):
+    q, k = _sem(p, what), p >> 2
+    if _mem.u32[k]:
+        _mem.u32[k] -= 1
+        return 0
+    q.append(me := _tk.current())
+    if (yield from _tk.pause(f"the semaphore at {p:#x}", until)):
+        return 0                        # sem_post gave it to this task
+    q.remove(me)
+    _lc._set_errno(_ETIMEDOUT)
+    return -1
+
+
+@cgen
+def sem_wait(p):
+    return (yield from _sem_wait(p, None, "sem_wait"))
+
+
+@cgen
+def sem_timedwait(p, t):
+    return (yield from _sem_wait(p, _tk.timespec(t), "sem_timedwait"))
+
+
+@cfunc
+def sem_trywait(p):
+    _sem(p, "sem_trywait")
+    if not _mem.u32[p >> 2]:
+        _lc._set_errno(_EAGAIN)
+        return -1
+    _mem.u32[p >> 2] -= 1
+    return 0
+
+
+@cfunc
+def sem_post(p):
+    q = _sem(p, "sem_post")
+    if q:
+        _tk.wake(q.popleft())
+    else:
+        _mem.u32[p >> 2] += 1
+    return 0
+
+
+@cfunc
+def sem_getvalue(p, value):
+    _put(value, _mem.u32[p >> 2], 4)
+    return 0
+
+
+__all__ = [_n for _n, _f in list(globals().items()) if hasattr(_f, "__cfunc__")] + [
+    "sleep_gen", "usleep_gen", "nanosleep_gen"]

@@ -1,4 +1,5 @@
-"""C11 <threads.h> of LibPy: tasks of one OS thread, each a Python generator.
+"""C11 <threads.h> of LibPy: tasks of one OS thread, each a Python generator.  <pthread.h>
+stands on the same tasks, in posix.py.
 
 tools/pytask.py makes a generator of every function that may run long or wait: `if _T: yield`
 at its entry and in its loops, `yield from` at its calls.  A task is such a generator with a
@@ -6,6 +7,12 @@ stack of its own; `run` below resumes one after another.  A yield is either a po
 time was up (`_T`) or the end of a wait's preparation (`task.waits` says for what).
 
 Between two points nothing else runs, so everything here is written without locks.
+
+A program that makes no tasks stays without generators; `alone` gives it these functions as
+ordinary ones, for the only task it has.
+
+A mutex or a condition variable keeps in its first 8 bytes the number under which it is known
+here: memory cleared or used for something else is not taken for the old one.
 
 Time: a tick of the process's CPU time (SIGVTALRM) raises `_T`, looked at in the points.  With
 PYGEN_SEED=n in the environment, or without such a signal, `_T` is always up and the quantum
@@ -33,14 +40,15 @@ STACK = 16384
 NS = 1000000000
 
 _mem = _heap = _lc = _FN = None
-_g = None                           # globals of the program's module
+_g: dict = {"_T": False}            # globals of the program's module
+_tls = (0, 0, b"")                  # start, size, first contents of the thread-local block
 _raw: dict = {}                     # address -> function, generators as they are
 _cur = None
 _ready: _deque = _deque()
 _sleep: list = []
 _tasks: dict = {}                   # id -> Task, until joined or, detached, finished
-_mtx: dict = {}
-_cnd: dict = {}
+_mtx: dict = {}                     # number -> Mutex
+_cnd: dict = {}                     # number -> Cond
 _once: dict = {}
 _tss: dict = {}
 _ids = 0
@@ -49,28 +57,30 @@ _count = False                      # the quantum is a number of points
 
 
 def bind(mem, heap, lc, fn):
-    global _mem, _heap, _lc, _FN
+    global _mem, _heap, _lc, _FN, _cur
     _mem, _heap, _lc, _FN = mem, heap, lc, fn
+    _cur = Task("main", None)
+    _tasks[_cur.id] = _cur
 
 
-def _trap(text):
+def trap(text):
     raise SystemExit(f"pygen: {text}")
 
 
-class _ThreadExit(Exception):
+class ThreadExit(Exception):
     def __init__(self, status):
         self.status = status
 
 
 class Task:
-    __slots__ = ("id", "name", "gen", "sp", "sl", "block", "errno", "waits", "wake", "timedout",
-                 "done", "result", "joiner", "detached", "tss")
+    __slots__ = ("id", "name", "gen", "sp", "sl", "tp", "block", "errno", "waits", "wake", "timedout",
+                 "done", "result", "joiner", "detached", "tss", "ticket")
 
     def __init__(self, name, gen):
         global _ids
         _ids += 1
         self.id, self.name, self.gen = _ids, name, gen
-        self.block = self.errno = self.result = 0
+        self.tp = self.block = self.errno = self.result = 0
         self.waits = self.wake = self.joiner = None
         self.timedout = self.done = self.detached = False
         self.tss = {}
@@ -78,27 +88,45 @@ class Task:
 
 # ---------------------------------------------------------------- functions by address
 
+def current():
+    return _cur
+
+
 def _is_gen(f):
     return bool(getattr(f, "__code__", None) and f.__code__.co_flags & 0x20)
 
 
-def _through(f):
-    """f, a generator, for a caller that cannot wait (LibPy's qsort, a signal, atexit): runs
-    to its end; the other tasks stand still meanwhile."""
+def alone(f):
+    """f, a generator, as an ordinary function: for a program without tasks, and for a caller
+    that cannot wait (LibPy's qsort, a signal, atexit).  It runs to its end; other tasks
+    stand still meanwhile."""
+    fast = getattr(f, "fast", None)
+
     def call(*args):
+        if fast and (r := fast(*args)) is not None:
+            return r
         up, _g["_T"] = _g["_T"], False
         it = f(*args)
         try:
             while True:
                 next(it)
                 if _cur.waits:
-                    _trap(f"{f.__name__} waits for {_cur.waits} inside a call from the C library")
+                    if len(_tasks) > 1:
+                        trap(f"{f.__name__} waits for {_cur.waits} inside a call from the C "
+                              "library")
+                    _next()
         except StopIteration as e:
             return e.value
         finally:
             _g["_T"] = _g["_T"] or up
     call.__name__ = f.__name__
     return call
+
+
+class Registry(dict):
+    """cabi.FN, address -> function: what anyone may call."""
+    def update(self, table):
+        super().update({a: alone(f) if _is_gen(f) else f for a, f in table.items()})
 
 
 def _wrapped(f):
@@ -124,28 +152,31 @@ def functions(table):
     """Register the program's functions: `FN` gets what anyone may call; the result is the
     table for `yield from`."""
     _raw.update(table)
-    _FN.update({a: _through(f) if _is_gen(f) else f for a, f in table.items()})
+    _FN.update(table)
     return GN
 
 
 # ---------------------------------------------------------------- the scheduler
 
-def run(g, main, args):
-    """main and every task it makes; returns when main does."""
-    global _g, _rng, _cur, _count
+def run(g, main, args, tls=None):
+    """main and every task it makes; returns when main does.  tls: address and size of the
+    thread-local block in the image, main's own."""
+    global _g, _rng, _cur, _count, _tls
     _g = g
+    if tls:
+        _tls = (*tls, _mem.read_bytes(*tls))
     seed = _os.environ.get("PYGEN_SEED")
     _rng = _random.Random(seed) if seed else None
     _count = _rng is not None or not hasattr(_signal, "setitimer")
-    first = _cur = Task("main", main(*args))
+    first = _cur
+    first.gen, first.tp = _main(main(*args)), _tls[0]
     first.sp, first.sl = g["_sp"], g["_sl"]
-    _tasks[first.id] = first
     t = first
     try:
         while True:
-            if t is not _cur or t.gen is None:
+            if t is not _cur:
                 _cur = t
-                g["_sp"], g["_sl"] = t.sp, t.sl
+                g["_sp"], g["_sl"], g["_tp"] = t.sp, t.sl, t.tp
                 _lc.set_errno_mem(t.errno)
             try:
                 if _count:
@@ -163,7 +194,7 @@ def run(g, main, args):
                 if t is first:
                     return e.value
                 _finish(t, e.value or 0)
-            except _ThreadExit as e:
+            except ThreadExit as e:
                 _finish(t, e.status)
             else:
                 t.sp, t.sl, t.errno = g["_sp"], g["_sl"], _errno()
@@ -176,6 +207,8 @@ def run(g, main, args):
         _tick(False)
         for t in list(_tasks.values()):
             t.gen.close()
+        _tasks.clear()
+        _tasks[first.id] = first
 
 
 def _errno():
@@ -188,7 +221,7 @@ def _next():
             now = _time.time()
             for t in [t for t in _sleep if t.wake <= now]:
                 t.timedout = True
-                _wake(t)
+                wake(t)
         if _ready:
             if _rng and len(_ready) > 1:
                 k = _rng.randrange(len(_ready))
@@ -202,19 +235,21 @@ def _next():
         left = [t for t in _tasks.values() if not t.done]
         if not left:
             return None
-        _trap("deadlock: " + "; ".join(f"{t.name} waits for {t.waits}" for t in left))
+        trap("deadlock: " + "; ".join(f"{t.name} waits for {t.waits}" for t in left))
 
 
-def _wake(t):
+def wake(t):
     t.waits = None
     if t.wake is not None:
         t.wake = None
         _sleep.remove(t)
     _ready.append(t)
+    if _count:
+        _g["_T"] = True                         # it was down while there was nobody to switch to
 
 
-def _wait(what, until=None):
-    """The current task stops here until _wake(it); False when `until` came first."""
+def pause(what, until=None):
+    """The current task stops here until wake(it); False when `until` came first."""
     t = _cur
     t.waits, t.timedout = what, False
     if until is not None:
@@ -224,17 +259,40 @@ def _wait(what, until=None):
     return not t.timedout
 
 
-def _finish(t, status):
+def _body(gen):
+    """The whole of a task: its function, then the destructors of its keys."""
+    try:
+        status = yield from gen
+    except ThreadExit as e:
+        status = e.status
+    yield from _drop_keys()
+    return status
+
+
+def _main(gen):
+    try:
+        return (yield from gen)                 # the end of the program: no destructors
+    except ThreadExit:
+        yield from _drop_keys()
+        raise
+
+
+def _drop_keys():
     for _ in range(4):                          # TSS_DTOR_ITERATIONS
-        vals, t.tss = t.tss, {}
+        vals, _cur.tss = _cur.tss, {}
         for key, v in vals.items():
             if v and _tss.get(key):
-                _FN[_tss[key]](v)
+                yield from GN[_tss[key]](v)
+
+
+def _finish(t, status):
     if t.block:
         _heap.free(t.block)
+        if t.tp:
+            _heap.free(t.tp)
     t.done, t.result = True, status
     if t.joiner:
-        _wake(t.joiner)
+        wake(t.joiner)
     if t.detached:
         del _tasks[t.id]
     if sum(not x.done for x in _tasks.values()) < 2:
@@ -263,20 +321,33 @@ def _tick(on):
 
 # ---------------------------------------------------------------- thrd
 
-@cfunc
-def thrd_create(thr, func, arg):
+def create(func, arg, result=0):
+    """A new task, or None: no memory."""
     b = _heap.malloc(STACK + 16)
-    if not b:
-        return 3
+    tls = _heap.malloc(_tls[1]) if b and _tls[1] else 0
+    if not b or _tls[1] and not tls:
+        _heap.free(b)
+        return None
     f = GN[func]
-    t = Task("", f(arg))
+    t = Task("", _body(f(arg)))
     t.name = f"task {t.id} ({f.__name__})"
     t.block, t.sl = b, b + 15 & -16
     t.sp = t.sl + STACK
+    if tls:
+        t.tp = tls
+        _mem.write_bytes(tls, _tls[2])
     _tasks[t.id] = t
-    _mem.write_bytes(thr, t.id.to_bytes(8, "little"))
     _ready.append(t)
     _tick(True)
+    return t
+
+
+@cfunc
+def thrd_create(thr, func, arg):
+    t = create(func, arg)
+    if t is None:
+        return 3
+    _mem.write_bytes(thr, t.id.to_bytes(8, "little"))
     return 0
 
 
@@ -301,7 +372,7 @@ def thrd_yield():
 
 @cgen
 def thrd_sleep(duration, remaining):
-    yield from _wait("the clock", _time.time() + _timespec(duration))
+    yield from sleep(timespec(duration))
     if remaining:
         _mem.write_bytes(remaining, bytes(16))
     return 0
@@ -309,212 +380,313 @@ def thrd_sleep(duration, remaining):
 
 @cgen
 def thrd_exit(res):
-    raise _ThreadExit(res)
+    raise ThreadExit(res)
     yield
 
 
-def _task(thr, what):
+def task(thr, what):
     t = _tasks.get(thr)
     if t is None or t.detached:
-        _trap(f"{what}: task {thr} was joined, detached or never made")
+        trap(f"{what}: task {thr} was joined, detached or never made")
     return t
+
+
+def detach(thr, what):
+    t = task(thr, what)
+    t.detached = True
+    if t.done:
+        del _tasks[thr]
+
+
+def join(thr, what):
+    """The result of the task."""
+    t = task(thr, what)
+    if t.joiner or t is _cur:
+        trap(f"{what}: {t.name} is " + ("this task" if t is _cur else "joined already"))
+    if not t.done:
+        t.joiner = _cur
+        yield from pause(f"the end of {t.name}")
+    del _tasks[thr]
+    return t.result
 
 
 @cfunc
 def thrd_detach(thr):
-    t = _task(thr, "thrd_detach")
-    t.detached = True
-    if t.done:
-        del _tasks[thr]
+    detach(thr, "thrd_detach")
     return 0
 
 
 @cgen
 def thrd_join(thr, res):
-    t = _task(thr, "thrd_join")
-    if t.joiner:
-        _trap(f"thrd_join: two tasks join {t.name}")
-    if not t.done:
-        t.joiner = _cur
-        yield from _wait(f"the end of {t.name}")
-    del _tasks[thr]
+    r = yield from join(thr, "thrd_join")
     if res:
-        _mem.write_bytes(res, (t.result & 0xFFFFFFFF).to_bytes(4, "little"))
+        _mem.write_bytes(res, (r & 0xFFFFFFFF).to_bytes(4, "little"))
     return 0
 
 
-def _timespec(p):
+def timespec(p):
     s, ns = (int.from_bytes(_mem.read_bytes(p + k, 8), "little", signed=True) for k in (0, 8))
     return s + ns / NS
 
 
 # ---------------------------------------------------------------- mtx
 
-class _Mutex:
-    __slots__ = "recursive", "timed", "owner", "count", "queue"
+class Mutex:
+    __slots__ = "at", "recursive", "timed", "polite", "owner", "count", "queue", "starved"
 
-    def __init__(self, kind):
-        self.recursive, self.timed = bool(kind & 1), bool(kind & 2)
+    def __init__(self, at, recursive=False, timed=False, polite=False):
+        self.at, self.recursive, self.timed = at, recursive, timed
+        self.polite = polite                    # an error instead of a trap (ERRORCHECK)
         self.owner, self.count, self.queue = None, 0, _deque()
+        self.starved = False                    # the next unlock gives it to the first in line
 
 
-def _mutex(m, what):
-    x = _mtx.get(m)
-    if x is None:
-        _trap(f"{what}: no mutex at {m:#x} (mtx_init was not called, or mtx_destroy was)")
+_numbers = _tickets = 0
+
+
+def number(table, at, x):
+    """Put x in the table and its number in the memory at `at`."""
+    global _numbers
+    _numbers += 1
+    table[_numbers] = x
+    _mem.u64[at >> 3] = _numbers
     return x
+
+
+def mutex(m, what):
+    """The mutex at m.  Zeros are PTHREAD_MUTEX_INITIALIZER, with the kind behind them."""
+    x = _mtx.get(k := _mem.u64[m >> 3])
+    if x is None:
+        if k or not what.startswith("pthread"):
+            trap(f"{what}: no mutex at {m:#x} (not initialised, or destroyed)")
+        x = new_mutex(m, _mem.u64[(m >> 3) + 1])
+    return x
+
+
+def new_mutex(m, kind):
+    return number(_mtx, m, Mutex(m, kind == 1, True, kind == 2))
+
+
+def lock(x, what, until=None):
+    """True; False when `until` came first; None: a polite mutex held by this task."""
+    if x.owner is _cur:
+        if x.recursive:
+            x.count += 1
+            return True
+        if x.polite:
+            return None
+        trap(f"{what}: {_cur.name} already holds the mutex at {x.at:#x}")
+    # A mutex let go is free for anyone, also for the task that has just let it go: cheaper than
+    # a switch.  But the end of a quantum falls mostly inside the longest critical section,
+    # so who was woken for nothing goes back to its place in line, by the ticket, and the
+    # first one there is handed the mutex.
+    global _tickets
+    again = False
+    while x.owner:
+        if again:
+            k = 0
+            while k < len(x.queue) and x.queue[k].ticket < _cur.ticket:
+                k += 1
+            x.queue.insert(k, _cur)
+            x.starved = True
+        else:
+            _tickets += 1
+            _cur.ticket = _tickets
+            x.queue.append(_cur)
+        if not (yield from pause(f"the mutex at {x.at:#x} held by {x.owner.name}", until)):
+            if _cur in x.queue:
+                x.queue.remove(_cur)
+            return False
+        if x.owner is _cur:
+            return True
+        again = True
+    x.owner = _cur
+    return True
+
+
+def trylock(x):
+    if x.owner is None:
+        x.owner = _cur
+    elif x.owner is _cur and x.recursive:
+        x.count += 1
+    else:
+        return False
+    return True
+
+
+def unlock(x, what):
+    """False: a polite mutex that this task does not hold."""
+    if x.owner is not _cur:
+        if x.polite or x.recursive and what.startswith("pthread"):
+            return False
+        trap(f"{what}: {_cur.name} does not hold the mutex at {x.at:#x}")
+    if x.count:
+        x.count -= 1
+    else:
+        x.owner = None
+        if x.queue:
+            t = x.queue.popleft()
+            if x.starved:
+                x.starved, x.owner = False, t
+            wake(t)
+    return True
+
+
+def destroy_mutex(m, what):
+    x = mutex(m, what)
+    if x.owner:
+        trap(f"{what}: the mutex at {m:#x} is held by {x.owner.name}")
+    del _mtx[_mem.u64[m >> 3]]
+    _mem.u64[m >> 3] = (1 << 64) - 1
 
 
 @cfunc
 def mtx_init(m, kind):
-    _mtx[m] = _Mutex(kind)
-    return 0
-
-
-def _again(m, x):
-    if not x.recursive:
-        _trap(f"mtx_lock: {_cur.name} already holds the mutex at {m:#x}")
-    x.count += 1
+    number(_mtx, m, Mutex(m, bool(kind & 1), bool(kind & 2)))
     return 0
 
 
 @cgen
 def mtx_lock(m):
-    x = _mtx.get(m) or _mutex(m, "mtx_lock")
-    if x.owner is _cur:
-        return _again(m, x)
-    while x.owner:
-        x.queue.append(_cur)
-        yield from _wait(f"the mutex at {m:#x} held by {x.owner.name}")
-    x.owner = _cur
+    yield from lock(mutex(m, "mtx_lock"), "mtx_lock")
     return 0
 
 
 @cgen
 def mtx_timedlock(m, t):
-    x = _mutex(m, "mtx_timedlock")
+    x = mutex(m, "mtx_timedlock")
     if not x.timed:
-        _trap(f"mtx_timedlock: the mutex at {m:#x} is not mtx_timed")
-    if x.owner is _cur:
-        return _again(m, x)
-    until = _timespec(t)
-    while x.owner:
-        x.queue.append(_cur)
-        if not (yield from _wait(f"the mutex at {m:#x} held by {x.owner.name}", until)):
-            if _cur in x.queue:
-                x.queue.remove(_cur)
-            return 4
-    x.owner = _cur
-    return 0
+        trap(f"mtx_timedlock: the mutex at {m:#x} is not mtx_timed")
+    return 0 if (yield from lock(x, "mtx_timedlock", timespec(t))) else 4
 
 
 @cfunc
 def mtx_trylock(m):
-    x = _mutex(m, "mtx_trylock")
-    if x.owner is None:
-        x.owner = _cur
-        return 0
-    if x.owner is _cur and x.recursive:
-        x.count += 1
-        return 0
-    return 1
+    return 0 if trylock(mutex(m, "mtx_trylock")) else 1
 
 
 @cfunc
 def mtx_unlock(m):
-    x = _mtx.get(m) or _mutex(m, "mtx_unlock")
-    if x.owner is not _cur:
-        _trap(f"mtx_unlock: {_cur.name} does not hold the mutex at {m:#x}")
-    if x.count:
-        x.count -= 1
-        return 0
-    x.owner = None
-    if x.queue:
-        _wake(x.queue.popleft())
+    unlock(mutex(m, "mtx_unlock"), "mtx_unlock")
     return 0
 
 
 @cfunc
 def mtx_destroy(m):
-    x = _mutex(m, "mtx_destroy")
-    if x.owner:
-        _trap(f"mtx_destroy: the mutex at {m:#x} is held by {x.owner.name}")
-    del _mtx[m]
+    destroy_mutex(m, "mtx_destroy")
 
 
 # ---------------------------------------------------------------- cnd
 
-def _cond(c, what):
-    q = _cnd.get(c)
-    if q is None:
-        _trap(f"{what}: no condition variable at {c:#x} (cnd_init was not called)")
-    return q
+class Cond:
+    __slots__ = "queue", "monotonic"
+
+    def __init__(self, monotonic=False):
+        self.queue, self.monotonic = _deque(), monotonic
+
+
+def cond(c, what):
+    """The condition variable at c.  Zeros are PTHREAD_COND_INITIALIZER."""
+    x = _cnd.get(k := _mem.u64[c >> 3])
+    if x is None:
+        if k or not what.startswith("pthread"):
+            trap(f"{what}: no condition variable at {c:#x} (not initialised, or destroyed)")
+        x = new_cond(c)
+    return x
+
+
+def new_cond(c, monotonic=False):
+    return number(_cnd, c, Cond(monotonic))
+
+
+def signal(c, what):
+    q = cond(c, what).queue
+    if q:
+        wake(q.popleft())
+
+
+def broadcast(c, what):
+    q = cond(c, what).queue
+    while q:
+        wake(q.popleft())
+
+
+def wait(c, m, t, what):
+    """False: the time t (address of a timespec) came first."""
+    x, held = cond(c, what), mutex(m, what)
+    until = None
+    if t:
+        until = timespec(t)
+        if x.monotonic:
+            until += _time.time() - _time.monotonic()
+    if not unlock(held, what):
+        trap(f"{what}: {_cur.name} does not hold the mutex at {m:#x}")
+    x.queue.append(_cur)
+    ok = yield from pause(f"the condition variable at {c:#x}", until)
+    if not ok and _cur in x.queue:
+        x.queue.remove(_cur)
+    yield from lock(held, what)
+    return ok
+
+
+def destroy_cond(c, what):
+    if cond(c, what).queue:
+        trap(f"{what}: tasks wait for the condition variable at {c:#x}")
+    del _cnd[_mem.u64[c >> 3]]
+    _mem.u64[c >> 3] = (1 << 64) - 1
 
 
 @cfunc
 def cnd_init(c):
-    _cnd[c] = _deque()
+    new_cond(c)
     return 0
 
 
 @cfunc
 def cnd_signal(c):
-    q = _cond(c, "cnd_signal")
-    if q:
-        _wake(q.popleft())
+    signal(c, "cnd_signal")
     return 0
 
 
 @cfunc
 def cnd_broadcast(c):
-    q = _cond(c, "cnd_broadcast")
-    while q:
-        _wake(q.popleft())
+    broadcast(c, "cnd_broadcast")
     return 0
-
-
-def _cnd_wait(c, m, until, what):
-    q = _cond(c, what)
-    q.append(_cur)
-    mtx_unlock(m)
-    ok = yield from _wait(f"the condition variable at {c:#x}", until)
-    if not ok and _cur in q:
-        q.remove(_cur)
-    yield from mtx_lock(m)
-    return 0 if ok else 4
 
 
 @cgen
 def cnd_wait(c, m):
-    return (yield from _cnd_wait(c, m, None, "cnd_wait"))
+    yield from wait(c, m, 0, "cnd_wait")
+    return 0
 
 
 @cgen
 def cnd_timedwait(c, m, t):
-    return (yield from _cnd_wait(c, m, _timespec(t), "cnd_timedwait"))
+    return 0 if (yield from wait(c, m, t, "cnd_timedwait")) else 4
 
 
 @cfunc
 def cnd_destroy(c):
-    if _cond(c, "cnd_destroy"):
-        _trap(f"cnd_destroy: tasks wait for the condition variable at {c:#x}")
-    del _cnd[c]
+    destroy_cond(c, "cnd_destroy")
 
 
 # ---------------------------------------------------------------- once, tss
 
 @cgen
 def call_once(flag, func):
+    if _mem.i32[flag >> 2] == 2:
+        return
     q = _once.get(flag)
     if q is None:
         q = _once[flag] = _deque()
         yield from GN[func]()
-        _once[flag] = 1
+        _mem.i32[flag >> 2] = 2
+        del _once[flag]
         while q:
-            _wake(q.popleft())
-    elif q != 1:
+            wake(q.popleft())
+    else:
         q.append(_cur)
-        yield from _wait(f"call_once at {flag:#x}")
+        yield from pause(f"call_once at {flag:#x}")
 
 
 @cfunc
@@ -539,3 +711,25 @@ def tss_set(key, val):
 @cfunc
 def tss_delete(key):
     _tss[key] = 0
+    for t in _tasks.values():
+        t.tss.pop(key, None)
+
+
+# ---------------------------------------------------------------- waiting on the clock
+
+def sleep(seconds):
+    """What pytask calls for sleep(), usleep(), nanosleep() of a program with tasks."""
+    yield from pause("the clock", _time.time() + seconds)
+
+
+def _lock_now(m, table=_mtx):
+    x = table.get(_mem.u64[m >> 3])
+    if x and x.owner is None:
+        x.owner = _cur
+        return 0
+
+
+mtx_lock.fast = _lock_now
+
+
+__all__ = [n for n, f in list(globals().items()) if hasattr(f, "__cfunc__")]
