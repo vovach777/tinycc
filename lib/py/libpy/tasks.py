@@ -15,7 +15,8 @@ A mutex or a condition variable keeps in its first 8 bytes the number under whic
 here: memory cleared or used for something else is not taken for the old one.
 
 Time: a tick of the process's CPU time (SIGVTALRM) raises `_T`, looked at in the points.  With
-PYGEN_SEED=n in the environment, or without such a signal, `_T` is always up and the quantum
+PYGEN_SEED=n in the environment, or without such a signal (also when the program does not run
+in the main thread of Python), `_T` is always up and the quantum
 is a number of points; with a seed that number and the next task are random, the same for the
 same seed.
 
@@ -307,12 +308,15 @@ def _up(sig, frame):
 
 
 def _tick(on):
-    global _ticking
+    global _ticking, _count
+    if on and not _count and not _ticking:
+        try:
+            _signal.signal(_signal.SIGVTALRM, _up)
+        except ValueError:                      # not in the main thread of Python
+            _count = True
     if _count:
         _g["_T"] = on
     elif on != _ticking:
-        if on:
-            _signal.signal(_signal.SIGVTALRM, _up)
         _signal.setitimer(_signal.ITIMER_VIRTUAL, on and QUANTUM, on and QUANTUM)
         _ticking = on
         if not on:

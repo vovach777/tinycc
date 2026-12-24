@@ -305,6 +305,19 @@ for n in tasks pthreads; do
         done
         echo "PASS $n $f"
     done
+    # not in the main thread of Python: no signals, the quantum is counted in points
+    PYTHONPATH="$LIBPY" python3 - "$t/tk.py" > "$t/tk.txt" <<'EOF'
+import runpy, sys, threading
+def run():
+    try:
+        runpy.run_path(sys.argv[1], run_name="__main__")
+    except SystemExit:
+        pass
+t = threading.Thread(target=run)
+t.start()
+t.join()
+EOF
+    cmp "$t/tk.txt" "$t/tk_ref.txt" && echo "PASS $n, not in the main thread"
 done
 $CC -w "$here/lonely.c" -o "$t/tk_ref" -pthread
 "$t/tk_ref" > "$t/tk_ref.txt"
