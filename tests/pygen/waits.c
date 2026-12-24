@@ -63,6 +63,35 @@ static void *big(void *arg)
 
 static void *stuck(void *arg) { char c; FILE *f = popen("sleep 5", "r"); c = getc(f); printf("never %d\n", c); return 0; }
 
+/* more tasks wait than there are spare helpers, and only one more call sets them free */
+static char flag[] = "/tmp/pygen-waits-XXXXXX", cmd[100];
+static void *gate(void *arg)
+{
+    FILE *f = popen(cmd, "r");
+    int c = getc(f);
+    pclose(f);
+    return (void *)(long)c;
+}
+
+static void crowd(void)
+{
+    pthread_t t[9];
+    void *r;
+    long all = 0;
+    close(mkstemp(flag));
+    snprintf(cmd, sizeof cmd, "while [ -e %s ]; do sleep .05; done; echo x", flag);
+    for (int i = 0; i < 9; i++)
+        pthread_create(&t[i], 0, gate, 0);
+    usleep(200000);
+    snprintf(cmd, sizeof cmd, "rm %s", flag);
+    all = system(cmd);
+    for (int i = 0; i < 9; i++) {
+        pthread_join(t[i], &r);
+        all += (long)r;
+    }
+    printf("crowd: %ld\n", all);
+}
+
 int main(int argc, char **argv)
 {
     pthread_t c, h, t[3], s;
@@ -90,6 +119,7 @@ int main(int argc, char **argv)
     for (int i = 0; i < 3; i++)
         pthread_join(t[i], 0);
     printf("together: %d\n", now() - t0 < 0.8);
+    crowd();
     stop = 1;
     pthread_join(c, 0);
     pthread_join(h, 0);

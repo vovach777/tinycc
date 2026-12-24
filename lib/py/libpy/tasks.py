@@ -14,7 +14,8 @@ ordinary ones, for the only task it has.
 A call of the system that may sleep for long, read() of a pipe, goes to a helper, an OS thread
 that does this one call and nothing else: no C code runs there and the program's memory is not
 touched.  A helper serves one call at a time and is used again; a new one is made when all are
-busy.  Where Python has no threads the call is made in place and everything waits.
+busy: were there a limit, calls that wait for each other (a full pool reads pipes, who would
+write to them stands in line) would never end.  At most SPARE stay without work.  Where Python has no threads the call is made in place and everything waits.
 
 A mutex or a condition variable keeps in its first 8 bytes the number under which it is known
 here: memory cleared or used for something else is not taken for the old one.
@@ -43,6 +44,7 @@ from .abi import cfunc, cgen
 QUANTUM = 0.01                      # seconds of CPU time
 POINTS = 2000                       # the same without a clock
 STACK = 16384
+SPARE = 4                           # helpers kept without work; at work there may be more
 NS = 1000000000
 
 _mem = _heap = _lc = _FN = None
@@ -265,6 +267,8 @@ def _next():
 def _help(h):
     while True:
         h.go.acquire()
+        if h.job is None:                       # one of too many
+            return
         t, f, args = h.job
         r = err = None
         try:
@@ -286,7 +290,10 @@ def _collect():
     while _done:
         t, h, r, err = _done.popleft()
         _busy -= 1
-        _idle.append(h)
+        if len(_idle) < SPARE:
+            _idle.append(h)
+        else:
+            h.go.release()
         t.reply = r, err
         wake(t)
 
