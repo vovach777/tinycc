@@ -192,6 +192,14 @@ for k in errno dead cond exits opt inline files; do
     done
 done
 
+# POSIX: results, errno, structures as in glibc; _exit(7) loses what is not flushed
+$CC -w "$here/posix.c" -o "$t/px_ref"
+$LCC "$here/posix.c" "$t/libpy.a" -o "$t/px.elf"
+$PYMAT "$t/px.elf" -o "$t/px.py"
+rc=0; (cd "$t"; ./px_ref) > "$t/px_ref.txt" || rc=$?; [ "$rc" = 7 ]
+rc=0; (cd "$t"; PYTHONPATH="$LIBPY" python3 "$t/px.py") > "$t/px.txt" || rc=$?; [ "$rc" = 7 ]
+cmp "$t/px.txt" "$t/px_ref.txt" && echo "PASS posix"
+
 # always_inline: from the source to the module, without a key
 $CC -w -fno-builtin -Dinline= "-D__attribute__(x)=" "$here/ainline.c" -o "$t/ai_ref"
 $LCC "$here/ainline.c" "$t/libpy.a" -o "$t/ai.elf"
