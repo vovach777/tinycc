@@ -180,8 +180,8 @@ cmp "$t/names.txt" "$t/names_ref.txt" && echo "PASS names"
 # errno.c: the first error of a program is seen in errno; write() to a bad descriptor
 # returns.  dead.c: calls in branches that are not compiled.  cond.c: shapes of && and ||;
 # exits.c: branches that leave by return, break, continue.  opt.c: what pyopt may not break
-# inline.c: what pyinline may not break
-for k in errno dead cond exits opt inline; do
+# inline.c: what pyinline may not break.  files.c: LibPy on a full disk, names of files
+for k in errno dead cond exits opt inline files; do
     $CC -w "$here/$k.c" -o "$t/${k}_ref"
     "$t/${k}_ref" > "$t/${k}_ref.txt"
     $LCC "$here/$k.c" "$t/libpy.a" -o "$t/$k.elf"

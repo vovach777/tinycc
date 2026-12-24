@@ -855,7 +855,7 @@ class Stdio:
         return nmemb
 
     def fopen(self, path, mode):
-        p = self._read_cstr(path).decode("latin1")
+        p = os.fsdecode(self._read_cstr(path))
         m = self._read_cstr(mode).decode("latin1")
         if "b" not in m:
             m += "b"
@@ -889,8 +889,12 @@ class Stdio:
     def fclose(self, f):
         fo = self._fobj(f)
         if fo is not None and fo.fh is not None:
-            fo.fh.close()
-            fo.fh = None
+            fh, fo.fh = fo.fh, None
+            try:
+                fh.close()                  # writes what is in the buffer
+            except OSError as exc:
+                self._set_errno(exc.errno or 5)
+                return -1
             return 0
         if fo is not None and fo.kind == "out":
             self.flush_out()
@@ -900,13 +904,15 @@ class Stdio:
     def fflush(self, f):
         if f == 0 or f is None:
             self.flush_out()
+            rc = 0
             for fo in self._files.values():
                 if fo.fh is not None:
                     try:
                         fo.fh.flush()
-                    except OSError:
-                        pass
-            return 0
+                    except OSError as exc:
+                        fo.err, rc = True, -1
+                        self._set_errno(exc.errno or 5)
+            return rc
         if f == 2:
             self.flush_out()
             return 0

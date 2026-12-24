@@ -579,7 +579,7 @@ class Libc:
 
     def open(self, path, flags, mode=0o666):
         try:
-            return self.stdio.raw_open(self._rc(path).decode("latin1"), int(flags), int(mode))
+            return self.stdio.raw_open(os.fsdecode(self._rc(path)), int(flags), int(mode))
         except OSError as e:
             return self._err(e)
 
@@ -603,13 +603,13 @@ class Libc:
 
     def unlink(self, path):
         try:
-            os.unlink(self._rc(path).decode("latin1"))
+            os.unlink(os.fsdecode(self._rc(path)))
             return 0
         except OSError as e:
             return self._err(e)
 
     def access(self, path, mode):
-        p = self._rc(path).decode("latin1")
+        p = os.fsdecode(self._rc(path))
         if vfs.owns(p):
             return 0 if vfs.exists(p) and not int(mode) & os.W_OK else -1
         return 0 if os.access(p, int(mode)) else -1
@@ -620,10 +620,10 @@ class Libc:
     def system(self, cmd):
         if not cmd:
             return 1
-        return os.system(self._rc(cmd).decode("latin1"))
+        return os.system(os.fsdecode(self._rc(cmd)))
 
     def getcwd(self, buf, size):
-        cwd = os.getcwd().encode("latin1", "replace") + b"\0"
+        cwd = os.fsencode(os.getcwd()) + b"\0"
         if not buf:
             buf = self._malloc(max(len(cwd), int(size)))
         elif len(cwd) > int(size):
@@ -633,7 +633,7 @@ class Libc:
         return buf
 
     def realpath(self, path, resolved):
-        name = self._rc(path).decode("latin1")
+        name = os.fsdecode(self._rc(path))
         try:
             p = os.path.normpath(name) if vfs.owns(name) and vfs.exists(name) \
                 else os.path.realpath(name, strict=True)
@@ -645,14 +645,14 @@ class Libc:
                     return 0
             except OSError as e:
                 return 0 if self._err(e) else 0
-        b = p.encode("latin1", "replace") + b"\0"
+        b = os.fsencode(p) + b"\0"
         if not resolved:
             resolved = self._malloc(max(len(b), 4096))
         self._wb(resolved, b)
         return resolved
 
     def remove(self, path):
-        p = self._rc(path).decode("latin1")
+        p = os.fsdecode(self._rc(path))
         try:
             if os.path.isdir(p):
                 os.rmdir(p)
@@ -663,9 +663,9 @@ class Libc:
             return self._err(e)
 
     def readlink(self, path, buf, bufsiz):
-        p = self._rc(path).decode("latin1")
+        p = os.fsdecode(self._rc(path))
         try:
-            tgt = os.readlink(p).encode("latin1", "replace")
+            tgt = os.fsencode(os.readlink(p))
         except OSError as e:
             return self._err(e)
         n = min(len(tgt), max(0, int(bufsiz)))
@@ -674,7 +674,7 @@ class Libc:
         return n
 
     def execvp(self, file, argv):
-        fn = self._rc(file).decode("latin1")
+        fn = os.fsdecode(self._rc(file))
         args = []
         ptr = int(argv)
         if ptr:
@@ -682,7 +682,7 @@ class Libc:
                 ap = self._rint(ptr, 8, False)
                 if not ap:
                     break
-                args.append(self._rc(ap).decode("latin1"))
+                args.append(os.fsdecode(self._rc(ap)))
                 ptr += 8
         if not args:
             args = [fn]
