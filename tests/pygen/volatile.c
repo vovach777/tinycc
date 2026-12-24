@@ -30,12 +30,21 @@ int l1(void) { volatile int x = 1; int *p = (int *)&x; x = 2; return x; }
 int l2(void) { volatile int x = 1; return x + x; }
 int n1(void) { return plain + plain; }
 unsigned long sz(void) { return sizeof g + sizeof(vs.a); }
+static int pick(int a, int b, int c) { return a * 25 + b * 5 + c; }
+int rh(void) { ga[1] = 1; ga[2] = 2; ga[3] = 3; return pick(ga[1], ga[2], ga[3]) == 38; }
+static int pickv(int n, ...)       /* arguments of `...` all pass through one register */
+{
+    int r = 0; __builtin_va_list ap; __builtin_va_start(ap, n);
+    while (n--) r = r * 5 + __builtin_va_arg(ap, int);
+    __builtin_va_end(ap); return r;
+}
+int ri(void) { ga[1] = 1; ga[2] = 2; ga[3] = 3; return pickv(3, ga[1], ga[2], ga[3]) == 38; }
 int main(void)
 {
     vp = &ga[3]; ga[2] = 5;
     w1(3); w2(); w3(); rd(); re();
     return r1() + r2() + r3() + r4() + r5(1) + r6() + r7() + r8() + (r9() != 0) + ra(plain & 1) + rb() + rc()
-           + rf() + rg() + l1() + l2() + n1() + sz() & 127;
+           + rf() + rg() + l1() + l2() + n1() + sz() + rh() * 8 + ri() * 16 & 127;
 }
 /*
  =: r1 ld.i32
@@ -54,6 +63,8 @@ int main(void)
  =: re ld.i32 ld.i32 ld.f32 ld.f32 ld.i8 ld.i32
  =: rf ld.i32 ld.i32
  =: rg ld.i32 ld.i32
+ =: rh st.i32 st.i32 st.i32 ld.i32 ld.i32 ld.i32
+ =: ri st.i32 st.i32 st.i32 ld.i32 ld.i32 ld.i32
  =: w1 st.i32 st.i32 st.i32 st.i32 st.i32 st.i32 st.i32 st.i8 st.i64 st.f32 st.u8
  =: w2 ld.i32 st.i32 ld.i32 st.i32 ld.i32 st.i32 ld.u32 st.u32 ld.u32 st.u32 ld.u32 ld.u32 st.u32 st.i32 st.i32 st.u64
  =: w3 copy copy

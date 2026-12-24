@@ -493,6 +493,10 @@ class FuncGen(Align):
         for r, v in list(self.regs.items()):
             if isinstance(v, Val) and written in v.reads:
                 self.materialize(r, v)
+        for k, v in self.call_args.items():     # arguments of the call to come
+            if written in v.reads:
+                self.stmts.append(ast.Assign([name(f"_a{k}", True)], v.node))
+                self.call_args[k] = Val(name(f"_a{k}"))
 
     def materialize(self, r, v):
         var = f"_{r}"
@@ -1146,7 +1150,7 @@ class FuncGen(Align):
 
     def gen_setjmp(self, i, ins):
         """setjmp(env) itself: save (activation, resume state, stack pointer) in env; 0."""
-        env = self.call_args.pop(0)
+        env = self.call_args.pop(0).node
         self.call_args = {}
         st = self.layout.resume(self.block_of[i + 1])
         self.flush_reads("mem")
@@ -1661,7 +1665,7 @@ class FuncGen(Align):
                 node = self.lp.use("mem.slice", [x.node, const(int(ty[1:]))])
             else:
                 node = as_type(x, ty) if ty in INT_TYPES or ty in FLOAT_TYPES else x.node
-            self.call_args[int(a[0][1:])] = node
+            self.call_args[int(a[0][1:])] = Val(node, None, x.reads)
         elif op == "call":
             self.gen_call(i, ins)
         elif op == "claim":
@@ -1693,12 +1697,12 @@ class FuncGen(Align):
         ty, a = ins.ty, ins.args
         if i in self.alloca_sites:
             self.helpers.add("_alloca")
-            size, self.call_args = self.call_args.pop(0), {}
+            size, self.call_args = self.call_args.pop(0).node, {}
             self.materialize(a[0], Val(ast.Call(name("_alloca"), [
                 name("_ha"), size, ast.Constant(self.where(ins.line)),
                 const(bool(self.f.vlas))], []), "u64", frozenset()))
             return
-        args = [self.call_args.pop(k) for k in sorted(self.call_args)]
+        args = [self.call_args.pop(k).node for k in sorted(self.call_args)]
         self.call_args = {}
         tgt = a[1]
         norm = None
