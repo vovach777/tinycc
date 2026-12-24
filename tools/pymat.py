@@ -2346,7 +2346,8 @@ def materialize(elf_bytes, libpy_root=LIBPY, opts=None):
     if prog.need_cabi:
         waits = pytask.cgens(lp.source("tasks.py")) | pytask.cgens(lp.source("posix.py"))
         if tasks:
-            _, before = pytask.convert(defs, waits, STACK_SIZE)
+            twins = pytask.twins(lp.source("posix.py")) | pytask.twins(lp.source("cabi.py"))
+            _, before = pytask.convert(defs, waits, twins, STACK_SIZE)
         else:
             before = pytask.ordinary(defs, waits)
         defs = before + defs

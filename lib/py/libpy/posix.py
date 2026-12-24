@@ -765,6 +765,48 @@ def _put(p, v, size):
 
 # what tools/pytask.py puts in the place of the calls that would stop every task
 
+def _sleeps(fd):
+    """A call on fd may wait: a pipe, a terminal; not a file of the disk or in memory."""
+    return _tk.others() and _vfs.fd_stream(fd) is None and not _stat.S_ISREG(_os.fstat(fd).st_mode)
+
+
+def read_gen(fd, buf, n):
+    try:
+        if n and fd == 0:
+            src = _io.stdin_fd()                # None: there are bytes in the buffer of stdin
+        else:
+            src = fd if n else None
+        if src is None or not _sleeps(src):
+            return read(fd, buf, n)
+        data = yield from _tk.blocking(f"read({fd})", _os.read, src, n)
+    except OSError as e:
+        _lc._set_errno(e.errno or _errno.EIO)
+        return -1
+    _mem.write_bytes(buf, data)
+    return len(data)
+
+
+def write_gen(fd, buf, n):
+    try:
+        if not n or fd in (1, 2) and _io.captured() or not _sleeps(fd):
+            return write(fd, buf, n)
+        return (yield from _tk.blocking(f"write({fd})", _os.write, fd, _mem.read_bytes(buf, n)))
+    except OSError as e:
+        _lc._set_errno(e.errno or _errno.EIO)
+        return -1
+
+
+def pclose_gen(f):
+    p = _procs.get(f)
+    if p is not None:
+        _io.fclose(f)
+        yield from _tk.blocking("the end of a process", p.wait)
+    return pclose(f)
+
+
+read.gen, write.gen, pclose.gen = read_gen, write_gen, pclose_gen
+
+
 def sleep_gen(s):
     yield from _tk.sleep(s)
     return 0
@@ -784,6 +826,9 @@ def nanosleep_gen(req, rem):
     if rem:
         _mem.write_bytes(rem, bytes(16))
     return 0
+
+
+sleep.gen, usleep.gen, nanosleep.gen = sleep_gen, usleep_gen, nanosleep_gen
 
 
 @cgen
@@ -1297,4 +1342,4 @@ def sem_getvalue(p, value):
 
 
 __all__ = [_n for _n, _f in list(globals().items()) if hasattr(_f, "__cfunc__")] + [
-    "sleep_gen", "usleep_gen", "nanosleep_gen"]
+    _n for _n in list(globals()) if _n.endswith("_gen")]

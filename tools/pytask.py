@@ -20,7 +20,6 @@ SHORT = 64
 
 
 CREATE = "thrd_create", "pthread_create"
-SLEEP = {"sleep", "usleep", "nanosleep"}        # libpy/posix.py: *_gen for tasks
 
 
 def cgens(src):
@@ -34,6 +33,17 @@ def libpy_call(x):
     if isinstance(x, ast.Call) and isinstance(x.func, ast.Attribute) and \
             isinstance(x.func.value, ast.Name) and x.func.value.id == "_c":
         return x.func.attr
+
+
+def twins(src):
+    """Names of LibPy's functions that wait only in a program with tasks: read, read_gen."""
+    names = set()
+    for n in ast.parse(src).body:
+        if isinstance(n, ast.FunctionDef):
+            names.add(n.name)
+        elif isinstance(n, ast.Assign):
+            names |= {t.id for t in n.targets if isinstance(t, ast.Name)}
+    return {n for n in names if n + "_gen" in names}
 
 
 def by_pointer(x):
@@ -146,8 +156,8 @@ def point(views=()):
 
 
 class Convert(ast.NodeTransformer):
-    def __init__(self, gens, waits):
-        self.gens, self.waits, self.views = gens, waits, []
+    def __init__(self, gens, waits, twins):
+        self.gens, self.waits, self.twins, self.views = gens, waits, twins, []
 
     def function(self, d):
         self.views = list({s.targets[0].id: s for s in ast.walk(d) if view(s)}.values())
@@ -168,7 +178,7 @@ class Convert(ast.NodeTransformer):
             f.value.id = "_GN"
             return ast.YieldFrom(x)
         elif libpy_call(x) in self.waits:
-            if f.attr in SLEEP:
+            if f.attr in self.twins:
                 f.attr += "_gen"
             return ast.YieldFrom(x)
         return x
@@ -220,11 +230,11 @@ def ordinary(defs, waits):
     return ast.parse("\n".join(f"_now_{n} = _c.tasks.alone(_c.{n})" for n in sorted(a.used))).body
 
 
-def convert(defs, waits, stack):
+def convert(defs, waits, twins, stack):
     """defs in place; (names of the generators, definitions to put before them)"""
-    waits = waits | SLEEP
+    waits = waits | twins
     gens = generators(defs, waits)
-    conv = Convert(gens, waits)
+    conv = Convert(gens, waits, twins)
     for d in defs:
         if d.name in gens:
             conv.function(d)

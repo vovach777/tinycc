@@ -23,6 +23,7 @@ program, and the C functions of this module, when the program is loaded).
 
 from __future__ import annotations
 
+import os
 import struct as _struct
 import sys
 import time as _time
@@ -537,6 +538,45 @@ def fgetc(f):
 getc = fgetc
 
 
+def _read_gen(f, n, line, read):
+    """read() of the FILE f when n bytes or a line are there; other tasks run meanwhile."""
+    src = _io.source(f)
+    if src is None or not _px._sleeps(src):
+        return read()
+    if f == 1:
+        _io.flush_out()
+    while not _io.has(f, n, line):
+        data = yield from tasks.blocking("input", os.read, src, 65536)
+        if not data:
+            return _io.at_end(f, read)
+        _io.feed(f, data)
+    return read()
+
+
+def fgetc_gen(f):
+    return (yield from _read_gen(f, 1, False, lambda: _io.fgetc(f)))
+
+
+def getchar_gen():
+    return (yield from _read_gen(1, 1, False, _io.getchar))
+
+
+getc_gen = fgetc_gen
+
+
+def fgets_gen(s, n, f):
+    return (yield from _read_gen(f, n - 1, True, lambda: _io.fgets(s, n, f)))
+
+
+def fread_gen(p, sz, n, f):
+    return (yield from _read_gen(f, sz * n, False, lambda: _io.fread(p, sz, n, f)))
+
+
+def system_gen(cmd):
+    _io.flush_out()
+    return (yield from tasks.blocking("the end of a process", _lc.system, cmd))
+
+
 @cfunc
 def ungetc(c, f):
     return _io.ungetc(c, f)
@@ -908,3 +948,7 @@ def __libpy_assert_fail(file, line, expr):
     sys.stderr.write(f"{_cstr(file).decode('utf-8', 'replace')}:{line}: assertion "
                      f"'{_cstr(expr).decode('utf-8', 'replace')}' failed\n")
     raise _Exit(134)
+
+
+for _n in "fgetc", "getchar", "fgets", "fread", "system":       # for calls through pointers
+    globals()[_n].gen = globals()[_n + "_gen"]

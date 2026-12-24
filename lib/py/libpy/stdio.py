@@ -12,6 +12,7 @@ Compiler adapter interface (passed to Stdio or format_*):
 """
 
 import math
+import io
 import os
 import struct
 import sys
@@ -684,6 +685,73 @@ class Stdio:
         """Fast path for fputs("literal", stream)."""
         self.write_stream(f, data)
         return 0
+
+    # --- reading while other tasks run (cabi.py: *_gen, libpy/tasks.py) -----------------------
+
+    def captured(self):
+        return self._capture
+
+    def stdin_fd(self):
+        """The descriptor to read for stdin; None: bytes are here already, or it has none."""
+        if self._files[1].pushback or self._in_pos < self._in_len or self._capture:
+            return None
+        if self._out:
+            self.flush_out()
+        try:
+            return self._stdin_stream.fileno()
+        except (AttributeError, OSError, ValueError):
+            return None
+
+    def source(self, f):
+        """The descriptor of the FILE f, if it is open for reading and has one."""
+        fo = self._files.get(f)
+        if fo is None:
+            return None
+        if fo.kind == "in":
+            try:
+                return self._stdin_stream.fileno()
+            except (AttributeError, OSError, ValueError):
+                return None
+        try:
+            return fo.fh.fileno() if fo.fh is not None and fo.fh.readable() else None
+        except (AttributeError, OSError, ValueError):
+            return None
+
+    def has(self, f, n, line):
+        """n bytes, or a line, can be read from f without the system."""
+        fo = self._files[f]
+        pb = fo.pushback
+        have = len(pb)
+        if have >= n or line and 10 in pb:
+            return True
+        if fo.kind != "in":
+            return False
+        have += self._in_len - self._in_pos
+        return have >= n or line and self._in_buf.find(b"\n", self._in_pos) >= 0
+
+    def feed(self, f, data):
+        """Bytes read from the descriptor of f go behind those it has."""
+        fo = self._files[f]
+        if fo.kind == "in":
+            self._in_buf = self._in_buf[self._in_pos:self._in_len] + data
+            self._in_pos, self._in_len = 0, len(self._in_buf)
+        else:
+            fo.pushback[:0] = data[::-1]
+
+    def at_end(self, f, read):
+        """read() of f when its descriptor has nothing more: it is not asked again."""
+        fo = self._files[f]
+        if fo.kind == "in":
+            stream, self._stdin_stream = self._stdin_stream, None
+            try:
+                return read()
+            finally:
+                self._stdin_stream = stream
+        fh, fo.fh = fo.fh, io.BytesIO()
+        try:
+            return read()
+        finally:
+            fo.fh = fh
 
     def _refill_stdin(self):
         if self._out:

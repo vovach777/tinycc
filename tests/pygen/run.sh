@@ -319,6 +319,20 @@ t.join()
 EOF
     cmp "$t/tk.txt" "$t/tk_ref.txt" && echo "PASS $n, not in the main thread"
 done
+# a task that waits for a pipe, stdin or a process does not hold the others
+feed() { sleep .3; echo one; sleep .3; printf 'two\nthree'; }
+$CC -w "$here/waits.c" -o "$t/tk_ref" -pthread
+feed | "$t/tk_ref" > "$t/tk_ref.txt"
+$LCC "$here/waits.c" "$t/libpy.a" -o "$t/tk.elf"
+$PYMAT "$t/tk.elf" -o "$t/tk.py"
+for seed in "" 1 2; do
+    feed | PYGEN_SEED=$seed PYTHONPATH="$LIBPY" python3 "$t/tk.py" > "$t/tk.txt"
+    cmp "$t/tk.txt" "$t/tk_ref.txt"
+done
+rc=0
+PYTHONPATH="$LIBPY" timeout 4 python3 "$t/tk.py" leave > "$t/tk.txt" || rc=$?
+[ $rc = 7 ] || { echo "FAIL waits: exit $rc with a helper waiting"; exit 1; }
+echo "PASS waits for the system"
 $CC -w "$here/lonely.c" -o "$t/tk_ref" -pthread
 "$t/tk_ref" > "$t/tk_ref.txt"
 $LCC "$here/lonely.c" "$t/libpy.a" -o "$t/tk.elf"

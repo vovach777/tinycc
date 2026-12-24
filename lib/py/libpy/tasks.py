@@ -11,6 +11,11 @@ Between two points nothing else runs, so everything here is written without lock
 A program that makes no tasks stays without generators; `alone` gives it these functions as
 ordinary ones, for the only task it has.
 
+A call of the system that may sleep for long, read() of a pipe, goes to a helper, an OS thread
+that does this one call and nothing else: no C code runs there and the program's memory is not
+touched.  A helper serves one call at a time and is used again; a new one is made when all are
+busy.  Where Python has no threads the call is made in place and everything waits.
+
 A mutex or a condition variable keeps in its first 8 bytes the number under which it is known
 here: memory cleared or used for something else is not taken for the old one.
 
@@ -55,6 +60,11 @@ _tss: dict = {}
 _ids = 0
 _rng = None
 _count = False                      # the quantum is a number of points
+_idle: list = []                    # helpers without work
+_busy = 0
+_done: _deque = _deque()            # (task, helper, result, exception)
+_bell = None                        # rung when something gets there
+_nested = 0                         # calls of `alone`: nobody to switch to
 
 
 def bind(mem, heap, lc, fn):
@@ -75,7 +85,7 @@ class ThreadExit(Exception):
 
 class Task:
     __slots__ = ("id", "name", "gen", "sp", "sl", "tp", "block", "errno", "waits", "wake", "timedout",
-                 "done", "result", "joiner", "detached", "tss", "ticket")
+                 "done", "result", "joiner", "detached", "tss", "ticket", "reply")
 
     def __init__(self, name, gen):
         global _ids
@@ -104,10 +114,12 @@ def alone(f):
     fast = getattr(f, "fast", None)
 
     def call(*args):
+        global _nested
         if fast and (r := fast(*args)) is not None:
             return r
         up, _g["_T"] = _g["_T"], False
         it = f(*args)
+        _nested += 1
         try:
             while True:
                 next(it)
@@ -119,6 +131,7 @@ def alone(f):
         except StopIteration as e:
             return e.value
         finally:
+            _nested -= 1
             _g["_T"] = _g["_T"] or up
     call.__name__ = f.__name__
     return call
@@ -142,6 +155,7 @@ class _Gens(dict):
     """address -> generator function, for calls through pointers."""
     def __missing__(self, p):
         f = _raw.get(p) or _FN[p]
+        f = getattr(f, "gen", f)                # read: read_gen
         self[p] = g = f if _is_gen(f) else _wrapped(f)
         return g
 
@@ -218,6 +232,8 @@ def _errno():
 
 def _next():
     while True:
+        if _done:
+            _collect()
         if _sleep:
             now = _time.time()
             for t in [t for t in _sleep if t.wake <= now]:
@@ -230,13 +246,82 @@ def _next():
                 del _ready[k]
                 return t
             return _ready.popleft()
-        if _sleep:
-            _time.sleep(max(0, min(t.wake for t in _sleep) - _time.time()))
-            continue
-        left = [t for t in _tasks.values() if not t.done]
-        if not left:
-            return None
-        trap("deadlock: " + "; ".join(f"{t.name} waits for {t.waits}" for t in left))
+        rest = max(0, min(t.wake for t in _sleep) - _time.time()) if _sleep else None
+        if _busy:
+            _bell.clear()
+            if not _done:
+                _bell.wait(rest)
+        elif rest is not None:
+            _time.sleep(rest)
+        else:
+            left = [t for t in _tasks.values() if not t.done]
+            if not left:
+                return None
+            trap("deadlock: " + "; ".join(f"{t.name} waits for {t.waits}" for t in left))
+
+
+# ---------------------------------------------------------------- helpers
+
+def _help(h):
+    while True:
+        h.go.acquire()
+        t, f, args = h.job
+        r = err = None
+        try:
+            r = f(*args)
+        except Exception as e:
+            err = e
+        h.job = f = args = None
+        _done.append((t, h, r, err))
+        _g["_T"] = True                         # the task goes on at the next point
+        _bell.set()
+
+
+class _Helper:
+    __slots__ = "go", "job"
+
+
+def _collect():
+    global _busy
+    while _done:
+        t, h, r, err = _done.popleft()
+        _busy -= 1
+        _idle.append(h)
+        t.reply = r, err
+        wake(t)
+
+
+def others():
+    """Whether there is a task to run while this one waits for the system."""
+    return not _nested and sum(not t.done for t in _tasks.values()) > 1
+
+
+def blocking(what, f, *args):
+    """f(*args), a call of the system, while the other tasks run."""
+    global _bell, _busy
+    if not others():
+        return f(*args)
+    if _idle:
+        h = _idle.pop()
+    else:
+        try:
+            import threading
+            h = _Helper()
+            h.go = threading.Lock()
+            h.go.acquire()
+            _bell = _bell or threading.Event()
+            threading.Thread(target=_help, args=(h,), daemon=True, name="libpy helper").start()
+        except (ImportError, RuntimeError):     # no threads here
+            return f(*args)
+    t = _cur
+    h.job = t, f, args
+    _busy += 1
+    h.go.release()
+    yield from pause(what)
+    (r, err), t.reply = t.reply, None
+    if err is not None:
+        raise err
+    return r
 
 
 def wake(t):
