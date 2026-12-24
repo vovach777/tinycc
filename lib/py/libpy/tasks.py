@@ -13,9 +13,9 @@ ordinary ones, for the only task it has.
 
 A call of the system that may sleep for long, read() of a pipe, goes to a helper, an OS thread
 that does this one call and nothing else: no C code runs there and the program's memory is not
-touched.  A helper serves one call at a time and is used again; a new one is made when all are
-busy: were there a limit, calls that wait for each other (a full pool reads pipes, who would
-write to them stands in line) would never end.  At most SPARE stay without work.  Where Python has no threads the call is made in place and everything waits.
+touched.  A helper serves one call at a time and is used again; there are at most HELPERS, made
+when needed, further calls stand in line.  So calls that wait for each other never end if HELPERS
+of them wait for one that stands in line.  Where Python has no threads the call is made in place and everything waits.
 
 A mutex or a condition variable keeps in its first 8 bytes the number under which it is known
 here: memory cleared or used for something else is not taken for the old one.
@@ -44,7 +44,7 @@ from .abi import cfunc, cgen
 QUANTUM = 0.01                      # seconds of CPU time
 POINTS = 2000                       # the same without a clock
 STACK = 16384
-SPARE = 4                           # helpers kept without work; at work there may be more
+HELPERS = 4                         # at most; made when needed, further calls stand in line
 NS = 1000000000
 
 _mem = _heap = _lc = _FN = None
@@ -63,7 +63,9 @@ _ids = 0
 _rng = None
 _count = False                      # the quantum is a number of points
 _idle: list = []                    # helpers without work
-_busy = 0
+_helpers = 0
+_line: _deque = _deque()            # (task, function, arguments) waiting for a helper
+_busy = 0                           # calls at work or in line
 _done: _deque = _deque()            # (task, helper, result, exception)
 _bell = None                        # rung when something gets there
 _nested = 0                         # calls of `alone`: nobody to switch to
@@ -267,8 +269,6 @@ def _next():
 def _help(h):
     while True:
         h.go.acquire()
-        if h.job is None:                       # one of too many
-            return
         t, f, args = h.job
         r = err = None
         try:
@@ -290,10 +290,11 @@ def _collect():
     while _done:
         t, h, r, err = _done.popleft()
         _busy -= 1
-        if len(_idle) < SPARE:
-            _idle.append(h)
-        else:
+        if _line:
+            h.job = _line.popleft()
             h.go.release()
+        else:
+            _idle.append(h)
         t.reply = r, err
         wake(t)
 
@@ -305,12 +306,11 @@ def others():
 
 def blocking(what, f, *args):
     """f(*args), a call of the system, while the other tasks run."""
-    global _bell, _busy
+    global _bell, _busy, _helpers
     if not others():
         return f(*args)
-    if _idle:
-        h = _idle.pop()
-    else:
+    t = _cur
+    if not _idle and _helpers < HELPERS:
         try:
             import threading
             h = _Helper()
@@ -318,12 +318,18 @@ def blocking(what, f, *args):
             h.go.acquire()
             _bell = _bell or threading.Event()
             threading.Thread(target=_help, args=(h,), daemon=True, name="libpy helper").start()
+            _helpers += 1
+            _idle.append(h)
         except (ImportError, RuntimeError):     # no threads here
-            return f(*args)
-    t = _cur
-    h.job = t, f, args
+            if not _helpers:
+                return f(*args)
+    if _idle:
+        h = _idle.pop()
+        h.job = t, f, args
+        h.go.release()
+    else:
+        _line.append((t, f, args))
     _busy += 1
-    h.go.release()
     yield from pause(what)
     (r, err), t.reply = t.reply, None
     if err is not None:
