@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """pycabi: the link stub of LibPy's C ABI for pygen (target py313-cpython-libpy).
 
-Reads LibPy's `libpy/cabi.py` and `libpy/posix.py` statically (AST) and writes `libpy.a`: one pygen ELF object
+Reads LibPy's `cabi.py`, `posix.py`, `tasks.py` and `atomics.py` statically (AST) and
+writes `libpy.a`: one pygen ELF object
 whose section `.pycabi` holds the name of each `@cfunc` (NUL-terminated) and a global
 STT_FUNC symbol at it: the address of a C function is its name in the linked image.  py-tcc links a program against it like against any C library; pymat sees
 a call to an address in `.pycabi` and calls the LibPy function of that name.
@@ -27,7 +28,7 @@ def cfunc_names(src):
 
     def is_cfunc(node):
         n = node.func if isinstance(node, ast.Call) else node
-        return isinstance(n, ast.Name) and n.id == "cfunc"
+        return isinstance(n, ast.Name) and n.id in ("cfunc", "cgen")
 
     for node in tree.body:
         if isinstance(node, ast.FunctionDef) and any(is_cfunc(d) for d in node.decorator_list):
@@ -103,7 +104,7 @@ def main(argv):
     ap.add_argument("-o", dest="out", required=True)
     o = ap.parse_args(argv)
     names = []
-    for m in "cabi.py", "posix.py":
+    for m in "cabi.py", "posix.py", "tasks.py", "atomics.py":
         with open(os.path.join(o.libpy, "libpy", m)) as fp:
             names += cfunc_names(fp.read())
     twice = {n for n in names if names.count(n) > 1}

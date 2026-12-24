@@ -25,6 +25,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import pyalign  # noqa: E402
 import pygoto  # noqa: E402
+import pytask  # noqa: E402
 import pyinline  # noqa: E402
 import pyopt  # noqa: E402
 from pyalign import Align  # noqa: E402
@@ -33,6 +34,7 @@ if sys.version_info < (3, 13):
     sys.exit("pymat: Python 3.13+ required (py313-cpython-libpy)")
 
 EM_PYGEN = 0x5059
+SHF_TLS = 0x400
 SHF_EXECINSTR = 0x4
 
 INT_TYPES = {
@@ -2325,6 +2327,14 @@ def materialize(elf_bytes, libpy_root=LIBPY, opts=None):
                                opts is not None and opts.inline)
     if any(ins.volatile for f in funcs for ins in f.body):
         defs = [Volatile().visit(d) for d in defs]
+    tasks = entry is not None and prog.need_cabi and pytask.uses_tasks(defs)
+    if tasks:
+        for s in elf["sections"]:
+            if s["flags"] & SHF_TLS and s["size"]:
+                raise PymatError("_Thread_local in a program with tasks: not supported yet")
+        with open(os.path.join(libpy_root, "libpy", "tasks.py")) as fp:
+            _, before = pytask.convert(defs, pytask.cgens(fp.read()), STACK_SIZE)
+        defs = before + defs
     mod = ast.Module(body=[], type_ignores=[])
     if prog.need_cabi or any(g.uses_memory for g in gens):
         # the memory image: allocated data sections at their addresses, a stack above
@@ -2371,13 +2381,17 @@ def materialize(elf_bytes, libpy_root=LIBPY, opts=None):
             items += [f"{a}: _c.{n}" for a, n in sorted(prog.cabi.items())]
         mod.body += ast.parse("_FN = {" + ", ".join(items) + "}").body
         if prog.need_cabi:
-            mod.body += ast.parse("_c.FN.update(_FN)\n_FN = _c.FN").body
+            mod.body += ast.parse("_GN = _c.tasks.functions(_FN)\n_FN = _c.FN" if tasks else
+                                  "_c.FN.update(_FN)\n_FN = _c.FN").body
     if entry is not None and prog.need_cabi:
+        main = entry.pyname
+        if tasks:
+            main = f"lambda *a: _c.tasks.run(globals(), {main}, a)"
         mod.body += ast.parse(
             "if __name__ == '__main__':\n"
             "    import sys\n"
             "    sys.setrecursionlimit(20000)\n"
-            f"    sys.exit(_c.start({entry.pyname}, {len(entry.params)}, sys.argv))\n").body
+            f"    sys.exit(_c.start({main}, {len(entry.params)}, sys.argv))\n").body
     elif entry is not None:
         mod.body += ast.parse(
             "if __name__ == '__main__':\n"

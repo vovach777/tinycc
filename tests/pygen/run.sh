@@ -291,6 +291,33 @@ done
 if grep -q never_used "$t/lk_lib.py"; then echo "FAIL link: an unused library member"; exit 1; fi
 echo "PASS link: objects, library, partial link"
 
+# <threads.h>: tasks preempted at the compiler's points, the same output with any seed
+$CC -w "$here/tasks.c" -o "$t/tk_ref" -pthread
+"$t/tk_ref" > "$t/tk_ref.txt" || test $? = 3
+$LCC "$here/tasks.c" "$t/libpy.a" -o "$t/tk.elf"
+for f in "" -finline-functions -O0; do
+    $PYMAT $f "$t/tk.elf" -o "$t/tk.py"
+    for seed in "" 1 2 3 4; do
+        PYGEN_SEED=$seed PYTHONPATH="$LIBPY" python3 "$t/tk.py" > "$t/tk.txt" || test $? = 3
+        cmp "$t/tk.txt" "$t/tk_ref.txt" || { echo "FAIL tasks $f seed $seed"; exit 1; }
+    done
+    echo "PASS tasks $f"
+done
+$LCC "$here/tasks_ub.c" "$t/libpy.a" -o "$t/tu.elf"
+$PYMAT "$t/tu.elf" -o "$t/tu.py"
+k=0
+for what in deadlock "already holds" "does not hold" "no mutex" "is held by" "was joined" \
+        "inside a call"; do
+    k=$((k + 1))
+    PYTHONPATH="$LIBPY" python3 "$t/tu.py" $k > "$t/tu.txt" 2>&1 || true
+    grep -q "^pygen: .*$what" "$t/tu.txt" || { echo "FAIL tasks: no trap $k"; exit 1; }
+done
+for seed in 5 6; do                         # a race, twice the same
+    for k in 1 2; do PYGEN_SEED=$seed PYTHONPATH="$LIBPY" python3 "$t/tu.py" 0 > "$t/tu_$k.txt"; done
+    cmp "$t/tu_1.txt" "$t/tu_2.txt"
+done
+echo "PASS tasks: traps, a race repeated by its seed"
+
 # stages 6, 7: tcc in Python against its native twin, byte by byte; the fixed point
 PYTCC="$PYTCC" sh "$here/selfhost.sh" "$t"
 

@@ -29,6 +29,8 @@ time_t mktime(struct tm *tm);
 char *asctime(const struct tm *tm);
 char *ctime(const time_t *t);
 size_t strftime(char *s, size_t max, const char *fmt, const struct tm *tm);
+#define TIME_UTC 1
+int timespec_get(struct timespec *ts, int base);
 int nanosleep(const struct timespec *req, struct timespec *rem);
 int clock_gettime(clockid_t clk, struct timespec *tp);
 #endif

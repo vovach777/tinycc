@@ -95,6 +95,11 @@ def cfunc(fn: Optional[Callable[..., Any]] = None, *, mode: str = "call",
     return _wrap(fn) if fn is not None else _wrap
 
 
+def cgen(fn: Callable[..., Any]) -> Any:
+    """A C function that may wait: a generator, called with `yield from` (libpy/tasks.py)."""
+    return cfunc(fn)
+
+
 # ---------- Static (AST) extraction of inline templates ----------
 
 def _decorator_name(dec: ast.expr) -> Optional[str]:

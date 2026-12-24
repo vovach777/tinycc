@@ -23,6 +23,7 @@ void api_time(void) {
     char *(*p_asctime)(const struct tm *) = asctime;
     char *(*p_ctime)(const time_t *) = ctime;
     size_t (*p_strftime)(char *restrict, size_t, const char *restrict, const struct tm *restrict) = strftime;
+    int (*p_timespec_get)(struct timespec *, int) = timespec_get; (void)p_timespec_get;
     int (*p_nanosleep)(const struct timespec *, struct timespec *) = nanosleep;
     int (*p_clock_gettime)(clockid_t, struct timespec *) = clock_gettime;
     (void)m0; (void)m1; (void)m2; (void)m3; (void)m4; (void)m5; (void)m6; (void)m7; (void)m8;

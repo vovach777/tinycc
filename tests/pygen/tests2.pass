@@ -115,3 +115,5 @@
 162_vt_unaligned
 163_packed_scalar_typedef_gcc
 164_escape_hex
+136_atomic_gcc_style
+151_atomic_header

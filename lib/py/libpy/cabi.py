@@ -1,5 +1,5 @@
 """C ABI of LibPy for pygen (target py313-cpython-libpy): the C library as @cfunc.
-ISO C is here, POSIX in `posix.py`.
+ISO C is here, <threads.h> in `tasks.py`, __atomic_* in `atomics.py`, POSIX in `posix.py`.
 
 The Python function name IS the C symbol.  Generated code calls these functions directly
 (`_c.printf(fmt, *args)`); `tools/pycabi.py` of the compiler reads this module statically
@@ -25,13 +25,18 @@ from __future__ import annotations
 
 import struct as _struct
 import sys
+import time as _time
 from decimal import Decimal as _Decimal
 from fractions import Fraction as _Fraction
 
+from . import atomics as _at
 from . import posix as _px
+from . import tasks
 from .abi import cfunc
+from .atomics import *          # noqa: F403
 from .posix import *            # noqa: F403: one module of C functions for a program
 from .process import get_runtime
+from .tasks import *            # noqa: F403
 
 FN: dict = {}
 
@@ -52,6 +57,8 @@ def memory(top: int):
         _rt = get_runtime(brk=top)
         _mem, _heap, _io, _lc = _rt.mem, _rt.heap, _rt.stdio, _rt.libc
         _px.bind(_mem, _heap, _io, _lc, FN)
+        tasks.bind(_mem, _heap, _lc, FN)
+        _at.bind(_mem)
         _mem.reserve(top)
     return _mem
 
@@ -253,6 +260,15 @@ def getenv(name):
 @cfunc
 def qsort(base, nmemb, size, cmp):
     _lc.qsort(base, nmemb, size, FN[cmp])
+
+
+@cfunc
+def timespec_get(ts, base):
+    if base != 1:                       # TIME_UTC
+        return 0
+    s, ns = divmod(_time.time_ns(), 1000000000)
+    _mem.write_bytes(ts, s.to_bytes(8, "little") + ns.to_bytes(8, "little"))
+    return base
 
 
 # ---------------------------------------------------------------- string
