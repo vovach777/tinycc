@@ -5,7 +5,8 @@
 
 - `libpy/memops.py`, `abi.py` — интринсики памяти; `tools/pymat.py` читает их AST и
   подставляет тела на место вызовов.
-- `libpy/cabi.py` — библиотека C (`@cfunc`), тонкий слой над модулями ниже; заглушку для
+- `libpy/cabi.py` — библиотека C (`@cfunc`), только ISO C, тонкий слой над модулями ниже;
+- `libpy/posix.py` — POSIX (`@cfunc`): дескрипторы, файлы, каталоги, процессы, часы; заглушку для
   линковки `libpy.a` делает `tools/pycabi.py`.
 - `libpy/stdio.py`, `libc.py`, `libm.py`, `alloc.py`, `process.py` — реализация.
 - `libpy/include/` — заголовки.

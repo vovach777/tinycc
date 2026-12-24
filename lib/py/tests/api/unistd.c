@@ -21,6 +21,16 @@ void api_unistd(void) {
     void (*p__exit)(int) = _exit;
     ssize_t (*p_readlink)(const char *, char *, size_t) = readlink;
     int (*p_execvp)(const char *, char *const[]) = execvp;
+    ssize_t (*p_pread)(int, void *, size_t, off_t) = pread; (void)p_pread;
+    ssize_t (*p_pwrite)(int, const void *, size_t, off_t) = pwrite; (void)p_pwrite;
+    int (*p_ftruncate)(int, off_t) = ftruncate; (void)p_ftruncate;
+    int (*p_fsync)(int) = fsync; (void)p_fsync;
+    int (*p_fdatasync)(int) = fdatasync; (void)p_fdatasync;
+    int (*p_fchown)(int, uid_t, gid_t) = fchown; (void)p_fchown;
+    int (*p_rmdir)(const char *) = rmdir; (void)p_rmdir;
+    int (*p_chdir)(const char *) = chdir; (void)p_chdir;
+    int (*p_symlink)(const char *, const char *) = symlink; (void)p_symlink;
+    long (*p_sysconf)(int) = sysconf; (void)p_sysconf;
     (void)p_write; (void)p_read; (void)p_usleep; (void)p_sleep;
     (void)p_getpid; (void)p_getppid; (void)p_getuid; (void)p_geteuid;
     (void)p_getgid; (void)p_isatty; (void)p_close; (void)p_lseek;

@@ -197,7 +197,7 @@ Python: cppinsights-подобная генерация (`tools/pyinsights.py`) 
    ELF; вызов через указатель — `_FN[p](…)`, реестр `{адрес: функция}` строит pymat.
    Гейт: `tests/pygen/call.c`, 10 функций на сетке против gcc. Структура через `...` —
    `arg.b<size>`: её байты (`mem.slice`) ложатся в слоты `va_start` с выравниванием 8.
-   Сделано (5b, 21.12): libc — `lib/py/libpy/cabi.py`, функции
+   Сделано (5b, 21.12): libc — `lib/py/libpy/cabi.py` (ISO C) и `posix.py` (POSIX, 24.12), функции
    `@cfunc`, имя функции Python = символ C. `tools/pycabi.py` читает его AST и пишет
    заглушку `libpy.a`: секция `.pycabi` хранит имена функций, адрес функции — её имя в
    образе (ELF сам себя описывает, `.symtab` не нужен). pymat: вызов по адресу в `.pycabi`

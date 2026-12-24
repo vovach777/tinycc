@@ -1,4 +1,5 @@
 """C ABI of LibPy for pygen (target py313-cpython-libpy): the C library as @cfunc.
+ISO C is here, POSIX in `posix.py`.
 
 The Python function name IS the C symbol.  Generated code calls these functions directly
 (`_c.printf(fmt, *args)`); `tools/pycabi.py` of the compiler reads this module statically
@@ -27,7 +28,9 @@ import sys
 from decimal import Decimal as _Decimal
 from fractions import Fraction as _Fraction
 
+from . import posix as _px
 from .abi import cfunc
+from .posix import *            # noqa: F403: one module of C functions for a program
 from .process import get_runtime
 
 FN: dict = {}
@@ -48,6 +51,7 @@ def memory(top: int):
     if _rt is None:
         _rt = get_runtime(brk=top)
         _mem, _heap, _io, _lc = _rt.mem, _rt.heap, _rt.stdio, _rt.libc
+        _px.bind(_mem, _heap, _io, _lc)
         _mem.reserve(top)
     return _mem
 
@@ -227,6 +231,17 @@ def _exact(p):
     ip, _, fp = mant.partition(".")
     x = _Fraction(int(ip + fp or "0", 16)) * _Fraction(2) ** (int(ex or 0) - 4 * len(fp))
     return -x if neg else x
+
+
+@cfunc
+def atof(p):
+    return strtod(p, 0)
+
+
+@cfunc
+def system(cmd):
+    _io.flush_out()
+    return _lc.system(cmd)
 
 
 @cfunc
@@ -540,6 +555,26 @@ def ferror(f):
 
 
 @cfunc
+def clearerr(f):
+    return _io.clearerr(f)
+
+
+@cfunc
+def setvbuf(f, buf, mode, size):
+    return _io.setvbuf(f, buf, mode, size)
+
+
+@cfunc
+def setbuf(f, buf):
+    return _io.setbuf(f, buf)
+
+
+@cfunc
+def sscanf(s, fmt, *va):
+    return _lc.sscanf(s, fmt, *va)
+
+
+@cfunc
 def remove(path):
     return _lc.remove(path)
 
@@ -661,57 +696,7 @@ def modf(x, ip):
     return frac
 
 
-# ---------------------------------------------------------------- unistd, fcntl, time
-
-@cfunc
-def open(path, flags, *va):
-    return _lc.open(path, flags, va[0] if va else 0)
-
-
-@cfunc
-def close(fd):
-    return _lc.close(fd)
-
-
-@cfunc
-def read(fd, buf, n):
-    return _lc.read(fd, buf, n)
-
-
-@cfunc
-def write(fd, buf, n):
-    return _lc.write(fd, buf, n)
-
-
-@cfunc
-def lseek(fd, off, whence):
-    return _lc.lseek(fd, off, whence)
-
-
-@cfunc
-def fdopen(fd, mode):
-    return _lc.fdopen(fd, mode)
-
-
-@cfunc
-def unlink(path):
-    return _lc.unlink(path)
-
-
-@cfunc
-def getcwd(buf, size):
-    return _lc.getcwd(buf, size)
-
-
-@cfunc
-def realpath(path, resolved):
-    return _lc.realpath(path, resolved)
-
-
-@cfunc
-def execvp(file, argv):
-    return _lc.execvp(file, argv)
-
+# ---------------------------------------------------------------- time.h
 
 @cfunc
 def time(tloc):
@@ -724,8 +709,57 @@ def localtime(timep):
 
 
 @cfunc
-def gettimeofday(tv, tz):
-    return _lc.gettimeofday(tv, tz)
+def gmtime(timep):
+    return _lc.gmtime(timep)
+
+
+@cfunc
+def mktime(tm):
+    return _lc.mktime(tm)
+
+
+@cfunc
+def asctime(tm):
+    return _lc.asctime(tm)
+
+
+@cfunc
+def ctime(timep):
+    return _lc.ctime(timep)
+
+
+@cfunc
+def strftime(s, n, fmt, tm):
+    return _lc.strftime(s, n, fmt, tm)
+
+
+@cfunc
+def difftime(a, b):
+    return _lc.difftime(a, b)
+
+
+@cfunc
+def clock():
+    return _lc.clock()
+
+
+# ---------------------------------------------------------------- signal.h
+
+_handlers: dict = {}
+
+
+@cfunc
+def signal(sig, handler):
+    """A handler runs between two operations of the Python program, not inside one."""
+    import signal as s
+    try:
+        s.signal(sig, (s.SIG_DFL, s.SIG_IGN)[handler] if handler < 2 else
+                 lambda n, frame: FN[handler](n))
+    except (OSError, ValueError):
+        _lc._set_errno(22)                      # EINVAL
+        return _M64                             # SIG_ERR
+    old, _handlers[sig] = _handlers.get(sig, 0), handler
+    return old
 
 
 # ---------------------------------------------------------------- setjmp / longjmp

@@ -22,5 +22,6 @@ char *strncpy(char *d, const char *s, size_t n);
 char *strncat(char *d, const char *s, size_t n);
 size_t strspn(const char *s, const char *accept);
 char *strtok(char *s, const char *delim);
+char *strtok_r(char *s, const char *delim, char **saveptr);
 char *strndup(const char *s, size_t n);
 #endif

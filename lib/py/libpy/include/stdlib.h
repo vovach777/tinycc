@@ -18,6 +18,8 @@ long long llabs(long long x);
 long atol(const char *s);
 long long atoll(const char *s);
 int atoi(const char *s);
+double atof(const char *s);
+int system(const char *cmd);
 long strtol(const char *s, char **endp, int base);
 long long strtoll(const char *s, char **endp, int base);
 double strtod(const char *s, char **endp);

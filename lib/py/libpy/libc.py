@@ -6,13 +6,11 @@ Like libpy/stdio.py. The user (libpy.process) gives an adapter:
   write_bytes(p, data) -> None  raw bytes to p
   alloc_static(n) -> int        a block that lives forever (static buffers of localtime etc.)
   malloc(n) -> int              heap block (strndup)
-  exit_noflush(code)            leave the program without flushing stdio (_exit)
 and its Stdio instance. Pointers are whatever the compiler uses (ints with p + k arithmetic).
 
 Where the result is visible from outside, the behaviour follows glibc on x86-64 (LP64):
-write() bypasses the stdio buffer, _exit() loses it, struct tm / timeval / timespec have the
-glibc layout, scanf has the glibc return values (EOF only on input failure before the first
-conversion).
+struct tm has the glibc layout, scanf has the glibc return values (EOF only on input failure
+before the first conversion).  POSIX is in libpy/posix.py.
 """
 
 import os
@@ -41,8 +39,6 @@ _FLT_RE = re.compile(
 import sys
 import time as _time
 
-from . import vfs
-
 CLOCKS_PER_SEC = 1000000
 
 # struct tm (glibc, LP64): 9 int, pad, long tm_gmtoff, const char *tm_zone -- 56 bytes
@@ -54,14 +50,13 @@ _WS = b" \t\n\v\f\r"
 
 class Libc:
     def __init__(self, stdio, read_cstr, read_bytes, write_bytes, alloc_static, malloc,
-                 exit_noflush, *, mlong=64, set_errno=None):
+                 *, mlong=64, set_errno=None):
         self.stdio = stdio
         self._rc = read_cstr
         self._rb = read_bytes
         self._wb = write_bytes
         self._alloc_static = alloc_static
         self._malloc = malloc
-        self._exit_noflush = exit_noflush
         self.mlong = 32 if mlong == 32 else 64
         self._set_errno = set_errno if set_errno is not None else (lambda e: None)
         self._tm_buf = 0
@@ -505,151 +500,12 @@ class Libc:
         self._wb(s, out + b"\0")
         return len(out)
 
-    def gettimeofday(self, tv, tz=0):
-        t = _time.time()
-        if tv:
-            sec = int(t)
-            self._wb(tv, struct.pack("<qq", sec, int((t - sec) * 1000000)))
-        return 0
-
-    def clock_gettime(self, clk, tp):
-        t = _time.monotonic() if int(clk) == 1 else _time.time()
-        sec = int(t)
-        self._wb(tp, struct.pack("<qq", sec, int((t - sec) * 1e9)))
-        return 0
-
-    # --- unistd.h and friends (POSIX) ---------------------------------------------------
-
-    def write(self, fd, buf, n):
-        n = int(n)
-        if n <= 0:
-            return 0
-        try:
-            return self.stdio.raw_write(int(fd), self._rb(buf, n))
-        except OSError as e:
-            return self._err(e)
-
-    def read(self, fd, buf, n):
-        n = int(n)
-        if n <= 0:
-            return 0
-        try:
-            data = self.stdio.raw_read(int(fd), n)
-        except OSError as e:
-            return self._err(e)
-        if data:
-            self._wb(buf, data)
-        return len(data)
-
-    def usleep(self, us):
-        _time.sleep(max(int(us), 0) / 1e6)
-        return 0
-
-    def sleep(self, s):
-        _time.sleep(max(int(s), 0))
-        return 0
-
-    def nanosleep(self, req, rem=0):
-        sec, nsec = struct.unpack("<qq", self._rb(req, 16))
-        _time.sleep(max(sec + nsec / 1e9, 0))
-        if rem:
-            self._wb(rem, b"\0" * 16)
-        return 0
-
-    def getpid(self):
-        return os.getpid()
-
-    def getppid(self):
-        return os.getppid()
-
-    def getuid(self):
-        return os.getuid() if hasattr(os, "getuid") else 0
-
-    def geteuid(self):
-        return os.geteuid() if hasattr(os, "geteuid") else 0
-
-    def getgid(self):
-        return os.getgid() if hasattr(os, "getgid") else 0
-
-    def isatty(self, fd):
-        try:
-            return 1 if os.isatty(int(fd)) else 0
-        except OSError:
-            return 0
-
-    def open(self, path, flags, mode=0o666):
-        try:
-            return self.stdio.raw_open(os.fsdecode(self._rc(path)), int(flags), int(mode))
-        except OSError as e:
-            return self._err(e)
-
-    def creat(self, path, mode):
-        return self.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
-
-    def close(self, fd):
-        try:
-            return self.stdio.raw_close(int(fd))
-        except OSError as e:
-            return self._err(e)
-
-    def lseek(self, fd, off, whence):
-        try:
-            fh = vfs.fd_stream(int(fd))
-            if fh is not None:
-                return fh.seek(int(off), int(whence))
-            return os.lseek(int(fd), int(off), int(whence))
-        except OSError as e:
-            return self._err(e)
-
-    def unlink(self, path):
-        try:
-            os.unlink(os.fsdecode(self._rc(path)))
-            return 0
-        except OSError as e:
-            return self._err(e)
-
-    def access(self, path, mode):
-        p = os.fsdecode(self._rc(path))
-        if vfs.owns(p):
-            return 0 if vfs.exists(p) and not int(mode) & os.W_OK else -1
-        return 0 if os.access(p, int(mode)) else -1
-
-    def _exit(self, code):
-        self._exit_noflush(int(code) & 0xFF)
+    # --- stdio.h, stdlib.h ----------------------------------------------------------------
 
     def system(self, cmd):
         if not cmd:
             return 1
         return os.system(os.fsdecode(self._rc(cmd)))
-
-    def getcwd(self, buf, size):
-        cwd = os.fsencode(os.getcwd()) + b"\0"
-        if not buf:
-            buf = self._malloc(max(len(cwd), int(size)))
-        elif len(cwd) > int(size):
-            self._set_errno(34)  # ERANGE
-            return 0
-        self._wb(buf, cwd)
-        return buf
-
-    def realpath(self, path, resolved):
-        name = os.fsdecode(self._rc(path))
-        try:
-            p = os.path.normpath(name) if vfs.owns(name) and vfs.exists(name) \
-                else os.path.realpath(name, strict=True)
-        except (OSError, TypeError):
-            try:
-                p = os.path.realpath(name)
-                if not os.path.exists(p):
-                    self._set_errno(2)
-                    return 0
-            except OSError as e:
-                return 0 if self._err(e) else 0
-        b = os.fsencode(p) + b"\0"
-        if not resolved:
-            resolved = self._malloc(max(len(b), 4096))
-        self._wb(resolved, b)
-        return resolved
 
     def remove(self, path):
         p = os.fsdecode(self._rc(path))
@@ -661,43 +517,6 @@ class Libc:
             return 0
         except OSError as e:
             return self._err(e)
-
-    def readlink(self, path, buf, bufsiz):
-        p = os.fsdecode(self._rc(path))
-        try:
-            tgt = os.fsencode(os.readlink(p))
-        except OSError as e:
-            return self._err(e)
-        n = min(len(tgt), max(0, int(bufsiz)))
-        if n > 0:
-            self._wb(buf, tgt[:n])
-        return n
-
-    def execvp(self, file, argv):
-        fn = os.fsdecode(self._rc(file))
-        args = []
-        ptr = int(argv)
-        if ptr:
-            while True:
-                ap = self._rint(ptr, 8, False)
-                if not ap:
-                    break
-                args.append(os.fsdecode(self._rc(ap)))
-                ptr += 8
-        if not args:
-            args = [fn]
-        try:
-            self.stdio.flush_out()
-        except Exception:
-            pass
-        try:
-            os.execvp(fn, args)
-        except OSError as e:
-            return self._err(e)
-        return -1
-
-    def fdopen(self, fd, mode):
-        return self.stdio.fdopen(fd, self._rc(mode).decode("latin1"))
 
     # --- string.h / strings.h extras -----------------------------------------------------
 
@@ -730,15 +549,6 @@ class Libc:
         tok, nxt = self._tok_step(start, delim)
         self._wint(saveptr, nxt, 8, False)
         return tok
-
-    def strcasecmp(self, a, b):
-        x, y = self._rc(a).lower(), self._rc(b).lower()
-        return (x > y) - (x < y)
-
-    def strncasecmp(self, a, b, n):
-        n = int(n)
-        x, y = self._rc(a)[:n].lower(), self._rc(b)[:n].lower()
-        return (x > y) - (x < y)
 
     def strndup(self, s, n):
         data = self._rc(s)[:int(n)]
@@ -933,27 +743,6 @@ class Libc:
         b = self._rb(p, int(n))
         i = b.find(bytes([c & 0xff]))
         return p + i if i >= 0 else 0
-
-    def signal(self, sig, handler):
-        return 0
-
-    def sigemptyset(self, s):
-        return 0
-
-    def sigaction(self, sig, act, old):
-        return 0
-
-    def sem_init(self, sem, pshared, value):
-        return 0
-
-    def sem_wait(self, sem):
-        return 0
-
-    def sem_post(self, sem):
-        return 0
-
-    def sem_destroy(self, sem):
-        return 0
 
     def memmove(self, d, s, n):
         n = int(n)

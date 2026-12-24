@@ -20,6 +20,7 @@ void api_string(void) {
     void *(*p_memchr)(const void *, int, size_t) = memchr;
     char *(*p_strpbrk)(const char *, const char *) = strpbrk;
     (void)np;
+    char *(*p_strtok_r)(char *restrict, const char *restrict, char **restrict) = strtok_r; (void)p_strtok_r;
     (void)p_strlen; (void)p_strcmp; (void)p_strncmp; (void)p_strchr;
     (void)p_strstr; (void)p_strcspn; (void)p_strdup; (void)p_memcpy;
     (void)p_memset; (void)p_strcpy; (void)p_strcat; (void)p_strrchr;

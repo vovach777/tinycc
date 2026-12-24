@@ -2,7 +2,8 @@
 
 Components:
 - `libpy.stdio`: C stdio (printf formatter, FILE* buffering, raw fd I/O)
-- `libpy.libc`: C libc pass-throughs (scanf, time.h, unistd/fcntl, strings)
+- `libpy.libc`: C libc pass-throughs (scanf, time.h, strings)
+- `libpy.posix`: POSIX (descriptors, files, directories, processes, clocks) as @cfunc
 - `libpy.libm`: C99/glibc x86-64 math library (+-0, +-inf, NaN, errno)
 - `libpy.alloc`: TLSF O(1) heap allocator with immediate coalescing
 - `libpy.process`: process-wide shared runtime singleton via sys.modules

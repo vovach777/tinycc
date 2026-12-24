@@ -5,5 +5,6 @@ void api_sys_time(void) {
     time_t *p_sec = &tv.tv_sec;
     suseconds_t *p_usec = &tv.tv_usec;
     int (*p_gettimeofday)(struct timeval *restrict, void *restrict) = gettimeofday;
+    int (*p_utimes)(const char *, const struct timeval [2]) = utimes; (void)p_utimes;
     (void)p_sec; (void)p_usec; (void)p_gettimeofday;
 }

@@ -5,7 +5,7 @@ in the same Python process, `get_runtime()` returns the single shared
 `ProcessRuntime` registered in `sys.modules["libpy._process"]`:
 - one shared flat memory + TLSF heap,
 - one shared Stdio (stdout/stderr buffers + FILE* table),
-- one shared Libc (time/unistd/scanf/strtok),
+- one shared Libc (time/scanf/strtok), under POSIX (libpy.posix) too,
 - one shared Libm (glibc x86-64 math + errno).
 """
 
@@ -338,7 +338,6 @@ class ProcessRuntime:
             self.mem.write_bytes,
             self.heap.malloc,
             self.heap.malloc,
-            os._exit,
             set_errno=self.set_errno,
         )
         self.libm = Libm(

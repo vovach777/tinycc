@@ -47,6 +47,16 @@ def exists(path):
     return posixpath.normpath(path) in _files or isdir(path)
 
 
+def size(path):
+    """Of a file; None for a directory."""
+    p = posixpath.normpath(path)
+    if p in _files:
+        return len(_files[p])
+    if isdir(p):
+        return None
+    raise _error(errno.ENOENT, path)
+
+
 def open_fd(path, flags):
     fh = stream(path, flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND))
     fd = _FD0

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """pycabi: the link stub of LibPy's C ABI for pygen (target py313-cpython-libpy).
 
-Reads LibPy's `libpy/cabi.py` statically (AST) and writes `libpy.a`: one pygen ELF object
+Reads LibPy's `libpy/cabi.py` and `libpy/posix.py` statically (AST) and writes `libpy.a`: one pygen ELF object
 whose section `.pycabi` holds the name of each `@cfunc` (NUL-terminated) and a global
 STT_FUNC symbol at it: the address of a C function is its name in the linked image.  py-tcc links a program against it like against any C library; pymat sees
 a call to an address in `.pycabi` and calls the LibPy function of that name.
@@ -102,8 +102,13 @@ def main(argv):
                     help="LibPy root (default: lib/py of this tree)")
     ap.add_argument("-o", dest="out", required=True)
     o = ap.parse_args(argv)
-    path = os.path.join(o.libpy, "libpy", "cabi.py")
-    names = cfunc_names(open(path).read())
+    names = []
+    for m in "cabi.py", "posix.py":
+        with open(os.path.join(o.libpy, "libpy", m)) as fp:
+            names += cfunc_names(fp.read())
+    twice = {n for n in names if names.count(n) > 1}
+    if twice:
+        sys.exit(f"pycabi: defined twice: {', '.join(sorted(twice))}")
     obj = elf_object(names)
     data = ar_archive("cabi.o", obj, names) if o.out.endswith(".a") else obj
     with open(o.out, "wb") as fp:

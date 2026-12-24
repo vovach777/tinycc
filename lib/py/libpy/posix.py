@@ -1,0 +1,567 @@
+"""POSIX of LibPy: descriptors, files, directories, processes, clocks.
+
+Functions of the C ABI like those of `cabi.py` (ISO C lives there), found by tools/pycabi.py
+the same way.  Each is Python's own `os` over the program's memory: OSError becomes -1 and
+errno, a function the host does not have is ENOSYS.  Structures have the layout of
+include/ (offsets: lib/py/tests/api).  What the memory of a program cannot give is an error, never a
+pretended success: mmap is ENODEV, the C memory is not mapped by the kernel.
+"""
+
+from __future__ import annotations
+
+import errno as _errno
+import functools as _functools
+import os as _os
+import signal as _signal
+import stat as _stat
+import struct as _struct
+import subprocess as _subprocess
+import time as _time
+
+from . import vfs as _vfs
+from .abi import cfunc
+
+try:
+    import fcntl as _fcntl
+except ImportError:                 # not a POSIX host
+    _fcntl = None
+try:
+    import resource as _resource
+except ImportError:
+    _resource = None
+
+_mem = _heap = _io = _lc = None
+_FAILED = (1 << 64) - 1             # MAP_FAILED
+
+
+def bind(mem, heap, io, lc):
+    """The process runtime (cabi.memory)."""
+    global _mem, _heap, _io, _lc
+    _mem, _heap, _io, _lc = mem, heap, io, lc
+
+
+def _path(p):
+    return _os.fsdecode(_mem.read_cstr(p))
+
+
+def _fail(code):
+    return OSError(code, _os.strerror(code))
+
+
+def _posix(f=None, *, error=-1):
+    """An OSError as `error` and errno; None as 0."""
+    if f is None:
+        return _functools.partial(_posix, error=error)
+
+    @_functools.wraps(f)
+    def g(*args):
+        try:
+            r = f(*args)
+            return 0 if r is None else r
+        except AttributeError as e:
+            if e.obj not in (_os, _fcntl, _resource):
+                raise
+            _lc._set_errno(_errno.ENOSYS)
+        except OSError as e:
+            _lc._set_errno(e.errno or _errno.EIO)
+        return error
+    return g
+
+
+# ---------------------------------------------------------------- descriptors
+
+@cfunc
+@_posix
+def open(path, flags, *va):
+    return _io.raw_open(_path(path), flags, va[0] if va else 0)
+
+
+@cfunc
+@_posix
+def creat(path, mode):
+    return _io.raw_open(_path(path), _os.O_WRONLY | _os.O_CREAT | _os.O_TRUNC, mode)
+
+
+@cfunc
+@_posix
+def close(fd):
+    return _io.raw_close(fd)
+
+
+@cfunc
+@_posix
+def read(fd, buf, n):
+    data = _io.raw_read(fd, n) if n else b""
+    _mem.write_bytes(buf, data)
+    return len(data)
+
+
+@cfunc
+@_posix
+def write(fd, buf, n):
+    return _io.raw_write(fd, _mem.read_bytes(buf, n)) if n else 0
+
+
+@cfunc
+@_posix
+def pread(fd, buf, n, off):
+    fh = _vfs.fd_stream(fd)
+    data = _os.pread(fd, n, off) if fh is None else fh.getvalue()[off:off + n]
+    _mem.write_bytes(buf, data)
+    return len(data)
+
+
+@cfunc
+@_posix
+def pwrite(fd, buf, n, off):
+    return _os.pwrite(fd, _mem.read_bytes(buf, n), off)
+
+
+@cfunc
+@_posix
+def lseek(fd, off, whence):
+    fh = _vfs.fd_stream(fd)
+    return _os.lseek(fd, off, whence) if fh is None else fh.seek(off, whence)
+
+
+@cfunc
+@_posix
+def ftruncate(fd, n):
+    _os.ftruncate(fd, n)
+
+
+@cfunc
+@_posix
+def fsync(fd):
+    _os.fsync(fd)
+
+
+@cfunc
+@_posix
+def fdatasync(fd):
+    _os.fdatasync(fd)
+
+
+@cfunc
+@_posix
+def fcntl(fd, cmd, *va):
+    if cmd in (5, 6, 7):            # F_GETLK, F_SETLK, F_SETLKW: struct flock
+        r = _fcntl.fcntl(fd, cmd, _mem.read_bytes(va[0], 32))
+        if cmd == 5:
+            _mem.write_bytes(va[0], r)
+        return 0
+    return _fcntl.fcntl(fd, cmd, va[0] if va else 0)
+
+
+@cfunc
+@_posix
+def ioctl(fd, request, *va):
+    if request != 0x5413:           # TIOCGWINSZ
+        raise _fail(_errno.ENOTTY)
+    s = _os.get_terminal_size(fd)
+    _mem.write_bytes(va[0], _struct.pack("<HHHH", s.lines, s.columns, 0, 0))
+
+
+@cfunc
+@_posix(error=0)
+def isatty(fd):
+    if not _os.isatty(fd):
+        _os.fstat(fd)                           # EBADF
+        raise _fail(_errno.ENOTTY)
+    return 1
+
+
+@cfunc
+def mmap(addr, n, prot, flags, fd, off):
+    _lc._set_errno(_errno.ENODEV)
+    return _FAILED
+
+
+@cfunc
+def munmap(addr, n):
+    _lc._set_errno(_errno.EINVAL)
+    return -1
+
+
+# ---------------------------------------------------------------- FILE * over them
+
+@cfunc
+def fdopen(fd, mode):
+    return _io.fdopen(fd, _mem.read_cstr(mode).decode("latin1"))
+
+
+@cfunc
+def setlinebuf(f):
+    return _io.setlinebuf(f)
+
+
+_procs: dict = {}
+
+
+@cfunc
+@_posix(error=0)
+def popen(cmd, mode):
+    out = _mem.read_cstr(mode)[:1] == b"w"
+    _io.flush_out()
+    p = _subprocess.Popen(_path(cmd), shell=True,
+                          **{"stdin" if out else "stdout": _subprocess.PIPE})
+    pipe = p.stdin if out else p.stdout
+    fd = _os.dup(pipe.fileno())
+    pipe.close()
+    f = _io.fdopen(fd, "w" if out else "r")
+    _procs[f] = p
+    return f
+
+
+@cfunc
+def pclose(f):
+    p = _procs.pop(f, None)
+    if p is None:
+        _lc._set_errno(_errno.ECHILD)
+        return -1
+    _io.fclose(f)
+    rc = p.wait()
+    return rc << 8 if rc >= 0 else -rc          # as wait() reports it
+
+
+# ---------------------------------------------------------------- files by name
+
+def _put_stat(p, s):
+    _mem.write_bytes(p, _struct.pack(
+        "<QQIxxxxQIIQqqqqqq", s.st_dev, s.st_ino, s.st_mode, s.st_nlink, s.st_uid, s.st_gid,
+        getattr(s, "st_rdev", 0), s.st_size, getattr(s, "st_blksize", 4096),
+        getattr(s, "st_blocks", s.st_size + 511 >> 9), int(s.st_atime), int(s.st_mtime),
+        int(s.st_ctime)))
+
+
+def _packed(size):
+    """The status of a file of the .pyz (None: a directory)."""
+    mode = _stat.S_IFDIR | 0o555 if size is None else _stat.S_IFREG | 0o444
+    return _os.stat_result((mode, 0, 0, 1, 0, 0, size or 0, 0, 0, 0))
+
+
+@cfunc
+@_posix
+def stat(path, buf):
+    p = _path(path)
+    _put_stat(buf, _packed(_vfs.size(p)) if _vfs.owns(p) else _os.stat(p))
+
+
+@cfunc
+@_posix
+def lstat(path, buf):
+    p = _path(path)
+    _put_stat(buf, _packed(_vfs.size(p)) if _vfs.owns(p) else _os.lstat(p))
+
+
+@cfunc
+@_posix
+def fstat(fd, buf):
+    fh = _vfs.fd_stream(fd)
+    _put_stat(buf, _os.fstat(fd) if fh is None else _packed(len(fh.getvalue())))
+
+
+@cfunc
+@_posix
+def access(path, mode):
+    p = _path(path)
+    if _vfs.owns(p):
+        _vfs.size(p)
+        if mode & _os.W_OK:
+            raise _fail(_errno.EROFS)
+    elif not _os.access(p, mode):
+        _os.stat(p)                             # says why, if the file is not there
+        raise _fail(_errno.EACCES)
+
+
+@cfunc
+@_posix
+def chmod(path, mode):
+    _os.chmod(_path(path), mode)
+
+
+@cfunc
+@_posix
+def fchmod(fd, mode):
+    _os.fchmod(fd, mode)
+
+
+@cfunc
+@_posix
+def fchown(fd, uid, gid):
+    _os.fchown(fd, uid, gid)
+
+
+@cfunc
+@_posix
+def utime(path, times):
+    t = _struct.unpack("<2q", _mem.read_bytes(times, 16)) if times else None
+    _os.utime(_path(path), t)
+
+
+@cfunc
+@_posix
+def utimes(path, tv):
+    ns = None
+    if tv:
+        a, b, c, d = _struct.unpack("<4q", _mem.read_bytes(tv, 32))
+        ns = a * 10**9 + b * 1000, c * 10**9 + d * 1000
+    _os.utime(_path(path), ns=ns) if ns else _os.utime(_path(path))
+
+
+@cfunc
+@_posix
+def mkdir(path, mode):
+    _os.mkdir(_path(path), mode)
+
+
+@cfunc
+@_posix
+def rmdir(path):
+    _os.rmdir(_path(path))
+
+
+@cfunc
+@_posix
+def unlink(path):
+    _os.unlink(_path(path))
+
+
+@cfunc
+@_posix
+def symlink(target, path):
+    _os.symlink(_path(target), _path(path))
+
+
+@cfunc
+@_posix
+def readlink(path, buf, n):
+    b = _os.fsencode(_os.readlink(_path(path)))[:n]
+    _mem.write_bytes(buf, b)
+    return len(b)
+
+
+@cfunc
+@_posix(error=0)
+def realpath(path, resolved):
+    p = _path(path)
+    if _vfs.owns(p) and _vfs.exists(p):
+        p = _os.path.normpath(p)
+    else:
+        p = _os.path.realpath(p, strict=True)
+    b = _os.fsencode(p) + b"\0"
+    if not resolved:
+        resolved = _heap.malloc(max(len(b), 4096))
+    _mem.write_bytes(resolved, b)
+    return resolved
+
+
+@cfunc
+@_posix
+def chdir(path):
+    _os.chdir(_path(path))
+
+
+@cfunc
+@_posix(error=0)
+def getcwd(buf, size):
+    b = _os.fsencode(_os.getcwd()) + b"\0"
+    if not buf:
+        buf = _heap.malloc(max(len(b), size))
+    elif len(b) > size:
+        raise _fail(_errno.ERANGE)
+    _mem.write_bytes(buf, b)
+    return buf
+
+
+_dirs: dict = {}                                # DIR * -> what is left; it is its own dirent
+
+
+@cfunc
+@_posix(error=0)
+def opendir(path):
+    p = _path(path)
+    entries = [(".", _os.stat(p).st_ino, 4), ("..", _os.stat(_os.path.join(p, "..")).st_ino, 4)]
+    with _os.scandir(p) as it:
+        entries += [(e.name, e.inode(), 10 if e.is_symlink() else 4 if e.is_dir() else
+                     8 if e.is_file() else 0) for e in it]
+    d = _heap.malloc(280)
+    _dirs[d] = iter(entries)
+    return d
+
+
+@cfunc
+def readdir(d):
+    e = next(_dirs[d], None)
+    if e is None:
+        return 0
+    name, ino, kind = e
+    _mem.write_bytes(d, _struct.pack("<QqHB", ino, 0, 280, kind) + _os.fsencode(name)[:255] + b"\0")
+    return d
+
+
+@cfunc
+def closedir(d):
+    del _dirs[d]
+    _heap.free(d)
+    return 0
+
+
+# ---------------------------------------------------------------- process
+
+@cfunc
+def _exit(status):
+    _os._exit(status & 0xFF)
+
+
+@cfunc
+def getpid():
+    return _os.getpid()
+
+
+@cfunc
+def getppid():
+    return _os.getppid()
+
+
+@cfunc
+def getuid():
+    return _os.getuid() if hasattr(_os, "getuid") else 0
+
+
+@cfunc
+def geteuid():
+    return _os.geteuid() if hasattr(_os, "geteuid") else 0
+
+
+@cfunc
+def getgid():
+    return _os.getgid() if hasattr(_os, "getgid") else 0
+
+
+_passwd = 0
+
+
+@cfunc
+def getpwuid(uid):
+    """struct passwd in one static block, the strings after it."""
+    global _passwd
+    try:
+        import pwd
+        e = pwd.getpwuid(uid)
+    except (ImportError, KeyError):
+        return 0
+    strings = [_os.fsencode(s) + b"\0" for s in
+               (e.pw_name, e.pw_passwd, e.pw_gecos, e.pw_dir, e.pw_shell)]
+    if _passwd:
+        _heap.free(_passwd)
+    p = _passwd = _heap.malloc(48 + sum(map(len, strings)))
+    at, ptrs = p + 48, []
+    for s in strings:
+        ptrs.append(at)
+        at += len(s)
+    _mem.write_bytes(p, _struct.pack("<QQIIQQQ", *ptrs[:2], e.pw_uid, e.pw_gid, *ptrs[2:])
+                     + b"".join(strings))
+    return p
+
+
+@cfunc
+@_posix
+def execvp(file, argv):
+    args = []
+    while argv and (a := int.from_bytes(_mem.read_bytes(argv, 8), "little")):
+        args.append(_path(a))
+        argv += 8
+    _io.flush_out()
+    _os.execvp(_path(file), args or [_path(file)])
+
+
+@cfunc
+def sysconf(name):
+    if name == 30:                              # _SC_PAGESIZE
+        return 4096
+    _lc._set_errno(_errno.EINVAL)
+    return -1
+
+
+@cfunc
+@_posix
+def getrusage(who, buf):
+    r = _resource.getrusage(who)
+    _mem.write_bytes(buf, _struct.pack(
+        "<18q", int(r.ru_utime), int(r.ru_utime % 1 * 10**6), int(r.ru_stime),
+        int(r.ru_stime % 1 * 10**6), *map(int, r[2:16])))
+
+
+# ---------------------------------------------------------------- clocks
+
+@cfunc
+def gettimeofday(tv, tz):
+    if tv:
+        t = _time.time_ns() // 1000
+        _mem.write_bytes(tv, _struct.pack("<qq", *divmod(t, 10**6)))
+    return 0
+
+
+@cfunc
+@_posix
+def clock_gettime(clk, tp):
+    if clk not in (0, 1):
+        raise _fail(_errno.EINVAL)
+    t = _time.monotonic_ns() if clk else _time.time_ns()
+    _mem.write_bytes(tp, _struct.pack("<qq", *divmod(t, 10**9)))
+
+
+@cfunc
+@_posix
+def nanosleep(req, rem):
+    sec, nsec = _struct.unpack("<qq", _mem.read_bytes(req, 16))
+    if sec < 0 or not 0 <= nsec < 10**9:
+        raise _fail(_errno.EINVAL)
+    _time.sleep(sec + nsec / 1e9)
+    if rem:
+        _mem.write_bytes(rem, bytes(16))
+
+
+@cfunc
+def sleep(s):
+    _time.sleep(s)
+    return 0
+
+
+@cfunc
+def usleep(us):
+    _time.sleep(us / 1e6)
+    return 0
+
+
+@cfunc
+def localtime_r(timep, res):
+    return _lc.localtime_r(timep, res)
+
+
+@cfunc
+def gmtime_r(timep, res):
+    return _lc.gmtime_r(timep, res)
+
+
+# ---------------------------------------------------------------- strings
+
+@cfunc
+def strcasecmp(a, b):
+    x, y = _mem.read_cstr(a).lower(), _mem.read_cstr(b).lower()
+    return (x > y) - (x < y)
+
+
+@cfunc
+def strncasecmp(a, b, n):
+    x, y = _mem.read_cstr(a)[:n].lower(), _mem.read_cstr(b)[:n].lower()
+    return (x > y) - (x < y)
+
+
+@cfunc
+def strtok_r(s, delim, saveptr):
+    return _lc.strtok_r(s, delim, saveptr)
+
+
+__all__ = [_n for _n, _f in list(globals().items()) if hasattr(_f, "__cfunc__")]

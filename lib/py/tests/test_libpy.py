@@ -282,6 +282,8 @@ def test_libc_extras():
     process.reset_runtime()
     rt = process.get_runtime()
     lc = rt.libc
+    from libpy import posix as px
+    px.bind(rt.mem, rt.heap, rt.stdio, rt.libc)
     # memmove overlapping forward & backward
     p = rt.heap.malloc(32)
     rt.mem.write_bytes(p, b"abcdefgh\x00")
@@ -314,22 +316,22 @@ def test_libc_extras():
         _lp = rt.heap.malloc(len(_lnk) + 1)
         _bp = rt.heap.malloc(256)
         rt.mem.write_bytes(_lp, _lnk.encode("latin1") + b"\x00")
-        _n = lc.readlink(_lp, _bp, 256)
+        _n = px.readlink(_lp, _bp, 256)
         assert _n == len(_tgt) and rt.mem.read_bytes(_bp, _n) == _tgt.encode("latin1")
-        _n2 = lc.readlink(_lp, _bp, 4)
+        _n2 = px.readlink(_lp, _bp, 4)
         assert _n2 == 4 and rt.mem.read_bytes(_bp, 4) == _tgt[:4].encode("latin1")
         _missing = _os.path.join(_td, "no_such_link")
         _mp = rt.heap.malloc(len(_missing) + 1)
         rt.mem.write_bytes(_mp, _missing.encode("latin1") + b"\x00")
         _errp = lc.errno_location()
-        assert lc.readlink(_mp, _bp, 256) == -1
+        assert px.readlink(_mp, _bp, 256) == -1
         assert rt.errno == _errno.ENOENT and _struct.unpack('<i', rt.mem.read_bytes(_errp, 4))[0] == _errno.ENOENT
         # execvp error path (ENOENT, returns -1 and sets errno)
         _ep = rt.heap.malloc(64)
         _av = rt.heap.malloc(16)
         rt.mem.write_bytes(_ep, b"/nonexistent_libpy_execvp_bin\x00")
         rt.mem.write_bytes(_av, _struct.pack('<QQ', _ep, 0))
-        assert lc.execvp(_ep, _av) == -1
+        assert px.execvp(_ep, _av) == -1
         assert _struct.unpack('<i', rt.mem.read_bytes(lc.errno_location(), 4))[0] == _errno.ENOENT
         rt.heap.free(_lp); rt.heap.free(_bp); rt.heap.free(_mp); rt.heap.free(_ep); rt.heap.free(_av)
     rt.heap.free(p); rt.heap.free(s); rt.heap.free(acc)
@@ -545,8 +547,10 @@ int main(void) {
         del os.environ["LIBPY_TEST_ENV_17"]
 
         # realpath
+        from libpy import posix as px
+        px.bind(rt.mem, rt.heap, rt.stdio, rt.libc)
         rp_buf = rt.heap.malloc(4096)
-        rp_ret = lc.realpath(cstr(td.encode("utf-8")), rp_buf)
+        rp_ret = px.realpath(cstr(td.encode("utf-8")), rp_buf)
         assert rp_ret == rp_buf
         assert mem.read_cstr(rp_ret).decode("utf-8") == os.path.realpath(td)
 
@@ -691,6 +695,41 @@ def test_glibc_cross_include():
             "redefinition of \u2018struct timeval\u2019",
             "redefinition of \u2018struct timezone\u2019",
             "conflicting types for \u2018gettimeofday\u2019",
+            "conflicting types for \u2018utimes\u2019",
+        ],
+        # The same for the structures of posix.py: libpy's ABI, offsets checked by tests/api.
+        "dirent.h": [
+            "redefinition of \u2018struct dirent\u2019",
+            "conflicting types for \u2018DIR\u2019",
+            "conflicting types for \u2018opendir\u2019",
+            "conflicting types for \u2018readdir\u2019",
+            "conflicting types for \u2018closedir\u2019",
+        ],
+        "fcntl.h": [
+            "redefinition of \u2018struct flock\u2019",
+        ],
+        "pwd.h": [
+            "redefinition of \u2018struct passwd\u2019",
+            "conflicting types for \u2018getpwuid\u2019",
+        ],
+        "sys/ioctl.h": [
+            "redefinition of \u2018struct winsize\u2019",
+        ],
+        "sys/resource.h": [
+            "redefinition of \u2018struct timeval\u2019",
+            "redefinition of \u2018struct rusage\u2019",
+            "conflicting types for \u2018getrusage\u2019",
+        ],
+        "sys/stat.h": [
+            "redefinition of \u2018struct stat\u2019",
+            "conflicting types for \u2018stat\u2019",
+            "conflicting types for \u2018lstat\u2019",
+            "conflicting types for \u2018fstat\u2019",
+            "before \u2018.\u2019 token",     # glibc: st_atime is a macro
+        ],
+        "utime.h": [
+            "redefinition of \u2018struct utimbuf\u2019",
+            "conflicting types for \u2018utime\u2019",
         ],
         # C11 7.27.1 / POSIX: struct tm and struct timespec layouts are owned by libpy's
         # Python ABI; redefining them in the same TU as glibc cascades to functions taking them.
