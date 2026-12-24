@@ -2846,8 +2846,10 @@ static int layout_sections(TCCState *s1, int *sec_order, struct dyn_inf *d)
         }
         if (f & SHF_TLS) {
             ph2 = update_phdr(&d->phdr[d->tls], PT_TLS, s, addr, file_offset);
+#ifndef TCC_TARGET_PY /* there the image itself is the first thread's block */
             if (s->sh_type == SHT_NOBITS)
                 addr -= s->sh_size;
+#endif
             /* for xxx-link.c:relocate() */
             s1->tls_start = ph2->p_vaddr;
             s1->tls_end = s1->tls_start + ph2->p_memsz + (-ph2->p_memsz & (ph2->p_align - 1));
