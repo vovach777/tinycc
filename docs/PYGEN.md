@@ -405,7 +405,7 @@ pymat читает `volatile` на месте отдельным операто�
 `gen_goto_fuzz.py` (случайные переходы, часть функций с `setjmp`), оба против gcc, с
 `-finline-functions` и без.
 
-### Задачи `<threads.h>` и `<pthread.h>`, `tools/pytask.py` (опыт, ветка `pygen-tasks`, 24.12)
+### Задачи `<threads.h>` и `<pthread.h>`, `tools/pytask.py` (24.12)
 
 Вытеснение без потоков ОС. Программа, где есть `thrd_create` или `pthread_create`, после
 оптимизатора проходит через `pytask`; остальные программы не меняются ни на байт. Программа,
