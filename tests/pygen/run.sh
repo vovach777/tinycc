@@ -291,6 +291,13 @@ done
 if grep -q never_used "$t/lk_lib.py"; then echo "FAIL link: an unused library member"; exit 1; fi
 echo "PASS link: objects, library, partial link"
 
+$CC -w "$here/tls.c" -o "$t/tls_ref"
+$LCC "$here/tls.c" "$t/libpy.a" -o "$t/tls.elf"
+$PYMAT "$t/tls.elf" -o "$t/tls.py"
+"$t/tls_ref" > "$t/tls_ref.txt"
+PYTHONPATH="$LIBPY" python3 "$t/tls.py" > "$t/tls.txt"
+cmp "$t/tls.txt" "$t/tls_ref.txt" && echo "PASS thread-local objects"
+
 # stages 6, 7: tcc in Python against its native twin, byte by byte; the fixed point
 PYTCC="$PYTCC" sh "$here/selfhost.sh" "$t"
 
