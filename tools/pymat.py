@@ -24,6 +24,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import pyalign  # noqa: E402
+import pygoto  # noqa: E402
 import pyinline  # noqa: E402
 import pyopt  # noqa: E402
 from pyalign import Align  # noqa: E402
@@ -955,11 +956,14 @@ class FuncGen(Align):
     def short_circuit(self, n, cond, ctx):
         """Fold the condition blocks that tcc chains for && and || behind the
         branch of block n into one test: (test, yes-block, no-block)."""
+        return self.fold_condition(n, cond, ctx)[:3]
+
+    def fold_condition(self, n, cond, ctx):
+        """The same, and the blocks that went into the test."""
         val, nz = cond
         taken, fall = self.blocks[n].succ
         yes, no = (taken, fall) if nz else (fall, taken)
-        test, yes, no, _ = self.fold(val.node, yes, no, frozenset({n}), ctx, {})
-        return test, yes, no
+        return self.fold(val.node, yes, no, frozenset({n}), ctx, {})
 
     def fold(self, test, yes, no, chain, ctx, memo, goal=None):
         """goal (is_and, block) is what an outer test needs from this one: stop as soon as
@@ -1076,47 +1080,26 @@ class FuncGen(Align):
                    for i in range(b.start, b.end))
 
     def emit_state_machine(self):
-        """The heavy path for functions with goto: every block is a state of
-        one loop, dispatched by a balanced binary tree of comparisons."""
+        """The heavy path for functions with goto and setjmp: pygoto lays the blocks out,
+        with a state of `while True:` only for those that need one."""
         self.loops = {}
-        reach, work = set(), [0]
-        while work:
-            k = work.pop()
-            if k is None or k in reach:
-                continue
-            reach.add(k)
-            work += self.blocks[k].succ
-        states = sorted(reach)
-        index = {k: i for i, k in enumerate(states)}
-        self.sj_index = index
-        go = lambda k: [ast.Assign([name("_st", True)], const(index[k])), ast.Continue()]
-        bodies = []
-        for k in states:
-            code, cond = self.block_code(k)
-            blk = self.blocks[k]
-            if blk.term == "ret":
-                pass
-            elif blk.term == "br":
-                val, nz = cond
-                taken, fall = blk.succ
-                yes, no = (taken, fall) if nz else (fall, taken)
-                code.append(ast.If(val.node, go(yes), go(no)))
-            elif blk.succ and blk.succ[0] is not None:
-                code += go(blk.succ[0])
-            else:
-                code.append(ast.Return(None))
-            bodies.append(code)
+        self.layout = pygoto.Goto(self)
+        body = self.f.body
+        resume = {self.block_of[i + 1] for i in self.sj_sites if i + 1 < len(body)}
+        code, machine, number = self.layout.run(resume)
+        if not machine:
+            return code
+        if self.sj_sites:
+            return self.setjmp_frame(code, number)
+        return [ast.Assign([name("_st", True)], const(number[0])),
+                ast.While(const(True), code, [])]
 
-        def tree(lo, hi):
-            if hi - lo == 1:
-                return bodies[lo]
-            mid = (lo + hi) // 2
-            return [ast.If(ast.Compare(name("_st"), [ast.Lt()], [const(mid)]),
-                           tree(lo, mid), tree(mid, hi))]
-        if not self.sj_sites:
-            return [ast.Assign([name("_st", True)], const(0)),
-                    ast.While(const(True), tree(0, len(bodies)), [])]
-        return self.setjmp_frame(tree(0, len(bodies)), index)
+    def goto_ctx(self, reach, single):
+        """The region for folding conditions; the entry and the blocks a longjmp comes back
+        to stay blocks."""
+        ctx = Ctx(0, lambda t: t in reach)
+        ctx.special = dict.fromkeys(set(single) | {0})
+        return ctx
 
     # ------------------------------------------------------------ setjmp / longjmp
 
@@ -1131,19 +1114,21 @@ class FuncGen(Align):
         h = ast.parse(
             "_sja = _c.sj_enter()\n"
             "try:\n"
-            "    _st = 0\n"
+            "    _st = %d\n"
             "    while True:\n"
             "        try:\n"
             "            pass\n"
             "        except _c.LongJmp as _lj:\n"
             "            _st, _sp, _sjv = _c.sj_catch(_lj, _sja)\n"
             "finally:\n"
-            "    _c.sj_leave(_sja)\n").body
+            "    _c.sj_leave(_sja)\n" % index[0]).body
         inner = h[1].body[1].body[0]
         inner.body = disp
         regs = {}
         for i in sorted(self.sj_sites):
-            regs.setdefault(self.f.body[i].args[0], []).append(index[self.block_of[i + 1]])
+            k = index.get(self.block_of[i + 1])
+            if k is not None:                           # a setjmp nobody comes to
+                regs.setdefault(self.f.body[i].args[0], []).append(k)
         handler = inner.handlers[0].body
         if self.sj_vla:
             # the arrays alive at the setjmp are still alive, or it is UB (7.13.2.1p2)
@@ -1156,7 +1141,6 @@ class FuncGen(Align):
                 handler.append(ast.If(ast.Compare(name("_st"), [ast.In()],
                                                   [ast.Tuple([const(x) for x in sts], ast.Load())]),
                                       [ast.Assign([name(f"_{r}", True)], name("_sjv"))], []))
-        self.sj_index = index
         self.prog.need_cabi = True
         return h
 
@@ -1164,7 +1148,7 @@ class FuncGen(Align):
         """setjmp(env) itself: save (activation, resume state, stack pointer) in env; 0."""
         env = self.call_args.pop(0)
         self.call_args = {}
-        st = self.sj_index[self.block_of[i + 1]]
+        st = self.layout.resume(self.block_of[i + 1])
         self.flush_reads("mem")
         if self.sj_vla:
             self.stmts.append(ast.Assign([name("_env", True)], env))
@@ -1174,7 +1158,7 @@ class FuncGen(Align):
                                     "    _hs = _vla_back(_hs, _hs[1])\n"
                                     "_vsj[_env] = _hs").body
         self.stmts.append(ast.Expr(ast.Call(ast.Attribute(name("_c"), "sj_save", ast.Load()),
-                                            [env, name("_sja"), const(st), name("_sp")], [])))
+                                            [env, name("_sja"), st, name("_sp")], [])))
         r = ins.args[0]
         self.stmts.append(ast.Assign([name(f"_{r}", True)], const(0)))
         self.var_norm[f"_{r}"] = "i32"

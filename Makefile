@@ -154,7 +154,7 @@ cross-py: py-tcc$(EXESUF) ; # runtime is LibPy, no libtcc1
 # py-tcc in Python in one file: compiler, pymat, LibPy, headers, libpy.a (tools/pack_pyz.py)
 PYZ_DEF = -DTCC_TARGET_PY -DCONFIG_TCCDIR="\"/__pyz__\"" -DCONFIG_TCC_STATIC
 PYZ_DEF += -DCONFIG_TCC_SEMLOCK=0 -DCONFIG_TCC_BACKTRACE=0
-tcc.pyz: py-tcc$(EXESUF) tools/pack_pyz.py tools/pymat.py tools/pyalign.py tools/pyopt.py tools/pyinline.py tools/pycabi.py \
+tcc.pyz: py-tcc$(EXESUF) tools/pack_pyz.py tools/pymat.py tools/pygoto.py tools/pyalign.py tools/pyopt.py tools/pyinline.py tools/pycabi.py \
 		$(wildcard $(TOPSRC)/lib/py/libpy/*.py) $(wildcard $(TOPSRC)/lib/py/libpy/include/*.h)
 	python3 $(TOPSRC)/tools/pycabi.py -o py-libpy.a
 	./py-tcc$(EXESUF) -nostdlib -nostdinc -I$(TOPSRC)/lib/py/libpy/include -I$(TOPSRC)/include \

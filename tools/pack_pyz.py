@@ -207,7 +207,7 @@ def main(argv):
     pkg = os.path.join(o.libpy, "libpy")
     files |= {f"libpy/{n}": os.path.join(pkg, n) for n in os.listdir(pkg) if n.endswith(".py")}
     if o.compiler:
-        files |= {n: os.path.join(HERE, n) for n in ("pymat.py", "pyalign.py", "pyopt.py", "pyinline.py")}
+        files |= {n: os.path.join(HERE, n) for n in ("pymat.py", "pygoto.py", "pyalign.py", "pyopt.py", "pyinline.py")}
     files |= {f"vfs/{k}": v for k, v in add_files(o.add).items()}
     data = {"__main__.py": MAIN.encode()}
     for name, path in files.items():

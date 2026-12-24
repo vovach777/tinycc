@@ -44,8 +44,7 @@ $PYTCC -nostdlib "$t/alu2.c" -o "$t/alu2.elf"
 $PYMOD "$t/alu2.elf" -o "$t/alu2.py"
 python3 "$here/alu2_check.py" "$t"
 
-# stage 3: control flow (if/loops/switch/&&/||/?:/break/continue, goto via the
-# state machine) — every function over a value grid against gcc -fwrapv
+# stage 3: control flow (if/loops/switch/&&/||/?:/break/continue, goto) — every function over a value grid against gcc -fwrapv
 python3 "$here/gen_grid_ref.py" ctl "$t/ctl_ref.c"
 $CC -w -O0 -fwrapv -I"$here" "$t/ctl_ref.c" -o "$t/ctl_ref"
 "$t/ctl_ref" > "$t/ctl_ref.txt"
@@ -69,6 +68,21 @@ for f in "" -finline-functions; do
     $PYMAT $f "$t/fuzz_w.elf" -o "$t/fuzz_w.py"
     PYTHONPATH="$LIBPY" python3 "$t/fuzz_w.py" > "$t/fuzz_w.txt"
     cmp "$t/fuzz_w.txt" "$t/fuzz_ref.txt" && echo "PASS fuzz, whole program $f"
+done
+
+# goto (pygoto): the shapes by hand, then random jumps, with setjmp now and then
+cp "$here/goto.c" "$t/goto_0.c"
+for seed in 1 2 3; do python3 "$here/gen_goto_fuzz.py" $seed 60 "$t/goto_$seed.c"; done
+for k in 0 1 2 3; do
+    $CC -w -O0 -fwrapv "$t/goto_$k.c" -o "$t/goto_ref"
+    "$t/goto_ref" > "$t/goto_ref.txt"
+    $PYTCC -w -nostdlib -nostdinc -I"$LIBPY/libpy/include" -I"$top/include" "$t/goto_$k.c" \
+        "$t/libpy.a" -o "$t/goto.elf"
+    for f in "" -finline-functions; do
+        $PYMAT $f "$t/goto.elf" -o "$t/goto.py"
+        PYTHONPATH="$LIBPY" python3 "$t/goto.py" > "$t/goto.txt"
+        cmp "$t/goto.txt" "$t/goto_ref.txt" && echo "PASS goto $k $f"
+    done
 done
 
 # stage 4: memory (frame objects, arrays, structs, unions, bitfields, packed,
