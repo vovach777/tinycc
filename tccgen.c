@@ -9252,6 +9252,32 @@ static void decl_initializer_one(init_params *p, CType *type, unsigned long c,
     }
 }
 
+/* A string in parentheses, `char s[4] = ("abc")`: gcc and clang take it for the literal, and
+   macros (CPython's static strings) count on it.  Without this the array is given the address
+   of an anonymous string: an error at best, zeros inside of a struct.  Only the whole of an
+   initializer qualifies, `("abc")[1]` is an expression. */
+static void strip_paren_string(void)
+{
+    TokenString *all = tok_str_alloc(), *in = tok_str_alloc();
+    int open = 0, close = 0, strings = 0;
+
+    while (tok == '(')
+        tok_str_add_tok(all), next(), open++;
+    while (tok == TOK_STR || tok == TOK_LSTR)
+        tok_str_add_tok(all), tok_str_add_tok(in), next(), strings++;
+    while (strings && close < open && tok == ')')
+        tok_str_add_tok(all), next(), close++;
+    if (strings && close == open && (tok == ',' || tok == ';' || tok == '}')) {
+        tok_str_free(all);
+        all = in;
+    } else
+        tok_str_free(in);
+    tok_str_add_tok(all);
+    tok_str_add(all, 0);
+    begin_macro(all, 1);
+    next();
+}
+
 /* 't' contains the type and storage info. 'c' is the offset of the
    object in section 'sec'. If 'sec' is NULL, it means stack based
    allocation. 'flags & DIF_FIRST' is true if array '{' must be read (multi
@@ -9268,6 +9294,8 @@ static void decl_initializer(init_params *p, CType *type, unsigned long c, int f
     if (debug_modes && !(flags & DIF_SIZE_ONLY) && !p->sec)
         tcc_debug_line(tcc_state), tcc_tcov_check_line (tcc_state, 1);
 
+    if (!(flags & DIF_HAVE_ELEM) && tok == '(')
+        strip_paren_string();
     if (!(flags & DIF_HAVE_ELEM) && tok != '{' &&
 	/* In case of strings we have special handling for arrays, so
 	   don't consume them as initializer value (which would commit them
@@ -9293,6 +9321,8 @@ static void decl_initializer(init_params *p, CType *type, unsigned long c, int f
         if (((flags & DIF_FIRST) && tok != TOK_LSTR && tok != TOK_STR) ||
             tok == '{') {
             skip('{');
+            if (tok == '(')
+                strip_paren_string();       /* { ("abc") } */
             no_oblock = 0;
         }
 
@@ -9493,8 +9523,11 @@ static void decl_initializer_alloc(CType *type, AttributeDef *ad, int r,
                 next();
             }
             tok_str_add(init_str, TOK_EOF);
-        } else
+        } else {
+            if (tok == '(')
+                strip_paren_string();   /* here, not while init_str is being replayed */
             skip_or_save_block(&init_str);
+        }
         unget_tok(0);
 
         /* compute size */

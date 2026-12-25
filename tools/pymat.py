@@ -2321,6 +2321,51 @@ class Volatile(ast.NodeTransformer):
         return x.args[0] if isinstance(x.func, ast.Name) and x.func.id == "_volatile" else x
 
 
+DEEP = 40           # levels of indentation; Python's tokenizer takes no more than 100
+
+
+def levels(body):
+    """How deep body is nested; `elif` costs nothing."""
+    top, stack = 0, [(body, 1)]
+    while stack:
+        stmts, d = stack.pop()
+        top = max(top, d)
+        for s in stmts:
+            for name in ("body", "orelse", "finalbody"):
+                inner = getattr(s, name, None)
+                if isinstance(inner, list) and inner:
+                    chain = name == "orelse" and len(inner) == 1 and isinstance(s, ast.If) \
+                        and isinstance(inner[0], ast.If)
+                    stack.append((inner, d if chain else d + 1))
+            for h in getattr(s, "handlers", ()):
+                stack.append((h.body, d + 1))
+    return top
+
+
+def unnest(body):
+    """`if (bad) return 0;` a hundred times over is a hundred nested `else` once every way out
+    has met in the one `return _r0`: the last `if` of a function takes a copy of what is after
+    it (a few plain statements) and returns, its deeper branch goes on without indentation."""
+    out = []
+    while True:
+        k = len(body)
+        while k and not isinstance(body[k - 1], (ast.If, ast.While, ast.For, ast.Try, ast.With)):
+            k -= 1
+        rest = body[k:]
+        if not k or not isinstance(body[k - 1], ast.If) \
+                or len(rest) > 4 or not rest or not isinstance(rest[-1], ast.Return):
+            return out + body
+        s, test, short, far = body[k - 1], body[k - 1].test, body[k - 1].body, body[k - 1].orelse
+        if not far or levels(short) > levels(far):
+            test, short, far = pyopt.negate(test), far, short
+        if not short or not isinstance(short[-1], (ast.Return, ast.Raise)):
+            short = short + copy.deepcopy(rest)
+        if levels(short) > DEEP:
+            short = unnest(short)
+        out += body[:k - 1] + [ast.copy_location(ast.If(test, short, []), s)]
+        body = far if isinstance(far[-1], (ast.Return, ast.Raise)) else far + rest
+
+
 def materialize(elf_bytes, libpy_root=LIBPY, opts=None):
     elf, funcs, gens, defs, prog, lp, helpers = analyze(elf_bytes, libpy_root, opts)
     if any(f.name == "main" and f.params for f in funcs):
@@ -2342,6 +2387,9 @@ def materialize(elf_bytes, libpy_root=LIBPY, opts=None):
                                opts is not None and opts.inline)
     if any(ins.volatile for f in funcs for ins in f.body):
         defs = [Volatile().visit(d) for d in defs]
+    for d in defs:
+        if isinstance(d, ast.FunctionDef) and levels(d.body) > DEEP:
+            d.body = unnest(d.body)
     tasks = entry is not None and prog.tasks
     if prog.need_cabi:
         waits = pytask.cgens(lp.source("tasks.py")) | pytask.cgens(lp.source("posix.py"))

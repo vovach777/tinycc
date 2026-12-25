@@ -385,6 +385,20 @@ $PYMAT "$t/tls.elf" -o "$t/tls.py"
 PYTHONPATH="$LIBPY" python3 "$t/tls.py" > "$t/tls.txt"
 cmp "$t/tls.txt" "$t/tls_ref.txt" && echo "PASS thread-local objects"
 
+# strings in parentheses as initializers; a long ladder of early returns against Python's
+# 100 levels of indentation (both from CPython)
+for n in paren_str ladder; do
+    $CC -w -O0 "$here/$n.c" -o "$t/${n}_ref"
+    "$t/${n}_ref" > "$t/${n}_ref.txt"
+    $LCC "$here/$n.c" "$t/libpy.a" -o "$t/$n.elf"
+    for f in "" -finline-functions; do
+        $PYMAT $f "$t/$n.elf" -o "$t/$n.py"
+        PYTHONPATH="$LIBPY" python3 "$t/$n.py" > "$t/$n.txt"
+        cmp "$t/$n.txt" "$t/${n}_ref.txt"
+    done
+    echo "PASS $n"
+done
+
 # stages 6, 7: tcc in Python against its native twin, byte by byte; the fixed point
 PYTCC="$PYTCC" sh "$here/selfhost.sh" "$t"
 
