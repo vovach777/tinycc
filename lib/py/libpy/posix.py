@@ -1305,10 +1305,9 @@ def _sem_wait(p, until, what):
     if _mem.u32[k]:
         _mem.u32[k] -= 1
         return 0
-    q.append(me := _tk.current())
-    if (yield from _tk.pause(f"the semaphore at {p:#x}", until)):
+    q.append(_tk.current())
+    if (yield from _tk.pause(f"the semaphore at {p:#x}", until, q)):
         return 0                        # sem_post gave it to this task
-    q.remove(me)
     _lc._set_errno(_ETIMEDOUT)
     return -1
 

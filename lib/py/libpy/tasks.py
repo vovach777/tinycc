@@ -88,14 +88,14 @@ class ThreadExit(Exception):
 
 class Task:
     __slots__ = ("id", "name", "gen", "sp", "sl", "tp", "block", "errno", "waits", "wake", "timedout",
-                 "done", "result", "joiner", "detached", "tss", "ticket")
+                 "done", "result", "joiner", "detached", "tss", "ticket", "line")
 
     def __init__(self, name, gen):
         global _ids
         _ids += 1
         self.id, self.name, self.gen = _ids, name, gen
         self.tp = self.block = self.errno = self.result = 0
-        self.waits = self.wake = self.joiner = None
+        self.waits = self.wake = self.joiner = self.line = None
         self.timedout = self.done = self.detached = False
         self.tss = {}
 
@@ -144,8 +144,7 @@ def _wait_alone():
     t = _cur
     if t.wake is not None:
         _time.sleep(max(0, t.wake - _time.time()))
-        t.timedout = True
-        wake(t)
+        expire(t)
     elif t not in _ready:                       # not thrd_yield
         trap(f"deadlock: {t.name} waits for {t.waits}")
     _ready.clear()
@@ -276,8 +275,7 @@ def _next(now):
     """The task to run; None: all wait, or there are none."""
     if _sleep:
         for t in [t for t in _sleep if t.wake <= now]:
-            t.timedout = True
-            wake(t)
+            expire(t)
     if _polled:
         for t, p in list(_polled.items()):
             if p.poll() is not None:
@@ -387,10 +385,20 @@ def wake(t):
         _g["_T"] = True                         # it was down while there was nobody to switch to
 
 
-def pause(what, until=None):
-    """The current task stops here until wake(it); False when `until` came first."""
+def expire(t):
+    """Its time is up.  It leaves the line now, not when it runs again: who comes in between
+    with a signal would wake it a second time, and that would end some later wait."""
+    t.timedout = True
+    if t.line is not None:
+        t.line.remove(t)
+    wake(t)
+
+
+def pause(what, until=None, line=None):
+    """The current task stops here until wake(it); False when `until` came first.  line: the
+    queue it stands in."""
     t = _cur
-    t.waits, t.timedout = what, False
+    t.waits, t.timedout, t.line = what, False, line
     if until is not None:
         t.wake = until
         _sleep.append(t)
@@ -635,9 +643,7 @@ def lock(x, what, until=None):
             _tickets += 1
             _cur.ticket = _tickets
             x.queue.append(_cur)
-        if not (yield from pause(f"the mutex at {x.at:#x} held by {x.owner.name}", until)):
-            if _cur in x.queue:
-                x.queue.remove(_cur)
+        if not (yield from pause(f"the mutex at {x.at:#x} held by {x.owner.name}", until, x.queue)):
             return False
         if x.owner is _cur:
             return True
@@ -764,9 +770,7 @@ def wait(c, m, t, what):
     if not unlock(held, what):
         trap(f"{what}: {_cur.name} does not hold the mutex at {m:#x}")
     x.queue.append(_cur)
-    ok = yield from pause(f"the condition variable at {c:#x}", until)
-    if not ok and _cur in x.queue:
-        x.queue.remove(_cur)
+    ok = yield from pause(f"the condition variable at {c:#x}", until, x.queue)
     yield from lock(held, what)
     return ok
 

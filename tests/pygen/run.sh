@@ -293,7 +293,7 @@ echo "PASS link: objects, library, partial link"
 
 # <threads.h>, <pthread.h>: tasks preempted at the compiler's points, the same output with
 # any seed; locks without tasks make no generators
-for n in tasks pthreads; do
+for n in tasks pthreads timeouts; do
     $CC -w "$here/$n.c" -o "$t/tk_ref" -pthread
     "$t/tk_ref" > "$t/tk_ref.txt" || test $? = 3
     $LCC "$here/$n.c" "$t/libpy.a" -o "$t/tk.elf"
