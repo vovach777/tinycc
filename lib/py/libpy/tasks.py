@@ -375,6 +375,57 @@ def ended(p):
     return p.wait()
 
 
+def child(pid):
+    """Until the child pid may have ended; 0: any of them, there is nothing to wait on."""
+    try:
+        fd = _os.pidfd_open(pid) if pid > 0 else None
+    except (AttributeError, OSError):
+        fd = None
+    if fd is None:
+        yield from sleep(0.01)
+        return
+    try:
+        yield from ready(fd, "the end of a process")
+    finally:
+        _os.close(fd)
+
+
+_gone: list = []
+
+
+def forked():
+    """In the child of a fork there is one task, the one that called it.  What the others hold
+    stays held, their generators are not run any more."""
+    global _ticking
+    _ticking = False                            # a timer does not come along
+    if _loop is None:
+        return
+    _gone.extend(t for t in _tasks.values() if t is not _cur)
+    _tasks.clear()
+    _tasks[_cur.id] = _cur
+    for waiting in _ready, _sleep, _fds, _polled:
+        waiting.clear()
+    _g["_T"] = False
+    # the epoll set is shared with the parent: the child needs its own, and nothing in it but
+    # the loop's own socket; what else ran in the loop has stayed there too
+    old = _loop._selector
+    keys = [k for k in old.get_map().values() if k.fileobj is _loop._ssock]
+    _loop._selector = type(old)()
+    for k in keys:
+        _loop._selector.register(k.fileobj, k.events, k.data)
+    old.close()
+    _loop._ready.clear()
+    _loop._scheduled.clear()
+
+
+def exec_clock(on):
+    """Stop the clock of the quantum for an exec, or start it again; whether it ran."""
+    was = _ticking
+    if was != on:
+        _tick(on)
+    return was
+
+
 def wake(t):
     t.waits = None
     if t.wake is not None:

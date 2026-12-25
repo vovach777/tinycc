@@ -148,6 +148,8 @@ def fdatasync(fd):
 @cfunc
 @_posix
 def fcntl(fd, cmd, *va):
+    if fd < 0:
+        raise _fail(_errno.EBADF)               # a ValueError of Python
     if cmd in (5, 6, 7):            # F_GETLK, F_SETLK, F_SETLKW: struct flock
         r = _fcntl.fcntl(fd, cmd, _mem.read_bytes(va[0], 32))
         if cmd == 5:
@@ -163,6 +165,40 @@ def ioctl(fd, request, *va):
         raise _fail(_errno.ENOTTY)
     s = _os.get_terminal_size(fd)
     _mem.write_bytes(va[0], _struct.pack("<HHHH", s.lines, s.columns, 0, 0))
+
+
+@cfunc
+@_posix
+def pipe(fds):
+    r, w = _os.pipe()
+    _os.set_inheritable(r, True)                # as C does it; Python would not
+    _os.set_inheritable(w, True)
+    _mem.write_bytes(fds, _struct.pack("<ii", r, w))
+
+
+@cfunc
+@_posix
+def dup(fd):
+    if fd < 0:
+        raise _fail(_errno.EBADF)
+    new = _os.dup(fd)
+    _os.set_inheritable(new, True)
+    return new
+
+
+@cfunc
+@_posix
+def dup2(fd, new):
+    if fd < 0 or new < 0:
+        raise _fail(_errno.EBADF)
+    if fd == new:
+        _os.fstat(fd)
+    else:
+        _os.fstat(fd)                           # `new` stays as it was if fd is not open
+        _tk.closing(new)
+        _vfs.close_fd(new)
+        _os.dup2(fd, new)
+    return new
 
 
 @cfunc
@@ -514,13 +550,62 @@ def getpwuid(uid):
 
 @cfunc
 @_posix
+def fork():
+    """The child has its own copy of everything, also of what stdio has not written yet."""
+    pid = _os.fork()
+    if not pid:
+        _tk.forked()
+    return pid
+
+
+def _strings(p):
+    out = []
+    while p and (a := int.from_bytes(_mem.read_bytes(p, 8), "little")):
+        out.append(_mem.read_cstr(a))
+        p += 8
+    return out
+
+
+def _exec(call, file, argv, *env):
+    """What stdio holds is lost, as in C: after a fork the parent has it too."""
+    ticking = _tk.exec_clock(False)             # a timer outlives exec
+    try:
+        call(_path(file), _strings(argv) or [_path(file)], *env)
+    finally:
+        _tk.exec_clock(ticking)
+
+
+@cfunc
+@_posix
+def execv(path, argv):
+    _exec(_os.execv, path, argv)
+
+
+@cfunc
+@_posix
 def execvp(file, argv):
-    args = []
-    while argv and (a := int.from_bytes(_mem.read_bytes(argv, 8), "little")):
-        args.append(_path(a))
-        argv += 8
-    _io.flush_out()
-    _os.execvp(_path(file), args or [_path(file)])
+    _exec(_os.execvp, file, argv)
+
+
+@cfunc
+@_posix
+def execve(path, argv, envp):
+    env = dict(e.split(b"=", 1) for e in _strings(envp) if b"=" in e[1:])
+    _exec(_os.execve, path, argv, env)
+
+
+@cfunc
+@_posix
+def waitpid(pid, status, options):
+    pid, st = _os.waitpid(pid, options)
+    if status and pid:
+        _mem.write_bytes(status, _struct.pack("<i", st))
+    return pid
+
+
+@cfunc
+def wait(status):
+    return waitpid(-1, status, 0)
 
 
 @cfunc
@@ -812,7 +897,21 @@ def pclose_gen(f):
     return pclose(f)
 
 
+def waitpid_gen(pid, status, options):
+    while not options & 1 and _tk.can_wait() and _tk.others():
+        r = waitpid(pid, status, options | 1)   # WNOHANG
+        if r:
+            return r
+        yield from _tk.child(pid if not options else 0)
+    return waitpid(pid, status, options)
+
+
+def wait_gen(status):
+    return (yield from waitpid_gen(-1, status, 0))
+
+
 read.gen, write.gen, pclose.gen = read_gen, write_gen, pclose_gen
+waitpid.gen, wait.gen = waitpid_gen, wait_gen
 
 
 def sleep_gen(s):

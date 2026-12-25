@@ -31,6 +31,12 @@ void api_unistd(void) {
     int (*p_chdir)(const char *) = chdir; (void)p_chdir;
     int (*p_symlink)(const char *, const char *) = symlink; (void)p_symlink;
     long (*p_sysconf)(int) = sysconf; (void)p_sysconf;
+    int (*p_pipe)(int [2]) = pipe; (void)p_pipe;
+    int (*p_dup)(int) = dup; (void)p_dup;
+    int (*p_dup2)(int, int) = dup2; (void)p_dup2;
+    pid_t (*p_fork)(void) = fork; (void)p_fork;
+    int (*p_execv)(const char *, char *const[]) = execv; (void)p_execv;
+    int (*p_execve)(const char *, char *const[], char *const[]) = execve; (void)p_execve;
     (void)p_write; (void)p_read; (void)p_usleep; (void)p_sleep;
     (void)p_getpid; (void)p_getppid; (void)p_getuid; (void)p_geteuid;
     (void)p_getgid; (void)p_isatty; (void)p_close; (void)p_lseek;

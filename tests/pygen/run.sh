@@ -385,6 +385,19 @@ $PYMAT "$t/tls.elf" -o "$t/tls.py"
 PYTHONPATH="$LIBPY" python3 "$t/tls.py" > "$t/tls.txt"
 cmp "$t/tls.txt" "$t/tls_ref.txt" && echo "PASS thread-local objects"
 
+# pipe, fork, dup2, exec, waitpid as with glibc; out of a program with threads too
+for n in procs forks; do
+    $CC -w "$here/$n.c" -o "$t/${n}_ref" -pthread
+    "$t/${n}_ref" > "$t/${n}_ref.txt"
+    $LCC "$here/$n.c" "$t/libpy.a" -o "$t/$n.elf"
+    $PYMAT "$t/$n.elf" -o "$t/$n.py"
+    PYTHONPATH="$LIBPY" python3 "$t/$n.py" > "$t/$n.txt"
+    cmp "$t/$n.txt" "$t/${n}_ref.txt" && echo "PASS $n"
+done
+PYTHONPATH="$LIBPY" python3 "$here/hostfork.py" "$t/procs.py" > "$t/procs.txt"
+echo "status 0" | cat "$t/procs_ref.txt" - | cmp - "$t/procs.txt"
+PYGEN_SEED=1 PYTHONPATH="$LIBPY" python3 "$t/forks.py" | cmp - "$t/forks_ref.txt"
+
 # strings in parentheses as initializers; a long ladder of early returns against Python's
 # 100 levels of indentation (both from CPython)
 for n in paren_str ladder; do

@@ -85,17 +85,27 @@ def _arguments(nparams, argv):
     return (len(ptrs), vec, 0)[:nparams]
 
 
+def _leave(status, pid):
+    """The end of the program.  A child it has forked ends here: who started the program is
+    waiting for it in the parent."""
+    _run_atexit()
+    if os.getpid() == pid:
+        _io.flush_out()
+        return status & 0xFF
+    _io.fflush(0)
+    os._exit(status & 0xFF)
+
+
 async def start_async(g, main, nparams: int, argv, tls=None) -> int:
     """A program with tasks, main of the module g, inside a running asyncio loop."""
+    pid = os.getpid()
     try:
         status = await tasks.run(g, main, _arguments(nparams, argv), tls)
     except _Exit as e:
         status = e.status
     except tasks.ThreadExit:
         status = 0
-    _run_atexit()
-    _io.flush_out()
-    return status & 0xFF
+    return _leave(status, pid)
 
 
 def start_tasks(g, main, nparams: int, argv, tls=None) -> int:
@@ -117,7 +127,7 @@ def start_tasks(g, main, nparams: int, argv, tls=None) -> int:
 
 def start(main, nparams: int, argv) -> int:
     """Run main(argc, argv[, envp]); flush; status & 0xff."""
-    args = _arguments(nparams, argv)
+    args, pid = _arguments(nparams, argv), os.getpid()
     with _px.DefaultSignals():
         try:
             status = main(*args)
@@ -127,9 +137,7 @@ def start(main, nparams: int, argv) -> int:
             status = e.status
         except tasks.ThreadExit:        # thrd_exit of the only task
             status = 0
-        _run_atexit()
-        _io.flush_out()
-    return status & 0xFF
+        return _leave(status, pid)
 
 
 def _run_atexit():

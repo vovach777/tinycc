@@ -47,5 +47,11 @@ int symlink(const char *target, const char *path);
 #define _SC_PAGESIZE 30
 #define _SC_PAGE_SIZE 30
 long sysconf(int name);
+int pipe(int fds[2]);
+int dup(int fd);
+int dup2(int fd, int fd2);
+pid_t fork(void);               /* ENOSYS on Windows */
+int execv(const char *path, char *const argv[]);
 int execvp(const char *file, char *const argv[]);
+int execve(const char *path, char *const argv[], char *const envp[]);
 #endif

@@ -601,10 +601,20 @@ class Stdio:
     def raw_open(self, path, flags, mode):
         if vfs.owns(path):
             return vfs.open_fd(path, flags)
-        return os.open(path, flags, mode)
+        fd = os.open(path, flags, mode)
+        if not flags & getattr(os, "O_CLOEXEC", 0):     # C hands it on to who is exec'ed
+            os.set_inheritable(fd, True)
+        return fd
 
     def raw_close(self, fd):
-        if fd <= 2 or vfs.close_fd(fd) is not None:
+        if 0 <= fd <= 2:
+            try:                                # a stand-in for the stream is not the program's
+                ours = (sys.stdin, sys.stdout, sys.stderr)[fd].fileno() == fd
+            except Exception:
+                ours = False
+            if self._capture or not ours:
+                return 0
+        elif vfs.close_fd(fd) is not None:
             return 0
         os.close(fd)
         return 0
