@@ -1586,7 +1586,12 @@ class FuncGen(Align):
             d, s_ = self.operand(a[0]), self.operand(a[1])
             n = int(a[2][1:])
             self.flush_reads("mem")
-            self.stmts.append(self.lp.use("mem.copy", [d.node, s_.node, const(n)], stmt=True))
+            nodes = [d.node, s_.node]
+            if self.sanitize:
+                for k, tag in enumerate(a[3:5]):
+                    if int(tag[1:]) > 1:
+                        nodes[k] = self.align_checked(i, nodes[k], int(tag[1:]), n)
+            self.stmts.append(self.lp.use("mem.copy", [*nodes, const(n)], stmt=True))
         elif ty in FLOAT_TYPES and op in ("add", "sub", "mul", "div", "neg") or \
                 op in CMP_OPS and ty in FLOAT_TYPES:
             self.float_op(i, ins)
@@ -1797,6 +1802,8 @@ class FuncGen(Align):
             if k not in ("fast", "slow"):
                 return addr, (k, f"{kind}.{ty}", f"{kind}u.{ty}")
             aligned = k == "fast"
+            if i in self.acc_chk:
+                addr = Val(self.align_checked(i, addr.node, self.acc_chk[i], size), addr.norm, addr.reads)
         return addr, f"{kind if aligned else kind + 'u'}.{ty}"
 
     # ------------------------------------------------------------ floating point
@@ -1965,10 +1972,12 @@ def _va_pack(va, ha):
         a += 8
     return p
 """,
-    "_align_trap": """
-def _align_trap(a, n, where):
-    raise SystemExit(f"pygen: misaligned address 0x{a:x} for a {n}-byte access "
-                     f"(-fsanitize=alignment, cast at {where})")
+    "_align_check": """
+def _align_check(a, c, n, where, cast):
+    if a & c - 1:
+        raise SystemExit(f"pygen: {where}: misaligned address 0x{a:x}, {a % c} mod {c}, for a {n}-byte "
+                         f"access (-fsanitize=alignment{cast})")
+    return a
 """,
     "_f2i_trap": """
 def _f2i_trap(x, lo, hi, where):
@@ -2480,7 +2489,7 @@ def main(argv):
     ap.add_argument("--libpy", default=LIBPY,
                     help="LibPy root (default: lib/py of this tree)")
     ap.add_argument("-fsanitize", dest="sanitize", default="",
-                    help="alignment: a fork traps on a misaligned address")
+                    help="alignment: every access through a pointer checks its address")
     ap.add_argument("-Walign", action="store_true",
                     help="report casts whose alignment the compiler turned into a fork or slow path")
     ap.add_argument("--align-refuted", choices=("error", "warn"), default="error")

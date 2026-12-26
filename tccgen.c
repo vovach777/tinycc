@@ -4396,6 +4396,7 @@ ST_FUNC void vstore(void)
         /* structure assignment : generate memcpy */
 #ifdef TCC_TARGET_PY
         int is_volatile = (ft | vtop->type.t) & VT_VOLATILE;
+        py_copy_align(vtop - 1, vtop);
 #endif
         size = type_size(&vtop->type, &align);
         /* destination, keep on stack() as result */

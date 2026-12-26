@@ -17,7 +17,11 @@ Forks are decided by the estimator (cost table COST, noise SIGMA, weight 8^depth
 loops a flag computed once at the root (`fast if ok else slow`) or slow; a loop holds no
 forks: it is versioned (one check before it, a fast copy and a slow copy) or slow.  If the
 duplicated code exceeds BUDGET times the function, the function falls back to slow (the
-avalanche).  -fsanitize=alignment: the fork traps instead.
+avalanche).
+
+-fsanitize=alignment: no forks; every access whose address is not proven checks it at the
+access (self.acc_chk), whatever the type says and wherever the cast was: a pointer that came
+through a return, a parameter or memory is a promise too.
 """
 
 import ast
@@ -256,6 +260,20 @@ class Align:
         body = self.f.body
         self.acc_dec = {}
         self.groups = {}                    # (root, N, want) -> [(i, unit, w)]
+        self.flag_of = {}                   # group -> flag variable
+        self.flags_at = {}                  # root -> [group]
+        self.unit_choice = {}               # (group, None) -> 'flag'|'slow'
+        self.ver_groups = {}                # loop -> {group: [weights]}
+        self.acc_chk = {}                   # access -> the alignment to check, sanitizer
+        if opts.sanitize:
+            for i, (root, A, r) in self.acc_fact.items():
+                n, tag = SIZE[body[i].ty], body[i].args[2]
+                proven = min(A, n) if root is None and r % min(A, n) == 0 else 1
+                c = min(int(tag[1:]), n)
+                self.acc_dec[i] = "fast" if max(proven, c) >= n else "slow"
+                if c > proven:
+                    self.acc_chk[i] = c
+            return
         heavy = not hasattr(self, "loops")
         for i, f in self.acc_fact.items():
             ins = body[i]
@@ -281,7 +299,7 @@ class Align:
             if A < n:
                 self.acc_dec[i] = "fast" if typed and info["kind"] == "in" else "slow"
                 continue
-            if heavy and not opts.sanitize:
+            if heavy:
                 self.acc_dec[i] = "slow"                # a state machine: no loop structure
                 continue
             # the fork is hoisted to the outermost loop around the access that does not
@@ -301,15 +319,6 @@ class Align:
             g = (root, n, (-r) % n)
             self.groups.setdefault(g, []).append((i, unit, w))
             self.acc_dec[i] = ("fork", g, unit)
-        self.flag_of = {}                   # group -> flag variable
-        self.flags_at = {}                  # root -> [group]
-        self.unit_choice = {}               # (group, None) -> 'flag'|'slow'|'trap'
-        self.ver_groups = {}                # loop -> {group: [weights]}
-        if opts.sanitize:
-            for g in self.groups:
-                self.unit_choice[(g, None)] = "trap"
-                self.flags_at.setdefault(g[0], []).append(g)
-            return
         # outside loops: a flag or slow, per group
         for g, accs in self.groups.items():
             outside = [w for i, u, w in accs if u is None]
@@ -346,7 +355,7 @@ class Align:
         """Groups whose flag is computed at their root (after the decisions)."""
         self.flags_at = {}
         for g in self.groups:
-            need = self.unit_choice.get((g, None)) in ("flag", "trap") or \
+            need = self.unit_choice.get((g, None)) == "flag" or \
                 any(h in self.versioned and g in self.ver_groups.get(h, {})
                     for h in self.versioned)
             if need:
@@ -362,14 +371,7 @@ class Align:
             _, n, want = g
             test = ast.Compare(ast.BinOp(value, ast.BitAnd(), ast.Constant(n - 1)), [ast.Eq()],
                                [ast.Constant(want)])
-            if self.unit_choice.get((g, None)) == "trap":
-                info = self.roots[root]
-                self.helpers.add("_align_trap")
-                out.append(ast.If(ast.UnaryOp(ast.Not(), test), [ast.Expr(ast.Call(
-                    ast.Name("_align_trap", ast.Load()),
-                    [value, ast.Constant(n), ast.Constant(self.where(info["line"]))], []))], []))
-            else:
-                out.append(ast.Assign([ast.Name(self.flag_of[g], ast.Store())], test))
+            out.append(ast.Assign([ast.Name(self.flag_of[g], ast.Store())], test))
         return out
 
     def access_kind(self, i):
@@ -380,15 +382,20 @@ class Align:
         _, g, unit = d
         if unit is None:
             c = self.unit_choice.get((g, None), "slow")
-            if c == "trap":
-                return "fast"
             if c == "flag" and g in self.flag_of:
                 return self.flag_of[g]
             return "slow"
-        if self.sanitize:
-            return "fast"
         mode = self.ver_mode.get(unit)
         return "fast" if mode == "fast" else "slow"
+
+    def align_checked(self, i, node, c, n):
+        """The address `node` of access i (n bytes), checked for alignment c."""
+        self.helpers.add("_align_check")
+        info = self.roots.get(self.acc_fact.get(i, UNKNOWN)[0])
+        cast = f", cast at {self.where(info['line'])}" if info and info["kind"] == "claim" else ""
+        return ast.Call(ast.Name("_align_check", ast.Load()),
+                        [node, ast.Constant(c), ast.Constant(n),
+                         ast.Constant(self.where(self.f.body[i].line)), ast.Constant(cast)], [])
 
     def where(self, line):
         return f"{self.f.file or '?'}:{line or '?'}"
