@@ -164,6 +164,16 @@ for way in 0 1 2 3 4 5 6 7 8 9 10 11; do
     a="$a x"
 done
 [ -z "$bad" ] && echo "PASS align_escape: $n/$n" || { echo "FAIL align_escape:$bad"; exit 1; }
+# memory from an allocator is aligned, also behind wrappers and `void *`: -Walign names the
+# lines marked UNPROVEN and no other
+$CC -w "$here/alloc_align.c" -o "$t/aa.ref" && "$t/aa.ref" > "$t/aa_ref.txt"
+$PYTCC -w -nostdlib -nostdinc -I"$LIBPY/libpy/include" "$here/alloc_align.c" "$t/libpy.a" -o "$t/aa.elf"
+$PYMAT -Walign "$t/aa.elf" -o "$t/aa.py" 2>"$t/aa.err" || { cat "$t/aa.err"; exit 1; }
+PYTHONPATH="$LIBPY" python3 "$t/aa.py" > "$t/aa_our.txt"
+grep -n UNPROVEN "$here/alloc_align.c" | grep -v "^[1-9]:" | cut -d: -f1 > "$t/aa_want"
+sed -n 's/.*alloc_align.c:\([0-9]*\): alignment.*not proven.*/\1/p' "$t/aa.err" | sort -nu > "$t/aa_got"
+cmp "$t/aa_ref.txt" "$t/aa_our.txt" && cmp "$t/aa_want" "$t/aa_got" && echo "PASS alloc_align" \
+    || { echo "FAIL alloc_align: unproven lines, wanted" $(cat "$t/aa_want") "got" $(cat "$t/aa_got"); exit 1; }
 
 # stage 6: float and double — operators, conversions, memory, calls, `...` over
 # boundary values (signed zeros, subnormals, inf, NaN) against gcc
