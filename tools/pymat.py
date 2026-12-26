@@ -378,6 +378,7 @@ class FuncGen(Align):
         self.regs = {}          # reg name -> pending Val (not yet emitted)
         self.uses = {}          # (reg, def index) -> number of uses
         self.slot_types = {}
+        self.prepared = False
 
     # register def/use bookkeeping: a def is inlined into its single use when
     # nothing between them writes what it reads
@@ -1312,16 +1313,54 @@ class FuncGen(Align):
             out.append(ast.If(ast.Compare(name(info["cont"]), [ast.Eq()], [const(k + 1)]), go, []))
         return out
 
-    def gen(self):
+    def prepare(self):
+        """What the facts of a function stand on: its blocks and which slots live in memory."""
         f = self.f
+        if self.prepared:
+            return
+        self.prepared = True
         self.sj_sites = {i for i, ins in enumerate(f.body) if ins.op == "call"
                          and ins.args[1].startswith("$")
                          and self.prog.cabi.get(int(ins.args[1][1:], 16)) in SETJMP}
         self.alloca_sites = {i for i, ins in enumerate(f.body) if ins.op == "call"
                              and ins.args[1].startswith("$")
                              and self.prog.cabi.get(int(ins.args[1][1:], 16)) == "alloca"}
-        heavy = any(ins.op == ".goto" for ins in f.body) or bool(self.sj_sites)
+        self.heavy = any(ins.op == ".goto" for ins in f.body) or bool(self.sj_sites)
         self.build_cfg()
+        # frame objects whose address is taken live in memory
+        taken = {int(ins.args[1][1:]) for ins in f.body
+                 if ins.op == "addr" and ins.args[1].startswith("L")}
+        # tcc reuses frame slots across scopes: one object per (offset, size)
+        objects = sorted(set(f.locals + [(int(slot[1:]), 8) for slot, _ in f.params]))
+        self.slot_acc = {}                  # offset -> {(size, is store)}
+        kinds = {}                          # offset -> {accessed as a float?}
+        for ins in f.body:
+            if ins.op in ("ld", "st"):
+                ref = (ins.args[1] if ins.op == "ld" else ins.args[0]).strip("[]")
+                if ref.startswith("L"):
+                    self.slot_acc.setdefault(int(ref[1:]), set()).add(
+                        (TYPE_SIZE[ins.ty], ins.op == "st"))
+                    kinds.setdefault(int(ref[1:]), set()).add(ins.ty in FLOAT_TYPES)
+        for slot, ty in f.params:
+            kinds.setdefault(int(slot[1:]), set()).add(ty in FLOAT_TYPES)
+        # float and integer in one place (a union): a Python variable would hold the
+        # value of the wrong type, memory holds the bits
+        self.slot_punned = {o for o, k in kinds.items() if len(k) > 1}
+        taken_s = sorted(taken)
+        self.mem_objects = [(o, o + n) for o, n in objects
+                            if bisect.bisect_left(taken_s, o) < bisect.bisect_left(taken_s, o + n)
+                            or self.overlapped(o, n)]
+        self.frame_spans = []               # the same, merged and in order, for in_frame
+        for lo, hi in sorted(self.mem_objects):
+            if self.frame_spans and lo <= self.frame_spans[-1][1]:
+                self.frame_spans[-1][1] = max(hi, self.frame_spans[-1][1])
+            else:
+                self.frame_spans.append([lo, hi])
+
+    def gen(self):
+        f = self.f
+        self.prepare()
+        heavy = self.heavy
         self.liveness()
         for i in sorted(self.sj_sites):
             self.check_setjmp(i)
@@ -1359,35 +1398,6 @@ class FuncGen(Align):
         self.slot_mixed = {v for v, ws in widths.items() if len(ws) > 1 and
                            max(ws) > min(INT_TYPES.get(t, (64,))[0] for t in stored.get(v, {"u64"}))}
         self.slot_widths = {}
-        # frame objects whose address is taken live in memory
-        taken = {int(ins.args[1][1:]) for ins in f.body
-                 if ins.op == "addr" and ins.args[1].startswith("L")}
-        # tcc reuses frame slots across scopes: one object per (offset, size)
-        objects = sorted(set(f.locals + [(int(slot[1:]), 8) for slot, _ in f.params]))
-        self.slot_acc = {}                  # offset -> {(size, is store)}
-        kinds = {}                          # offset -> {accessed as a float?}
-        for ins in f.body:
-            if ins.op in ("ld", "st"):
-                ref = (ins.args[1] if ins.op == "ld" else ins.args[0]).strip("[]")
-                if ref.startswith("L"):
-                    self.slot_acc.setdefault(int(ref[1:]), set()).add(
-                        (TYPE_SIZE[ins.ty], ins.op == "st"))
-                    kinds.setdefault(int(ref[1:]), set()).add(ins.ty in FLOAT_TYPES)
-        for slot, ty in f.params:
-            kinds.setdefault(int(slot[1:]), set()).add(ty in FLOAT_TYPES)
-        # float and integer in one place (a union): a Python variable would hold the
-        # value of the wrong type, memory holds the bits
-        self.slot_punned = {o for o, k in kinds.items() if len(k) > 1}
-        taken_s = sorted(taken)
-        self.mem_objects = [(o, o + n) for o, n in objects
-                            if bisect.bisect_left(taken_s, o) < bisect.bisect_left(taken_s, o + n)
-                            or self.overlapped(o, n)]
-        self.frame_spans = []               # the same, merged and in order, for in_frame
-        for lo, hi in sorted(self.mem_objects):
-            if self.frame_spans and lo <= self.frame_spans[-1][1]:
-                self.frame_spans[-1][1] = max(hi, self.frame_spans[-1][1])
-            else:
-                self.frame_spans.append([lo, hi])
         self.uses_memory = bool(self.mem_objects) or any(
             ins.op in ("copy", "vastart", "vla") or bool(self.alloca_sites) or (ins.op in ("ld", "st") and not
                                  (ins.args[1] if ins.op == "ld" else ins.args[0]).startswith("[L"))
@@ -2169,6 +2179,7 @@ class Prog:
                     if nm:
                         self.cabi[sec["addr"] + pos] = nm.decode()
                     pos += len(nm) + 1
+        self.results = {}           # function -> the fact about what it returns (pyalign)
         self.need_fn = False
         self.need_cabi = False
         # a program with tasks: thrd_create, pthread_create are called or their address taken
@@ -2222,6 +2233,7 @@ def analyze(elf_bytes, libpy_root=LIBPY, opts=None):
     helpers = set()
     prog = Prog(elf, funcs)
     gens = [FuncGen(f, helpers, lp, prog, opts) for f in funcs]
+    pyalign.results(prog, gens)
     defs = [g.gen() for g in gens]
     return elf, funcs, gens, defs, prog, lp, helpers
 

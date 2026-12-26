@@ -2,6 +2,12 @@
    `void *`: a wrapper, a wrapper of the wrapper, a function that gives back its argument.
    -Walign must have nothing to say here but about the lines marked UNPROVEN, and must
    still say it about those.  main compares with gcc. */
+#ifdef OWN
+/* the program has a malloc of its own: what LibPy promises is not said of it */
+static char pool[64] __attribute__((aligned(8)));
+void *malloc(unsigned long n) { return pool + 4; }
+int main(void) { long *p = malloc(8); return *p; }
+#else
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -107,3 +113,4 @@ int main(void)
     printf("%d %d\n", aligned_alloc(3, 8) == NULL, posix_memalign(&kept, 4, 8));
     return 0;
 }
+#endif
