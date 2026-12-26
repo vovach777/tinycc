@@ -176,10 +176,119 @@ class _Gens(dict):
 GN = _Gens()
 
 
+# ---------------------------------------------------------------- stacks that switch (-fstacks)
+# The program's functions are ordinary and the current stack is left where the task stops.  What
+# waits in LibPy stays a generator; `waiting` runs it on the stack of the task.
+
+_st = None                          # libpy/stacks.py, if the program was made for it
+
+
+def on_stacks():
+    """The first thing a module made with -fstacks calls."""
+    global _st, GN
+    from . import stacks
+    if why := stacks.probe():
+        trap(f"-fstacks: {why}")
+    _st, GN = stacks, _Funcs()
+    return _pause
+
+
+def _step(s):
+    _st.switch(s)
+    if s.done:
+        if isinstance(s.result, BaseException):
+            raise s.result
+        raise StopIteration(s.result)
+
+
+def _pause():
+    if _nested:                                 # called back out of C: nobody can go on
+        _g["_T"] = False
+    else:
+        _st.switch(_st.home)
+
+
+def waiting(gen, plain):
+    """gen, a function of LibPy that waits, as an ordinary one for the program."""
+    fast, still = getattr(plain, "fast", None), alone(gen)
+
+    def call(*args):
+        if fast and (r := fast(*args)) is not None:
+            return r
+        if _nested:
+            return still(*args)
+        it = gen(*args)
+        try:
+            while True:
+                r = next(it)
+                if r is None:
+                    _st.switch(_st.home)
+                else:                           # _call: a function of the program
+                    r[0](*r[1])
+        except StopIteration as e:
+            return e.value
+    call.__name__ = gen.__name__
+    return call
+
+
+def _call(p, *args):
+    """Out of a generator of LibPy: the program's function at p."""
+    if _st:
+        yield GN[p], args
+    else:
+        yield from GN[p](*args)
+
+
+def _shut(f):
+    """f for a caller in C: nobody is switched to until it returns."""
+    def call(*args):
+        global _nested
+        _nested += 1
+        try:
+            return f(*args)
+        finally:
+            _nested -= 1
+    call.__name__ = f.__name__
+    return call
+
+
+class _Funcs(dict):
+    """address -> function, for the program's calls through pointers."""
+    def __missing__(self, p):
+        f = _raw.get(p) or _FN[p]
+        g = getattr(f, "gen", f)
+        self[p] = f = waiting(g, f) if _is_gen(g) else f
+        return f
+
+
+def _body_now(f, arg):
+    try:
+        status = f(arg)
+    except ThreadExit as e:
+        status = e.status
+    _drop_keys_now()
+    return status
+
+
+def _main_now(main, args):
+    try:
+        return main(*args)
+    except ThreadExit:
+        _drop_keys_now()
+        raise
+
+
+def _drop_keys_now():
+    for f, v in _keys():
+        GN[f](v)
+
+
 def functions(table):
     """Register the program's functions: `FN` gets what anyone may call; the result is the
     table for `yield from`."""
     _raw.update(table)
+    if _st:
+        table = {a: f if f.__module__.startswith("libpy.") else _shut(f) for a, f in table.items()}
     _FN.update(table)
     return GN
 
@@ -211,7 +320,11 @@ async def run(g, main, args, tls=None):
     _rng = _random.Random(seed) if seed else None
     _count = _rng is not None or not hasattr(_signal, "setitimer")
     first = _cur
-    first.gen, first.tp = _main(main(*args)), _tls[0]
+    step = _step if _st else next
+    if _st:
+        _st.begin()
+    first.gen = _st.Stack(lambda: _main_now(main, args)) if _st else _main(main(*args))
+    first.tp = _tls[0]
     first.sp, first.sl = g["_sp"], g["_sl"]
     t = first
     try:
@@ -225,13 +338,13 @@ async def run(g, main, args, tls=None):
                     n = _rng.choice((1, 2, 3, 5, 10, 50, 300)) if _rng else POINTS
                     g["_T"] = bool(_ready or _sleep)
                     while n:
-                        next(t.gen)
+                        step(t.gen)
                         if t.waits:
                             break
                         n -= 1
                 else:
                     g["_T"] = False
-                    next(t.gen)
+                    step(t.gen)
             except StopIteration as e:
                 if t is first:
                     return e.value
@@ -258,7 +371,8 @@ async def run(g, main, args, tls=None):
         for fd, write in list(_fds):
             _forget(fd, write)
         for t in list(_tasks.values()):
-            t.gen.close()
+            if not _st:
+                t.gen.close()
         _tasks.clear()
         _tasks[first.id] = first
         _sleep.clear()
@@ -475,12 +589,18 @@ def _main(gen):
         raise
 
 
-def _drop_keys():
+def _keys():
+    """The destructors to call, with their values."""
     for _ in range(4):                          # TSS_DTOR_ITERATIONS
         vals, _cur.tss = _cur.tss, {}
         for key, v in vals.items():
             if v and _tss.get(key):
-                yield from GN[_tss[key]](v)
+                yield _tss[key], v
+
+
+def _drop_keys():
+    for f, v in _keys():
+        yield from GN[f](v)
 
 
 def _finish(t, status):
@@ -530,7 +650,7 @@ def create(func, arg, result=0):
         _heap.free(b)
         return None
     f = GN[func]
-    t = Task("", _body(f(arg)))
+    t = Task("", _st.Stack(lambda: _body_now(f, arg)) if _st else _body(f(arg)))
     t.name = f"task {t.id} ({f.__name__})"
     t.block, t.sl = b, b + 15 & -16
     t.sp = t.sl + STACK
@@ -876,7 +996,7 @@ def call_once(flag, func):
     q = _once.get(flag)
     if q is None:
         q = _once[flag] = _deque()
-        yield from GN[func]()
+        yield from _call(func)
         _mem.i32[flag >> 2] = 2
         del _once[flag]
         while q:

@@ -2134,8 +2134,9 @@ def py_name(f):
 class Options:
     """pymat options: -fsanitize=alignment, -Walign, --align-refuted=warn, -ffast-float."""
     def __init__(self, sanitize=False, warn_align=False, refuted_warn=False, fast_float=False,
-                 optimize=True, whole=True, inline=False):
+                 optimize=True, whole=True, inline=False, stacks=False):
         self.inline = inline            # True, False or "report"
+        self.stacks = stacks            # tasks as stacks that switch (libpy/stacks.py)
         self.optimize = optimize
         self.whole = whole              # nobody outside calls its functions
         self.sanitize, self.warn_align, self.refuted_warn = sanitize, warn_align, refuted_warn
@@ -2395,7 +2396,10 @@ def materialize(elf_bytes, libpy_root=LIBPY, opts=None):
         waits = pytask.cgens(lp.source("tasks.py")) | pytask.cgens(lp.source("posix.py"))
         if tasks:
             twins = pytask.twins(lp.source("posix.py")) | pytask.twins(lp.source("cabi.py"))
-            _, before = pytask.convert(defs, waits, twins, STACK_SIZE)
+            if opts is not None and opts.stacks:
+                before = pytask.switching(defs, waits, twins)
+            else:
+                _, before = pytask.convert(defs, waits, twins, STACK_SIZE)
         else:
             before = pytask.ordinary(defs, waits)
         defs = before + defs
@@ -2489,6 +2493,8 @@ def main(argv):
                          "stores and casts")
     ap.add_argument("-O", dest="level", type=int, choices=(0, 1), default=1,
                     help="0: the translation as it is; 1: optimized by pyopt (default)")
+    ap.add_argument("-fstacks", dest="stacks", action="store_true",
+                    help="tasks as stacks that switch, not generators: CPython 3.13 with ctypes")
     ap.add_argument("-fno-whole-program", dest="whole", action="store_false",
                     help="the functions of the module are called from outside: keep them all, "
                          "assume nothing about their arguments")
@@ -2505,7 +2511,8 @@ def main(argv):
         ap.error("-fsanitize: only alignment")
     opts = Options(sanitize="alignment" in san, warn_align=o.Walign,
                    refuted_warn=o.align_refuted == "warn", fast_float=o.fast_float,
-                   optimize=o.level > 0, whole=o.whole, inline=o.inline)
+                   optimize=o.level > 0, whole=o.whole, inline=o.inline,
+                   stacks=o.stacks)
     try:
         src = materialize(open(o.elf, "rb").read(), o.libpy, opts)
     except PymatError as e:

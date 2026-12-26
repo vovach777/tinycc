@@ -245,3 +245,48 @@ def convert(defs, waits, twins, stack):
     more = any(isinstance(x, ast.Name) and x.id == "_more_gen" for d in defs for x in ast.walk(d))
     pre = ast.parse("_T = False").body
     return gens, pre + (ast.parse(MORE.replace("@STACK@", str(stack))).body if more else [])
+
+
+def switching(defs, waits, twins):
+    """For stacks that switch (-fstacks, libpy/stacks.py): the functions stay ordinary.  A point is
+    a call, only in long loops and at the entry of what is recursive; what waits is called on
+    the stack of the task (tasks.waiting).  defs in place; definitions to put before them"""
+    waits = waits | twins
+    names = {d.name for d in defs}
+    calls = {d.name: {x.func.id for x in ast.walk(d) if isinstance(x, ast.Call)
+                      and isinstance(x.func, ast.Name) and x.func.id in names} for d in defs}
+    turns, used = recursive(calls), set()
+
+    def point(views=()):
+        return ast.If(ast.Name("_T", ast.Load()), [
+            ast.Expr(ast.Call(ast.Name("_pause", ast.Load()), [], [])),
+            *(copy.deepcopy(v) for v in views)], [])
+
+    class Switch(ast.NodeTransformer):
+        def visit_Call(self, x):
+            self.generic_visit(x)
+            if by_pointer(x):
+                x.func.value.id = "_GN"
+            elif (n := libpy_call(x)) in waits:
+                used.add(n)
+                x.func = ast.Name("_now_" + n, ast.Load())
+            return x
+
+        def visit_While(self, x):
+            self.generic_visit(x)
+            if not short(x):
+                x.body.insert(0, point(self.views))
+            return x
+
+        visit_For = visit_While
+
+    s = Switch()
+    for d in defs:
+        s.views = list({v.targets[0].id: v for v in ast.walk(d) if view(v)}.values())
+        s.visit(d)
+        if d.name in turns:
+            k = next((k for k, b in enumerate(d.body) if not isinstance(b, ast.Global)), 0)
+            d.body.insert(k, point())
+    return ast.parse("\n".join(["_T = False", "_pause = _c.tasks.on_stacks()"] + [
+        f"_now_{n} = _c.tasks.waiting(_c.{n}{'_gen' if n in twins else ''}, _c.{n})"
+        for n in sorted(used)])).body
