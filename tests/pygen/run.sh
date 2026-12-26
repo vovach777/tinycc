@@ -144,6 +144,26 @@ if PYTHONPATH="$LIBPY" python3 "$t/trap.py" 2>"$t/trap.err"; then
 fi
 grep -q "misaligned address .* 4-byte access (-fsanitize=alignment" "$t/trap.err" \
     && echo "PASS align_trap" || { cat "$t/trap.err"; exit 1; }
+# the same promise broken where the cast is not: a return, a parameter, memory, a loop,
+# assume_aligned — gcc's sanitizer names every one, ours must too, and nothing when it holds
+for off in 1 0; do
+    $CC -w -O0 -DOFF=$off -fsanitize=alignment "$here/align_escape.c" -o "$t/esc$off.ref"
+    $PYTCC -w -DOFF=$off -nostdlib "$here/align_escape.c" -o "$t/esc$off.elf"
+    $PYMAT -fsanitize=alignment "$t/esc$off.elf" -o "$t/esc$off.py"
+done
+bad=""; n=0; a=""
+for way in 0 1 2 3 4 5 6 7 8 9 10 11; do
+    for off in 1 0; do
+        ref=-; ! "$t/esc$off.ref" $a 2>&1 | grep -q "runtime error" || ref=trap
+        got=-; rc=0; PYTHONPATH="$LIBPY" python3 "$t/esc$off.py" $a > "$t/esc.txt" 2>&1 || rc=$?
+        if grep -q "misaligned address .*-fsanitize=alignment" "$t/esc.txt"; then got=trap
+        elif [ $rc != 0 ]; then got="exit $rc"; fi
+        n=$((n + 1)); [ "$ref" = "$got" ] || bad="$bad
+    way $way, off $off: gcc $ref, pygen $got"
+    done
+    a="$a x"
+done
+[ -z "$bad" ] && echo "PASS align_escape: $n/$n" || { echo "FAIL align_escape:$bad"; exit 1; }
 
 # stage 6: float and double — operators, conversions, memory, calls, `...` over
 # boundary values (signed zeros, subnormals, inf, NaN) against gcc
