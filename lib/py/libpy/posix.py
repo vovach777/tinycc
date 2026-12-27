@@ -19,6 +19,7 @@ import struct as _struct
 import subprocess as _subprocess
 import time as _time
 
+from . import regex as _rx
 from . import tasks as _tk
 from . import vfs as _vfs
 from .abi import cfunc, cgen
@@ -857,7 +858,7 @@ def strtok_r(s, delim, saveptr):
 _EPERM, _EAGAIN, _EBUSY, _EINVAL, _EDEADLK, _ENOTSUP, _ETIMEDOUT = 1, 11, 16, 22, 35, 95, 110
 
 
-def _put(p, v, size):
+def _put(p, v, size=4):
     _mem.write_bytes(p, (v & (1 << 8 * size) - 1).to_bytes(size, "little"))
 
 
@@ -1459,5 +1460,237 @@ def sem_getvalue(p, value):
     return 0
 
 
+# ---------------------------------------------------------------- variables, getopt
+
+VARS = {"optarg": 0, "optind": 1, "opterr": 1, "optopt": 63}      # 8 bytes each, read by tools/pycabi.py
+
+
+def vars_at(base):
+    """The linker has put VARS at base: V.optind is the address of optind."""
+    for i, n in enumerate(VARS):
+        setattr(V, n, base + 8 * i)
+
+
+class V:
+    """Addresses of the variables."""
+
+
+def _get(p, n=4):
+    return int.from_bytes(_mem.read_bytes(p, n), "little")
+
+
+class _Options:
+    """What getopt remembers from call to call.  As in glibc, what is no option goes behind the
+    options in its order, unless the string of options begins with + or -."""
+    started = False
+    rest = 0                            # what is left of a cluster like -abc
+    first = last = 1                    # argv[first:last]: passed over, no options
+    wrong = 0                           # optopt
+
+    def next(self, argc, argv, spec, longs, index, only):
+        def arg(i):
+            return _get(argv + 8 * i, 8)
+
+        def text(i):
+            return _mem.read_cstr(arg(i))
+
+        def plain(i):
+            s = text(i)
+            return s[:1] != b"-" or s == b"-"
+
+        def leave(r, i):
+            _put(V.optind, i)
+            _put(V.optopt, self.wrong)
+            return r
+
+        def behind(i):                  # argv[first:last] and argv[last:i] change places
+            a, b = self.first, self.last
+            if a == b:
+                self.first = i
+            elif b != i:
+                _mem.write_bytes(argv + 8 * a, _mem.read_bytes(argv + 8 * b, 8 * (i - b))
+                                 + _mem.read_bytes(argv + 8 * a, 8 * (b - a)))
+                self.first = a + i - b
+            self.last = i
+
+        i, order = _get(V.optind), spec[:1]
+        if argc < 1:
+            return -1
+        _put(V.optarg, 0, 8)
+        if i == 0 or not self.started:
+            i = i or 1
+            self.started, self.rest, self.first, self.last = True, 0, i, i
+        if order in (b"+", b"-"):
+            spec = spec[1:]
+        elif "POSIXLY_CORRECT" in _os.environ:
+            order = b"+"
+        say = _get(V.opterr) and spec[:1] != b":"
+
+        def bad(message, wrong, i, r=63):
+            if say:
+                _io.write_stderr(text(0) + b": " + message + b"\n")
+            self.wrong = wrong
+            return leave(r, i)
+
+        if not self.rest:
+            self.first, self.last = min(self.first, i), min(self.last, i)
+            if order not in (b"+", b"-"):
+                behind(i)
+                while i < argc and plain(i):
+                    i += 1
+                self.last = i
+            if i < argc and text(i) == b"--":
+                behind(i + 1)
+                self.last = i = argc
+            if i >= argc:
+                return leave(-1, self.first if self.first != self.last else i)
+            if plain(i):
+                if order == b"+":
+                    return leave(-1, i)
+                _put(V.optarg, arg(i), 8)
+                return leave(1, i + 1)
+            s = text(i)
+            if longs and (s[1:2] == b"-" or only and (len(s) > 2 or s[1:2] not in spec)):
+                r = self.long(argc, arg, i, spec, longs, index, only, bad, leave)
+                if r is not None:
+                    return r
+            self.rest = arg(i) + 1
+        c = _mem.read_bytes(self.rest, 1)
+        char = c[0] - 256 if c[0] > 127 else c[0]
+        self.rest += 1
+        k = spec.find(c) if c not in b":;" else -1
+        if not _get(self.rest, 1):
+            self.rest, i = 0, i + 1
+        if k < 0:
+            return bad(b"invalid option -- '" + c + b"'", char, i)
+        if spec[k + 1:k + 2] == b":":
+            rest, self.rest = self.rest, 0
+            if rest:
+                _put(V.optarg, rest, 8)
+                i += 1
+            elif spec[k + 2:k + 3] != b":":
+                if i >= argc:
+                    return bad(b"option requires an argument -- '" + c + b"'", char, i,
+                               58 if spec[:1] == b":" else 63)
+                _put(V.optarg, arg(i), 8)
+                i += 1
+        return leave(char, i)
+
+    def long(self, argc, arg, i, spec, longs, index, only, bad, leave):
+        """The option argv[i] by its name or by a beginning of it; None: it is a short one."""
+        s = _mem.read_cstr(arg(i))
+        dash = b"--" if s[1:2] == b"-" else b"-"
+        given = s[len(dash):]
+        want, eq, _ = given.partition(b"=")
+        table, p = [], longs
+        while name := _get(p, 8):
+            table.append((_mem.read_cstr(name), _get(p + 8), _get(p + 16, 8), _get(p + 24)))
+            p += 32
+        found = [k for k, o in enumerate(table) if o[0] == want][:1]
+        if not found:
+            found = [k for k, o in enumerate(table) if o[0].startswith(want)]
+            found = [k for n, k in enumerate(found) if not n or only or table[k][1:] != table[found[0]][1:]]
+        if len(found) > 1:
+            return bad(b"option '" + dash + given + b"' is ambiguous; possibilities:"
+                       + b"".join(b" '" + dash + table[k][0] + b"'" for k in found), 0, i + 1)
+        if not found:
+            if only and dash == b"-" and given[:1] in spec:
+                return None
+            return bad(b"unrecognized option '" + dash + given + b"'", 0, i + 1)
+        name, has, flag, val = table[found[0]]
+        full = b"option '" + dash + name + b"' "
+        i += 1
+        if eq:
+            if not has:
+                return bad(full + b"doesn't allow an argument", val, i)
+            _put(V.optarg, arg(i - 1) + len(dash) + len(want) + 1, 8)
+        elif has == 1:
+            if i >= argc:
+                return bad(full + b"requires an argument", val, i, 58 if spec[:1] == b":" else 63)
+            _put(V.optarg, arg(i), 8)
+            i += 1
+        if index:
+            _put(index, found[0])
+        if flag:
+            _put(flag, val)
+            val = 0
+        return leave(val - (val >> 31 << 32), i)
+
+
+_options = _Options()
+
+
+@cfunc
+def getopt(argc, argv, spec):
+    return _options.next(argc, argv, _mem.read_cstr(spec), 0, 0, False)
+
+
+@cfunc
+def getopt_long(argc, argv, spec, longs, index):
+    return _options.next(argc, argv, _mem.read_cstr(spec), longs, index, False)
+
+
+@cfunc
+def getopt_long_only(argc, argv, spec, longs, index):
+    return _options.next(argc, argv, _mem.read_cstr(spec), longs, index, True)
+
+
+# ---------------------------------------------------------------- <regex.h>: the engine is regex.py
+
+_regexes: dict = {}                     # the number in regex_t -> what regcomp was given
+
+
+@cfunc
+def regcomp(preg, pattern, cflags):
+    src = _mem.read_cstr(pattern)
+    try:
+        r = _rx.compile(src, cflags & 0xFFFFFFFF)
+    except _rx.Error as e:
+        return e.code
+    n = max(_regexes, default=0) + 1
+    _regexes[n] = src, cflags & 0xFFFFFFFF
+    _mem.write_bytes(preg, bytes(64))
+    _put(preg, n, 8)
+    _put(preg + 48, r.groups, 8)
+    return 0
+
+
+@cfunc
+def regexec(preg, text, nmatch, pmatch, eflags):
+    what = _regexes.get(_get(preg, 8))
+    if what is None:
+        raise SystemExit("regexec: this regex_t has no expression: not compiled, or freed (UB)")
+    begin = 0
+    if eflags & _rx.STARTEND:
+        begin, end = _get(pmatch), _get(pmatch + 4)
+        s = _mem.read_bytes(text, end)
+    else:
+        s = _mem.read_cstr(text)
+    if what[1] & _rx.NOSUB:
+        nmatch = 0
+    m = _rx.compile(*what).search(s, eflags & 3, nmatch > 1, begin)
+    if m is None:
+        return _rx.NOMATCH
+    if nmatch:
+        m = m[:nmatch] + [(-1, -1)] * (nmatch - len(m))
+        _mem.write_bytes(pmatch, _struct.pack(f"<{2 * nmatch}i", *(x for g in m for x in g)))
+    return 0
+
+
+@cfunc
+def regfree(preg):
+    _regexes.pop(_get(preg, 8), None)
+    _put(preg, 0, 8)
+
+
+@cfunc
+def regerror(code, preg, buf, size):
+    s = _rx.MESSAGES[code].encode() + b"\0" if 0 <= code < len(_rx.MESSAGES) else b"Unknown error\0"
+    if size:
+        _mem.write_bytes(buf, s if len(s) <= size else s[:size - 1] + b"\0")
+    return len(s)
+
+
+
 __all__ = [_n for _n, _f in list(globals().items()) if hasattr(_f, "__cfunc__")] + [
-    _n for _n in list(globals()) if _n.endswith("_gen")]
+    _n for _n in list(globals()) if _n.endswith("_gen")] + ["vars_at"]

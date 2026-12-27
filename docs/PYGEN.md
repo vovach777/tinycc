@@ -209,6 +209,11 @@ Python: cppinsights-подобная генерация (`tools/pyinsights.py`) 
    образе (ELF сам себя описывает, `.symtab` не нужен). pymat: вызов по адресу в `.pycabi`
    → `_c.<имя>(…)`; память — рантайм процесса LibPy (`_c.memory(top)`, куча над стеком);
    запуск — `_c.start(main, nparams, argv)` (argv в куче, `exit`/`atexit`, сброс stdio).
+   Переменные библиотеки (27.12): `VARS` в `posix.py` (`optarg`, `optind`, `opterr`, `optopt`), имя и начальное
+   значение, по 8 байт. pycabi кладёт их в `libpy.a` обычными данными (`.pyvars`), линковщик даёт им место в
+   памяти программы, `_c.vars_at(адрес)` говорит LibPy где; `V.optind` — адрес. Символы `libpy.a` слабые:
+   программа может иметь свой `getline` или `optarg`.
+   `<regex.h>` — `regex.py`, свой движок над байтами: `re` берёт первую подошедшую ветку, а нужна самая длинная.
    Реестр `_FN` регистрируется в `_c.FN` (через него `qsort`, `atexit`). Заголовки —
    из LibPy (`-nostdinc -I lib/py/libpy/include -I include`).
    Гейт: `tests/pygen/tests2.py --gate tests2.pass` — 93 теста tests2 проходят (вывод

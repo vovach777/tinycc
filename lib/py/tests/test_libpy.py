@@ -759,6 +759,22 @@ def test_glibc_cross_include():
             "conflicting types for \u2018timespec_get\u2019",
             "conflicting types for \u2018clock_gettime\u2019",
         ],
+        # POSIX: the layouts of struct option, regex_t and regmatch_t are owned by posix.py.
+        "getopt.h": [
+            "redefinition of \u2018struct option\u2019",
+            "conflicting types for \u2018getopt_long\u2019",
+            "conflicting types for \u2018getopt_long_only\u2019",
+        ],
+        "regex.h": [
+            "redefinition of \u2018struct re_pattern_buffer\u2019",
+            "conflicting types for \u2018regex_t\u2019",
+            "conflicting types for \u2018regmatch_t\u2019",
+            "redeclaration of enumerator \u2018_REG_",
+            "conflicting types for \u2018regcomp\u2019",
+            "conflicting types for \u2018regexec\u2019",
+            "conflicting types for \u2018regerror\u2019",
+            "conflicting types for \u2018regfree\u2019",
+        ],
         # C11 7.29.1: mbstate_t is an implementation-defined complete object type
         # (glibc: __mbstate_t with a union; libpy: one unsigned state word).
         "wchar.h": [
