@@ -2189,6 +2189,7 @@ class Options:
 
 
 CABI_SECTION = ".pycabi"        # the link stub of LibPy's C ABI (tools/pycabi.py)
+VARS_SECTION = ".pyvars"        # and the variables of the library, in the data of the program
 
 
 class Prog:
@@ -2470,6 +2471,8 @@ def materialize(elf_bytes, libpy_root=LIBPY, opts=None):
                    "_lp.bind(M)"]
         for a, data in image:
             pre.append(f"M.buf[{a}:{a + len(data)}] = {bytes(data)!r}")
+        if prog.need_cabi:
+            pre += [f"_c.vars_at({s['addr']})" for s in elf["sections"] if s["name"] == VARS_SECTION]
         pre.append(f"_sp = {top}")
         pre.append(f"_sl = {top - STACK_SIZE}")
         if prog.tls:
