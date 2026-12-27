@@ -500,6 +500,17 @@ for n in getopt getopt_own regex; do
         && echo "PASS $n" || { echo "FAIL $n"; exit 1; }
 done
 
+# addresses at the end of an object of a frame, and outside of it
+for n in frame_ends frame_outside; do
+    $CC -w "$here/$n.c" -o "$t/$n.ref" && "$t/$n.ref" > "$t/${n}_ref.txt"
+    if $LCC -w "$here/$n.c" "$t/libpy.a" -o "$t/$n.elf" && $PYMAT "$t/$n.elf" -o "$t/$n.py" 2> "$t/$n.err"; then
+        PYTHONPATH="$LIBPY" python3 "$t/$n.py" | cmp - "$t/${n}_ref.txt" || { echo "FAIL $n"; exit 1; }
+    elif [ $n = frame_ends ]; then
+        cat "$t/$n.err"; echo "FAIL $n: refused"; exit 1
+    fi
+    echo "PASS $n"
+done
+
 # stages 6, 7: tcc in Python against its native twin, byte by byte; the fixed point
 PYTCC="$PYTCC" sh "$here/selfhost.sh" "$t"
 
