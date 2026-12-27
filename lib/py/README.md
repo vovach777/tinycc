@@ -14,5 +14,9 @@
 
 Программе при запуске нужен этот каталог в `PYTHONPATH`.
 
+Виртуальная ОС поверх LibPy (оболочка, процессы, `cc`, sqlite3, ffmpeg в одном Python) и рецепты, как собирать
+ею и для неё чужие программы: [github.com/vovach777/vos.py](https://github.com/vovach777/vos.py). Её ядро берёт LibPy
+и `tools/pymat.py` отсюда, из ветки `vos`.
+
 Взято из `github.com/vovach777/libpy`, ветка `pygen-cabi`, коммит `00cb292` (22.12.2026), без
 `bundle.py` и `pyelf.py`. Развивается только здесь.
