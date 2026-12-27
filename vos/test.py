@@ -30,6 +30,25 @@ ok("the system itself is not in the file", (tarfile.open(D + "/vos.tar").getname
 ok("status and stderr", vos("echo e >&2; exit 7"), (7, "", "e\n"))
 ok("tcc and scanf", vos(C + "tcc a.c -o a && echo 6 7 8 9 | ./a"), (5, "42\n72\n"))
 ok("a program that needs nothing", vos("-n", "echo 'int main(){return 3;}' > m.c; cc m.c -o m; ./m; echo $?; echo 'int main(int c,char**v){return v[1][0];}' > m.c; cc m.c -o m; ./m A; echo $?")[:2], (0, "3\n65\n"))
+ok("getopt and regex", vos("-n", r"""cat > g.c <<'X'
+#include <stdio.h>
+#include <unistd.h>
+#include <regex.h>
+#include <sys/wait.h>
+int main(int c, char **v)
+{
+    int o, st; regex_t r; regmatch_t m[2];
+    while ((o = getopt(c, v, "e:v")) != -1)
+        if (o == 'e') { o = regcomp(&r, optarg, REG_EXTENDED); if (o) return o; }
+    fflush(stdout);
+    if (!fork()) { printf("child %d %d\n", regexec(&r, "no", 0, 0, 0), optind); regfree(&r); optind = 9; fflush(stdout); _exit(5); }
+    wait(&st);
+    for (; optind < c; optind++)
+        if (!regexec(&r, v[optind], 2, m, 0)) printf("%s %d-%d\n", v[optind], (int)m[1].rm_so, (int)m[1].rm_eo);
+    return WEXITSTATUS(st);
+}
+X
+cc g.c -o g && ./g -v x12y -e '([0-9]+)y' nothing a7y""")[:3], (5, "child 1 4\nx12y 1-3\na7y 1-2\n", ""))
 n = [m for m in tarfile.open(D + "/vos.tar").getnames() if m.startswith(".vos/code")]
 ok("its code is kept", (len(n),), (1,))
 a = vos("echo 2 3 | ./a"); ok("and used", a, (5, "6\n"))
