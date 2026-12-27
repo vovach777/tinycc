@@ -13,11 +13,19 @@ For an access of N bytes:
   (group: root, N, want), unless the root came from outside and the type says aligned;
 * a `claim` refuted by its absolute fact is a compile error (by default).
 
+What a call returns is a fact too: LibPy's allocators (RETURNS), its functions that give back
+an argument (SAME), and the functions of the program, callees first: the meet of the facts at
+every `ret`, a parameter standing for the caller's argument.  Unknown is a root "in".
+
 Forks are decided by the estimator (cost table COST, noise SIGMA, weight 8^depth): outside
 loops a flag computed once at the root (`fast if ok else slow`) or slow; a loop holds no
 forks: it is versioned (one check before it, a fast copy and a slow copy) or slow.  If the
 duplicated code exceeds BUDGET times the function, the function falls back to slow (the
-avalanche).  -fsanitize=alignment: the fork traps instead.
+avalanche).
+
+-fsanitize=alignment: no forks; every access whose address is not proven checks it at the
+access (self.acc_chk), whatever the type says and wherever the cast was: a pointer that came
+through a return, a parameter or memory is a promise too.
 """
 
 import ast
@@ -31,8 +39,15 @@ LAMBDA = 1.0
 BUDGET = 2.0
 LOOP_WEIGHT = 8
 
+# LibPy's functions that return memory: its alignment (alloc.ALIGN, C11 7.22.3), or 0 for
+# "the first argument says".  A failed mmap is -1, no address: nothing may read through it.
+RETURNS = {"malloc": 8, "calloc": 8, "realloc": 8, "strdup": 8, "strndup": 8, "alloca": 16,
+           "mmap": 4096, "aligned_alloc": 0}
+SAME = {"memcpy", "memmove", "memset", "strcpy", "strncpy", "strcat", "strncat"}
+
 EXACT = 1 << 64
 UNKNOWN = (None, 1, 0)
+SELF = ("self", EXACT, 0)       # what a function that calls itself returns, not known yet
 SIZE = {"i8": 1, "u8": 1, "i16": 2, "u16": 2, "i32": 4, "u32": 4, "i64": 8, "u64": 8,
         "f32": 4, "f64": 8}
 
@@ -48,8 +63,10 @@ def mk(root, a, r):
 
 
 def meet(f, g):
-    if f == g:
+    if f == g or g == SELF:
         return f
+    if f == SELF:
+        return g
     if f[0] != g[0]:
         return UNKNOWN
     a = min(f[1], g[1])
@@ -76,6 +93,32 @@ def scale(f, k):
     if f[1] == EXACT:
         return mk(None, EXACT, f[2] * k)
     return mk(None, f[1] * lowbit(k), f[2] * k)
+
+
+def results(prog, gens):
+    """prog.results for the functions whose result somebody uses as an address, callees
+    before callers (a cycle is cut where it is met: unknown there, which is always true)."""
+    by_addr = {g.f.addr: g for g in gens}
+    wanted = {}                             # function -> functions of the program it calls
+    for g in gens:
+        wanted[g.f.addr] = [int(ins.args[1][1:], 16) for ins in g.f.body
+                            if ins.op == "call" and ins.ty in ("u64", "i64") and
+                            ins.args[1].startswith("$")]
+    called = {t for c in wanted.values() for t in c if t in by_addr}
+    done = set()
+    for top in called:
+        stack = [(top, iter(wanted[top]))]
+        done.add(top)
+        while stack:
+            at, it = stack[-1]
+            for t in it:
+                if t in by_addr and t not in done:
+                    done.add(t)
+                    stack.append((t, iter(wanted[t])))
+                    break
+            else:
+                stack.pop()
+                by_addr[at].align_return()
 
 
 class Align:
@@ -178,16 +221,20 @@ class Align:
             slot = self.align_slot(a[0])
             if slot is not None:
                 st[slot] = self.align_operand(st, a[1]) if SIZE.get(ty) == 8 else UNKNOWN
+        elif op == "arg":
+            st["#" + a[0]] = self.align_operand(st, a[1])
         elif op == "call":
+            args = {k: st.pop(k) for k in [k for k in st if k.startswith("##")]}
             if ins.ty != "void":
-                st[a[0]] = self.align_new_root(st, ("call", i), "in", i)
+                f = self.align_result(ins, args)
+                st[a[0]] = f if f is not None else self.align_new_root(st, ("call", i), "in", i)
             # the callee cannot change Python variables; registers are not values after
         elif op == "vastart":
             st[a[0]] = mk(None, 16, 0)
         elif op == "claim":
             n = int(a[1][1:])
             f = st.get(a[0], UNKNOWN)
-            if f[0] is None and f[1] >= n and f[2] % n == 0:
+            if f == SELF or f[0] is None and f[1] >= n and f[2] % n == 0:
                 pass                                            # proven
             elif f[0] is None and f[2] % min(f[1], n):
                 if record is not None:
@@ -200,8 +247,53 @@ class Align:
             if d and d.startswith("r"):
                 st[d] = UNKNOWN
 
+    def align_result(self, ins, args):
+        """The fact about the result of a call, None when nothing is known."""
+        if ins.ty not in ("u64", "i64") or not ins.args[1].startswith("$"):
+            return None
+        addr = int(ins.args[1][1:], 16)
+        nm = None if addr in self.prog.funcs else self.prog.cabi.get(addr)
+        if nm in SAME:
+            f = args.get("##0", UNKNOWN)
+        elif nm in RETURNS:
+            n = RETURNS[nm]
+            if not n:                                       # aligned_alloc(n, size)
+                root, A, n = args.get("##0", UNKNOWN)
+                n = max(n, 8) if root is None and A == EXACT and n and n & n - 1 == 0 else 8
+            return mk(None, n, 0)
+        else:
+            f = self.prog.results.get(addr)
+            if f is None or f == SELF:
+                return f
+            if f[0] is not None:                            # a parameter of the callee
+                k = [slot for slot, _ in self.prog.funcs[addr].params].index(f[0][1])
+                f = add(args.get(f"##{k}", UNKNOWN), mk(None, f[1], f[2]))
+        # less than a pointer promises anyway: the type says more
+        return f if f[0] is not None or f[1] >= 8 or f[2] % f[1] else None
+
+    def align_return(self):
+        """prog.results of the function: a fact whose root is None or a parameter.  A call of
+        itself is SELF at first, then what came out, until it comes out again."""
+        self.prepare()
+        me, results = self.f.addr, self.prog.results
+        results[me] = SELF
+        while True:
+            self.align_analyze()
+            out = SELF
+            for f in self.ret_fact.values():
+                if f[0] is not None and f[0][0] != "param" and f != SELF:
+                    f = UNKNOWN
+                out = meet(out, f)
+            if out in (UNKNOWN, SELF):                      # SELF: no way out of it
+                del results[me]
+                return
+            if out == results[me]:
+                return
+            results[me] = out
+
     def align_analyze(self):
-        """Facts at every access through a register (self.acc_fact) by a forward fixpoint."""
+        """Facts at every access through a register (self.acc_fact) and at every `ret`
+        (self.ret_fact) by a forward fixpoint."""
         self.roots = {}
         self.refuted = []
         n = len(self.blocks)
@@ -234,6 +326,7 @@ class Align:
                     if t not in work:
                         work.append(t)
         self.acc_fact = {}
+        self.ret_fact = {}
         self.refuted = []
         for k in range(n):
             if ins_state[k] is None:
@@ -242,6 +335,8 @@ class Align:
             blk = self.blocks[k]
             for i in range(blk.start, blk.end):
                 self.align_step(st, i, body[i], self.acc_fact)
+                if body[i].op == "ret" and body[i].args:
+                    self.ret_fact[i] = self.align_operand(st, body[i].args[0])
 
     # ------------------------------------------------------------ decisions
 
@@ -256,6 +351,20 @@ class Align:
         body = self.f.body
         self.acc_dec = {}
         self.groups = {}                    # (root, N, want) -> [(i, unit, w)]
+        self.flag_of = {}                   # group -> flag variable
+        self.flags_at = {}                  # root -> [group]
+        self.unit_choice = {}               # (group, None) -> 'flag'|'slow'
+        self.ver_groups = {}                # loop -> {group: [weights]}
+        self.acc_chk = {}                   # access -> the alignment to check, sanitizer
+        if opts.sanitize:
+            for i, (root, A, r) in self.acc_fact.items():
+                n, tag = SIZE[body[i].ty], body[i].args[2]
+                proven = min(A, n) if root is None and r % min(A, n) == 0 else 1
+                c = min(int(tag[1:]), n)
+                self.acc_dec[i] = "fast" if max(proven, c) >= n else "slow"
+                if c > proven:
+                    self.acc_chk[i] = c
+            return
         heavy = not hasattr(self, "loops")
         for i, f in self.acc_fact.items():
             ins = body[i]
@@ -281,7 +390,7 @@ class Align:
             if A < n:
                 self.acc_dec[i] = "fast" if typed and info["kind"] == "in" else "slow"
                 continue
-            if heavy and not opts.sanitize:
+            if heavy:
                 self.acc_dec[i] = "slow"                # a state machine: no loop structure
                 continue
             # the fork is hoisted to the outermost loop around the access that does not
@@ -301,15 +410,6 @@ class Align:
             g = (root, n, (-r) % n)
             self.groups.setdefault(g, []).append((i, unit, w))
             self.acc_dec[i] = ("fork", g, unit)
-        self.flag_of = {}                   # group -> flag variable
-        self.flags_at = {}                  # root -> [group]
-        self.unit_choice = {}               # (group, None) -> 'flag'|'slow'|'trap'
-        self.ver_groups = {}                # loop -> {group: [weights]}
-        if opts.sanitize:
-            for g in self.groups:
-                self.unit_choice[(g, None)] = "trap"
-                self.flags_at.setdefault(g[0], []).append(g)
-            return
         # outside loops: a flag or slow, per group
         for g, accs in self.groups.items():
             outside = [w for i, u, w in accs if u is None]
@@ -346,7 +446,7 @@ class Align:
         """Groups whose flag is computed at their root (after the decisions)."""
         self.flags_at = {}
         for g in self.groups:
-            need = self.unit_choice.get((g, None)) in ("flag", "trap") or \
+            need = self.unit_choice.get((g, None)) == "flag" or \
                 any(h in self.versioned and g in self.ver_groups.get(h, {})
                     for h in self.versioned)
             if need:
@@ -362,14 +462,7 @@ class Align:
             _, n, want = g
             test = ast.Compare(ast.BinOp(value, ast.BitAnd(), ast.Constant(n - 1)), [ast.Eq()],
                                [ast.Constant(want)])
-            if self.unit_choice.get((g, None)) == "trap":
-                info = self.roots[root]
-                self.helpers.add("_align_trap")
-                out.append(ast.If(ast.UnaryOp(ast.Not(), test), [ast.Expr(ast.Call(
-                    ast.Name("_align_trap", ast.Load()),
-                    [value, ast.Constant(n), ast.Constant(self.where(info["line"]))], []))], []))
-            else:
-                out.append(ast.Assign([ast.Name(self.flag_of[g], ast.Store())], test))
+            out.append(ast.Assign([ast.Name(self.flag_of[g], ast.Store())], test))
         return out
 
     def access_kind(self, i):
@@ -380,15 +473,20 @@ class Align:
         _, g, unit = d
         if unit is None:
             c = self.unit_choice.get((g, None), "slow")
-            if c == "trap":
-                return "fast"
             if c == "flag" and g in self.flag_of:
                 return self.flag_of[g]
             return "slow"
-        if self.sanitize:
-            return "fast"
         mode = self.ver_mode.get(unit)
         return "fast" if mode == "fast" else "slow"
+
+    def align_checked(self, i, node, c, n):
+        """The address `node` of access i (n bytes), checked for alignment c."""
+        self.helpers.add("_align_check")
+        info = self.roots.get(self.acc_fact.get(i, UNKNOWN)[0])
+        cast = f", cast at {self.where(info['line'])}" if info and info["kind"] == "claim" else ""
+        return ast.Call(ast.Name("_align_check", ast.Load()),
+                        [node, ast.Constant(c), ast.Constant(n),
+                         ast.Constant(self.where(self.f.body[i].line)), ast.Constant(cast)], [])
 
     def where(self, line):
         return f"{self.f.file or '?'}:{line or '?'}"

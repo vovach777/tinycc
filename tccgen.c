@@ -4396,6 +4396,7 @@ ST_FUNC void vstore(void)
         /* structure assignment : generate memcpy */
 #ifdef TCC_TARGET_PY
         int is_volatile = (ft | vtop->type.t) & VT_VOLATILE;
+        py_copy_align(vtop - 1, vtop);
 #endif
         size = type_size(&vtop->type, &align);
         /* destination, keep on stack() as result */
@@ -7266,12 +7267,15 @@ ST_FUNC void unary(void)
             } else {
                 vtop->r &= ~VT_LVAL; /* no lvalue */
             }
-            /* check if direct call to malloc() -> void* aligned to max_align_t */
+#ifndef TCC_TARGET_PY
+            /* check if direct call to malloc() -> void* aligned to max_align_t
+               (PY: the name proves nothing, pymat knows whose malloc it is) */
             if ((vtop->r & (VT_VALMASK | VT_SYM)) == (VT_CONST | VT_SYM) && vtop->sym) {
                 const char *cname = get_tok_str(vtop->sym->v, NULL);
                 if (cname && strcmp(cname, "malloc") == 0)
                     is_malloc_call = 1;
             }
+#endif
             /* get return type */
             s = vtop->type.ref;
             next();

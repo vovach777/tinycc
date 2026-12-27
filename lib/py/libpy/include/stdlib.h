@@ -8,6 +8,8 @@
 void *malloc(size_t n);
 void *calloc(size_t n, size_t sz);
 void *realloc(void *p, size_t n);
+void *aligned_alloc(size_t align, size_t n);
+int posix_memalign(void **res, size_t align, size_t n);
 void free(void *p);
 void exit(int n);
 void abort(void);

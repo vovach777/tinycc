@@ -173,6 +173,14 @@ def realloc(p, n):
 
 
 @cfunc
+def aligned_alloc(align, n):
+    if align <= 0 or align & align - 1:
+        _lc._set_errno(22)      # EINVAL
+        return 0
+    return _heap.memalign(align, n)
+
+
+@cfunc
 def free(p):
     if p:
         _heap.free(p)

@@ -378,6 +378,7 @@ class FuncGen(Align):
         self.regs = {}          # reg name -> pending Val (not yet emitted)
         self.uses = {}          # (reg, def index) -> number of uses
         self.slot_types = {}
+        self.prepared = False
 
     # register def/use bookkeeping: a def is inlined into its single use when
     # nothing between them writes what it reads
@@ -1312,16 +1313,64 @@ class FuncGen(Align):
             out.append(ast.If(ast.Compare(name(info["cont"]), [ast.Eq()], [const(k + 1)]), go, []))
         return out
 
-    def gen(self):
+    def prepare(self):
+        """What the facts of a function stand on: its blocks and which slots live in memory."""
         f = self.f
+        if self.prepared:
+            return
+        self.prepared = True
         self.sj_sites = {i for i, ins in enumerate(f.body) if ins.op == "call"
                          and ins.args[1].startswith("$")
                          and self.prog.cabi.get(int(ins.args[1][1:], 16)) in SETJMP}
         self.alloca_sites = {i for i, ins in enumerate(f.body) if ins.op == "call"
                              and ins.args[1].startswith("$")
                              and self.prog.cabi.get(int(ins.args[1][1:], 16)) == "alloca"}
-        heavy = any(ins.op == ".goto" for ins in f.body) or bool(self.sj_sites)
+        self.heavy = any(ins.op == ".goto" for ins in f.body) or bool(self.sj_sites)
         self.build_cfg()
+        # frame objects whose address is taken live in memory
+        taken = {int(ins.args[1][1:]) for ins in f.body
+                 if ins.op == "addr" and ins.args[1].startswith("L")}
+        # tcc reuses frame slots across scopes: one object per (offset, size)
+        objects = sorted(set(f.locals + [(int(slot[1:]), 8) for slot, _ in f.params]))
+        self.slot_acc = {}                  # offset -> {(size, is store)}
+        kinds = {}                          # offset -> {accessed as a float?}
+        for ins in f.body:
+            if ins.op in ("ld", "st"):
+                ref = (ins.args[1] if ins.op == "ld" else ins.args[0]).strip("[]")
+                if ref.startswith("L"):
+                    self.slot_acc.setdefault(int(ref[1:]), set()).add(
+                        (TYPE_SIZE[ins.ty], ins.op == "st"))
+                    kinds.setdefault(int(ref[1:]), set()).add(ins.ty in FLOAT_TYPES)
+        for slot, ty in f.params:
+            kinds.setdefault(int(slot[1:]), set()).add(ty in FLOAT_TYPES)
+        # float and integer in one place (a union): a Python variable would hold the
+        # value of the wrong type, memory holds the bits
+        self.slot_punned = {o for o, k in kinds.items() if len(k) > 1}
+        taken_s = sorted(taken)
+        self.mem_objects = [(o, o + n) for o, n in objects
+                            if bisect.bisect_left(taken_s, o) < bisect.bisect_left(taken_s, o + n)
+                            or self.overlapped(o, n)]
+        self.frame_spans = []               # the same, merged and in order, for in_frame
+        for lo, hi in sorted(self.mem_objects):
+            if self.frame_spans and lo <= self.frame_spans[-1][1]:
+                self.frame_spans[-1][1] = max(hi, self.frame_spans[-1][1])
+            else:
+                self.frame_spans.append([lo, hi])
+        # the frame holds these and nothing else; a piece keeps its place modulo 16
+        self.frame_to, at = [], 0           # what to add to an offset of the piece
+        for lo, hi in reversed(self.frame_spans):
+            at -= hi - lo
+            at -= (at - lo) % 16
+            self.frame_to.append(at - lo)
+        self.frame_to.reverse()
+        self.frame_size = -at + 15 & -16
+        # nobody of the program below: the stack need not be spared
+        self.leaf = not any(ins.op == "call" and not self.lib_call(ins) for ins in f.body)
+
+    def gen(self):
+        f = self.f
+        self.prepare()
+        heavy = self.heavy
         self.liveness()
         for i in sorted(self.sj_sites):
             self.check_setjmp(i)
@@ -1359,40 +1408,10 @@ class FuncGen(Align):
         self.slot_mixed = {v for v, ws in widths.items() if len(ws) > 1 and
                            max(ws) > min(INT_TYPES.get(t, (64,))[0] for t in stored.get(v, {"u64"}))}
         self.slot_widths = {}
-        # frame objects whose address is taken live in memory
-        taken = {int(ins.args[1][1:]) for ins in f.body
-                 if ins.op == "addr" and ins.args[1].startswith("L")}
-        # tcc reuses frame slots across scopes: one object per (offset, size)
-        objects = sorted(set(f.locals + [(int(slot[1:]), 8) for slot, _ in f.params]))
-        self.slot_acc = {}                  # offset -> {(size, is store)}
-        kinds = {}                          # offset -> {accessed as a float?}
-        for ins in f.body:
-            if ins.op in ("ld", "st"):
-                ref = (ins.args[1] if ins.op == "ld" else ins.args[0]).strip("[]")
-                if ref.startswith("L"):
-                    self.slot_acc.setdefault(int(ref[1:]), set()).add(
-                        (TYPE_SIZE[ins.ty], ins.op == "st"))
-                    kinds.setdefault(int(ref[1:]), set()).add(ins.ty in FLOAT_TYPES)
-        for slot, ty in f.params:
-            kinds.setdefault(int(slot[1:]), set()).add(ty in FLOAT_TYPES)
-        # float and integer in one place (a union): a Python variable would hold the
-        # value of the wrong type, memory holds the bits
-        self.slot_punned = {o for o, k in kinds.items() if len(k) > 1}
-        taken_s = sorted(taken)
-        self.mem_objects = [(o, o + n) for o, n in objects
-                            if bisect.bisect_left(taken_s, o) < bisect.bisect_left(taken_s, o + n)
-                            or self.overlapped(o, n)]
-        self.frame_spans = []               # the same, merged and in order, for in_frame
-        for lo, hi in sorted(self.mem_objects):
-            if self.frame_spans and lo <= self.frame_spans[-1][1]:
-                self.frame_spans[-1][1] = max(hi, self.frame_spans[-1][1])
-            else:
-                self.frame_spans.append([lo, hi])
         self.uses_memory = bool(self.mem_objects) or any(
             ins.op in ("copy", "vastart", "vla") or bool(self.alloca_sites) or (ins.op in ("ld", "st") and not
                                  (ins.args[1] if ins.op == "ld" else ins.args[0]).startswith("[L"))
             or (ins.op == "addr" and ins.args[1].startswith("$")) for ins in f.body)
-        self.frame_size = (f.frame + 15) & -16 if self.mem_objects else 0
         loaded = {v for v in loaded if not any(lo <= int(v[1:]) * (-1 if v[0] == "v" else 1) < hi
                                                for lo, hi in self.mem_objects)} \
             if self.mem_objects else loaded
@@ -1406,7 +1425,7 @@ class FuncGen(Align):
         self.big = False
         if self.frame_size:
             self.prog.need_cabi = True          # the heap
-            self.big = self.frame_size > FRAME_LIMIT
+            self.big = self.frame_size > self.stack_limit()
             if self.big:
                 self.helpers.add("_big")
                 self.pro = ast.parse(
@@ -1424,8 +1443,7 @@ class FuncGen(Align):
             pro = []
             for slot, ty in f.params:
                 if self.in_frame(slot):
-                    pro.append(self.lp.use(f"st.{ty}", [binop(name("_fb"), ast.Add(),
-                                                              const(int(slot[1:]))),
+                    pro.append(self.lp.use(f"st.{ty}", [self.in_mem(int(slot[1:])),
                                                         name(slot_var(slot))], stmt=True))
             init = pro + init
         elif self.sj_sites:
@@ -1493,7 +1511,7 @@ class FuncGen(Align):
         elif op == "ld" and a[0] == "sp":       # leave the scope of a VLA
             base = a[1].strip("[]")
             node = name(slot_var(base)) if not self.in_frame(base) else \
-                self.lp.use("ld.u64", [binop(name("_fb"), ast.Add(), const(int(base[1:])))])
+                self.lp.use("ld.u64", [self.in_mem(int(base[1:]))])
             goto = i and self.f.body[i - 1].op == ".goto"
             self.flush_reads("mem")             # the array may be freed: read it before
             self.helpers.add("_vla_back")
@@ -1507,7 +1525,8 @@ class FuncGen(Align):
                 [ast.Tuple([name("_hs", True), name("_vp", True)], ast.Store())],
                 ast.Call(name("_vla"), [
                     name("_hs"), self.operand(a[1]).node, const(max(int(a[2][1:]), 16)),
-                    ast.Constant(self.where(ins.line)), const(self.sj_vla)], [])))
+                    ast.Constant(self.where(ins.line)), const(self.sj_vla),
+                    const(self.stack_limit())], [])))
         elif op == "vlasize":
             self.helpers.add("_vla_size")
             x, y = self.operand(a[1]), self.operand(a[2])
@@ -1574,7 +1593,7 @@ class FuncGen(Align):
             if ref.startswith("L"):
                 if not self.in_frame(ref):
                     raise PymatError(f"{self.f.name}: address of {ref} outside any local")
-                v = Val(binop(name("_fb"), ast.Add(), const(int(ref[1:]))), "u64", frozenset())
+                v = Val(self.in_mem(int(ref[1:])), "u64", frozenset())
             elif ref.startswith("$"):
                 v = self.prog.symbol(int(ref[1:], 16))
                 if int(ref[1:], 16) in self.prog.cabi:
@@ -1586,7 +1605,12 @@ class FuncGen(Align):
             d, s_ = self.operand(a[0]), self.operand(a[1])
             n = int(a[2][1:])
             self.flush_reads("mem")
-            self.stmts.append(self.lp.use("mem.copy", [d.node, s_.node, const(n)], stmt=True))
+            nodes = [d.node, s_.node]
+            if self.sanitize:
+                for k, tag in enumerate(a[3:5]):
+                    if int(tag[1:]) > 1:
+                        nodes[k] = self.align_checked(i, nodes[k], int(tag[1:]), n)
+            self.stmts.append(self.lp.use("mem.copy", [*nodes, const(n)], stmt=True))
         elif ty in FLOAT_TYPES and op in ("add", "sub", "mul", "div", "neg") or \
                 op in CMP_OPS and ty in FLOAT_TYPES:
             self.float_op(i, ins)
@@ -1703,7 +1727,7 @@ class FuncGen(Align):
             size, self.call_args = self.call_args.pop(0).node, {}
             self.materialize(a[0], Val(ast.Call(name("_alloca"), [
                 name("_ha"), size, ast.Constant(self.where(ins.line)),
-                const(bool(self.f.vlas))], []), "u64", frozenset()))
+                const(-1 if self.f.vlas else self.stack_limit())], []), "u64", frozenset()))
             return
         args = [self.call_args.pop(k).node for k in sorted(self.call_args)]
         self.call_args = {}
@@ -1766,6 +1790,22 @@ class FuncGen(Align):
                     return True
         return False
 
+    def lib_call(self, ins):
+        """A call into LibPy which does not call the program back."""
+        if not ins.args[1].startswith("$"):
+            return False
+        addr = int(ins.args[1][1:], 16)
+        return addr not in self.prog.funcs and \
+            self.prog.cabi.get(addr, "qsort") not in CALLS_BACK
+
+    def stack_limit(self):
+        return STACK_SIZE if self.leaf else FRAME_LIMIT
+
+    def in_mem(self, off):
+        """`_fb` plus the place in the frame of the local at `off`."""
+        k = bisect.bisect_right(self.frame_spans, off, key=lambda s: s[0]) - 1
+        return binop(name("_fb"), ast.Add(), const(off + self.frame_to[k]))
+
     def in_frame(self, ref):
         """Local L<off> lives in the frame memory (its object has its address taken)."""
         off = int(ref[1:])
@@ -1778,7 +1818,7 @@ class FuncGen(Align):
                 "u64": 8, "f32": 4, "f64": 8}[ty]
         if base.startswith("L"):
             off = int(base[1:])
-            addr = Val(binop(name("_fb"), ast.Add(), const(off)), "u64", frozenset())
+            addr = Val(self.in_mem(off), "u64", frozenset())
             aligned = off % size == 0          # the frame base is 16-aligned
         elif base.startswith("$"):
             v = int(base[1:], 16)
@@ -1797,6 +1837,8 @@ class FuncGen(Align):
             if k not in ("fast", "slow"):
                 return addr, (k, f"{kind}.{ty}", f"{kind}u.{ty}")
             aligned = k == "fast"
+            if i in self.acc_chk:
+                addr = Val(self.align_checked(i, addr.node, self.acc_chk[i], size), addr.norm, addr.reads)
         return addr, f"{kind if aligned else kind + 'u'}.{ty}"
 
     # ------------------------------------------------------------ floating point
@@ -1900,11 +1942,13 @@ class FuncGen(Align):
         return binop(y.node, ast.BitAnd(), const(w - 1))
 
 
-# The stack belongs to a module, so it is small: 64 frames of 256 bytes.  A frame or an
-# array over FRAME_LIMIT goes straight to the heap, small ones when the stack is full
-# (tcc: 85% of the calls have a frame up to 256 bytes, 16 frames deep is typical).
-FRAME_LIMIT = 256
-STACK_SIZE = 64 * FRAME_LIMIT
+# The stack belongs to a module, so it is small.  A frame or an array over FRAME_LIMIT goes
+# straight to the heap, to spare the room for those below; a leaf has nobody below and may
+# take all of it.  When the stack is full the function runs on a new piece.
+FRAME_LIMIT = 2048
+STACK_SIZE = 16384
+# LibPy's functions that call the program: who calls them is no leaf
+CALLS_BACK = {"qsort", "bsearch", "raise", "kill", "exit", "pthread_create", "pthread_once"}
 
 HELPERS = {
     "_f32": """
@@ -1965,10 +2009,12 @@ def _va_pack(va, ha):
         a += 8
     return p
 """,
-    "_align_trap": """
-def _align_trap(a, n, where):
-    raise SystemExit(f"pygen: misaligned address 0x{a:x} for a {n}-byte access "
-                     f"(-fsanitize=alignment, cast at {where})")
+    "_align_check": """
+def _align_check(a, c, n, where, cast):
+    if a & c - 1:
+        raise SystemExit(f"pygen: {where}: misaligned address 0x{a:x}, {a % c} mod {c}, for a {n}-byte "
+                         f"access (-fsanitize=alignment{cast})")
+    return a
 """,
     "_f2i_trap": """
 def _f2i_trap(x, lo, hi, where):
@@ -2006,12 +2052,12 @@ def _big(n, where):
     return b
 """,
     "_alloca": """
-def _alloca(ha, n, where, heap=False):
+def _alloca(ha, n, where, lim=@LIMIT@):
     # on the stack while there is room, else in the heap until the function returns
-    # (heap: always; leaving the scope of a variable length array would free the stack)
+    # (lim -1: always; leaving the scope of a variable length array would free the stack)
     global _sp
     p = _sp - n & -16
-    if n <= @LIMIT@ and p >= _sl and not heap:
+    if n <= lim and p >= _sl:
         _sp = p
         return p
     b = _c.malloc(n + 16)
@@ -2021,14 +2067,14 @@ def _alloca(ha, n, where, heap=False):
     return b + 15 & -16
 """.replace("@LIMIT@", str(FRAME_LIMIT)),
     "_vla": """
-def _vla(hs, n, align, where, track):
+def _vla(hs, n, align, where, track, lim):
     # (hs, address).  hs: the arrays in the heap, newest first, (address, _sp, block,
     # older); with setjmp (track) those on the stack too, block 0
     global _sp
     if hs and hs[0] is None:
         hs = _vla_back(hs, hs[1])
     p = _sp - n & -align
-    if n <= @LIMIT@ and p >= _sl:
+    if n <= lim and p >= _sl:
         if track:
             hs = (p, _sp, 0, hs)
         _sp = p
@@ -2038,7 +2084,7 @@ def _vla(hs, n, align, where, track):
         raise SystemExit(f"pygen: out of memory: a variable length array of {n} bytes at {where}")
     p = b + align - 1 & -align
     return (p, _sp, b, hs), p
-""".replace("@LIMIT@", str(FRAME_LIMIT)),
+""",
     "_vla_back": """
 def _vla_level(hs, v):
     # the stack pointer when v, the address of an array or a saved _sp, was current
@@ -2161,6 +2207,7 @@ class Prog:
                     if nm:
                         self.cabi[sec["addr"] + pos] = nm.decode()
                     pos += len(nm) + 1
+        self.results = {}           # function -> the fact about what it returns (pyalign)
         self.need_fn = False
         self.need_cabi = False
         # a program with tasks: thrd_create, pthread_create are called or their address taken
@@ -2214,6 +2261,7 @@ def analyze(elf_bytes, libpy_root=LIBPY, opts=None):
     helpers = set()
     prog = Prog(elf, funcs)
     gens = [FuncGen(f, helpers, lp, prog, opts) for f in funcs]
+    pyalign.results(prog, gens)
     defs = [g.gen() for g in gens]
     return elf, funcs, gens, defs, prog, lp, helpers
 
@@ -2484,7 +2532,7 @@ def main(argv):
     ap.add_argument("--libpy", default=LIBPY,
                     help="LibPy root (default: lib/py of this tree)")
     ap.add_argument("-fsanitize", dest="sanitize", default="",
-                    help="alignment: a fork traps on a misaligned address")
+                    help="alignment: every access through a pointer checks its address")
     ap.add_argument("-Walign", action="store_true",
                     help="report casts whose alignment the compiler turned into a fork or slow path")
     ap.add_argument("--align-refuted", choices=("error", "warn"), default="error")

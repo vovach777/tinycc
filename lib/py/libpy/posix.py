@@ -240,6 +240,18 @@ def mmap(addr, n, prot, flags, fd, off):
 
 
 @cfunc
+def posix_memalign(res, align, n):
+    """The error is the result, errno stays."""
+    if align < 8 or align & align - 1:
+        return _errno.EINVAL
+    p = _heap.memalign(align, n)
+    if not p:
+        return _errno.ENOMEM
+    _mem.write_bytes(res, p.to_bytes(8, "little"))
+    return 0
+
+
+@cfunc
 @_posix
 def munmap(addr, n):
     """The whole mapping, not a part of it."""

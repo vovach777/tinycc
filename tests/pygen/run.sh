@@ -144,7 +144,78 @@ if PYTHONPATH="$LIBPY" python3 "$t/trap.py" 2>"$t/trap.err"; then
 fi
 grep -q "misaligned address .* 4-byte access (-fsanitize=alignment" "$t/trap.err" \
     && echo "PASS align_trap" || { cat "$t/trap.err"; exit 1; }
+# the same promise broken where the cast is not: a return, a parameter, memory, a loop,
+# assume_aligned — gcc's sanitizer names every one, ours must too, and nothing when it holds
+for off in 1 0; do
+    $CC -w -O0 -DOFF=$off -fsanitize=alignment "$here/align_escape.c" -o "$t/esc$off.ref"
+    $PYTCC -w -DOFF=$off -nostdlib "$here/align_escape.c" -o "$t/esc$off.elf"
+    $PYMAT -fsanitize=alignment "$t/esc$off.elf" -o "$t/esc$off.py"
+done
+bad=""; n=0; a=""
+for way in 0 1 2 3 4 5 6 7 8 9 10 11; do
+    for off in 1 0; do
+        ref=-; ! "$t/esc$off.ref" $a 2>&1 | grep -q "runtime error" || ref=trap
+        got=-; rc=0; PYTHONPATH="$LIBPY" python3 "$t/esc$off.py" $a > "$t/esc.txt" 2>&1 || rc=$?
+        if grep -q "misaligned address .*-fsanitize=alignment" "$t/esc.txt"; then got=trap
+        elif [ $rc != 0 ]; then got="exit $rc"; fi
+        n=$((n + 1)); [ "$ref" = "$got" ] || bad="$bad
+    way $way, off $off: gcc $ref, pygen $got"
+    done
+    a="$a x"
+done
+[ -z "$bad" ] && echo "PASS align_escape: $n/$n" || { echo "FAIL align_escape:$bad"; exit 1; }
+# memory from an allocator is aligned, also behind wrappers and `void *`: -Walign names the
+# lines marked UNPROVEN and no other
+$CC -w "$here/alloc_align.c" -o "$t/aa.ref" && "$t/aa.ref" > "$t/aa_ref.txt"
+$PYTCC -w -nostdlib -nostdinc -I"$LIBPY/libpy/include" "$here/alloc_align.c" "$t/libpy.a" -o "$t/aa.elf"
+$PYMAT -Walign "$t/aa.elf" -o "$t/aa.py" 2>"$t/aa.err" || { cat "$t/aa.err"; exit 1; }
+PYTHONPATH="$LIBPY" python3 "$t/aa.py" > "$t/aa_our.txt"
+grep -n UNPROVEN "$here/alloc_align.c" | grep -v "^[1-9]:" | cut -d: -f1 > "$t/aa_want"
+sed -n 's/.*alloc_align.c:\([0-9]*\): alignment.*not proven.*/\1/p' "$t/aa.err" | sort -nu > "$t/aa_got"
+$PYTCC -w -DOWN -nostdlib "$here/alloc_align.c" "$t/libpy.a" -o "$t/own.elf"
+if $PYMAT "$t/own.elf" -o "$t/own.py" 2>"$t/own.err"; then
+    echo "FAIL alloc_align: a crooked malloc of the program's own compiled"; exit 1
+fi
+grep -q "claims alignment 8, but the address .* 4 mod 8" "$t/own.err" || { cat "$t/own.err"; exit 1; }
+# the table of the translator against the allocators themselves
+PYTHONPATH="$LIBPY:$top/tools:$t" python3 - <<'PY'
+import random, pyalign, aa
+from libpy import cabi as c
+r = random.Random(1)
+live = []
+for k in range(3000):
+    n = r.choice((0, 1, 7, 8, 9, 24, 100, 255, 256, 1000, 5000))
+    al = 1 << r.randrange(0, 13)
+    s = c._heap.malloc(16)
+    aa.M.buf[s:s + 4] = b"abc\0"
+    got = {"malloc": c.malloc(n), "calloc": c.calloc(n, 3), "realloc": c.realloc(c.malloc(5), n + 1),
+           "strdup": c.strdup(s), "strndup": c.strndup(s, 2), "aligned_alloc": c.aligned_alloc(al, n)}
+    if k % 100 == 0:
+        got["mmap"] = c.mmap(0, n + 1, 3, 0x22, -1, 0)
+    for nm, p in got.items():
+        want = pyalign.RETURNS[nm] or max(al, 8)
+        assert p and p % want == 0, (nm, n, al, p)
+        if nm != "mmap":
+            live.append(p)
+    while len(live) > 60:
+        c.free(live.pop(r.randrange(len(live))))
+assert set(got) | {"alloca", "mmap"} == set(pyalign.RETURNS), "a name without a check"
+d = c._heap.malloc(64)
+aa.M.buf[d:d + 8] = b"ab\0ab\0\0\0"
+for nm in sorted(pyalign.SAME):
+    a = (d, d + 3) if nm in ("strcpy", "strcat") else (d, 0, 4) if nm == "memset" else (d, d + 3, 2)
+    assert getattr(c, nm)(*a) == d, nm
+PY
+cmp "$t/aa_ref.txt" "$t/aa_our.txt" && cmp "$t/aa_want" "$t/aa_got" && echo "PASS alloc_align" \
+    || { echo "FAIL alloc_align: unproven lines, wanted" $(cat "$t/aa_want") "got" $(cat "$t/aa_got"); exit 1; }
 
+# frames: only what lives in memory; a leaf may take the whole stack
+$CC -w "$here/frames.c" -o "$t/frames.ref" && "$t/frames.ref" > "$t/frames_ref.txt"
+$PYTCC -w -nostdlib -nostdinc -I"$LIBPY/libpy/include" "$here/frames.c" "$t/libpy.a" -o "$t/frames.elf"
+$PYMAT "$t/frames.elf" -o "$t/frames.py"
+PYTHONPATH="$LIBPY" python3 "$t/frames.py" > "$t/frames_our.txt"
+cmp "$t/frames_ref.txt" "$t/frames_our.txt" && python3 "$here/frames_check.py" "$here/frames.c" "$t/frames.py" \
+    && echo "PASS frames" || { echo "FAIL frames"; exit 1; }
 # stage 6: float and double — operators, conversions, memory, calls, `...` over
 # boundary values (signed zeros, subnormals, inf, NaN) against gcc
 python3 "$here/gen_flt.py" "$t"

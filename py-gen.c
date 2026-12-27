@@ -43,8 +43,8 @@
  *    ld.u64 sp, [L<off>]           give it back
  *    vla sp, rS, #<align>          a variable length array of rS bytes on the stack
  *    vlasize rD, rN, rE            its size: length * element size; length <= 0 traps
- *    copy rD, rS, #size            struct copy (memmove)
- *    ld/st through a register end with `, a<N>` (aligned by type) or `, u<N>`
+ *    copy rD, rS, #size, <tD>, <tS>   struct copy (memmove), the tags of both sides
+ *    ld/st through a register end with the tag `, a<N>` (aligned by type) or `, u<N>`
  *    (poisoned, known alignment N)
  *    ld, st and copy of a volatile object end with `, volatile` (after the alignment):
  *    each is done exactly once, in this order with the other volatile ones, whatever a
@@ -809,10 +809,20 @@ ST_FUNC void gfunc_epilog(void)
     py_emit(".end %d", (-loc + 7) & -8);
 }
 
+/* the alignment tags of the two structures, taken while they still have types */
+static char py_copy_tag[2][16];
+
+ST_FUNC void py_copy_align(SValue *dst, SValue *src)
+{
+    py_align_tag(py_copy_tag[0], sizeof py_copy_tag[0], dst);
+    py_align_tag(py_copy_tag[1], sizeof py_copy_tag[1], src);
+}
+
 static void py_copy(int size, const char *vol)
 {
     gv2(RC_INT, RC_INT);
-    py_emit("copy r%d, r%d, #%d%s", vtop[-1].r & VT_VALMASK, vtop->r & VT_VALMASK, size, vol);
+    py_emit("copy r%d, r%d, #%d%s%s%s", vtop[-1].r & VT_VALMASK, vtop->r & VT_VALMASK, size,
+            py_copy_tag[0], py_copy_tag[1], vol);
     vpop();
     vpop();
 }
