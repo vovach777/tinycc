@@ -877,8 +877,6 @@ class Image:
 
     def arguments(self, nparams, argv):
         """argc, argv, envp"""
-        if not nparams:                         # and there may be no heap to lay them out in
-            return ()
         mem, heap = self.mods["cabi"]._mem, self.mods["cabi"]._heap
 
         def vector(strings):
@@ -896,6 +894,7 @@ class Image:
         for c in self.code if isinstance(self.code, tuple) else (self.code,):
             exec(c, self.g)
         c = self.mods["cabi"]
+        c.memory(4096)                          # a program that uses none has not made it
         return c.start(self.g["main"], self.g["main"].__code__.co_argcount, argv)
 
 
