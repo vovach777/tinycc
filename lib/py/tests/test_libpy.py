@@ -759,6 +759,12 @@ def test_glibc_cross_include():
             "conflicting types for \u2018timespec_get\u2019",
             "conflicting types for \u2018clock_gettime\u2019",
         ],
+        # POSIX: the layout of struct option is owned by posix.py.
+        "getopt.h": [
+            "redefinition of \u2018struct option\u2019",
+            "conflicting types for \u2018getopt_long\u2019",
+            "conflicting types for \u2018getopt_long_only\u2019",
+        ],
         # C11 7.29.1: mbstate_t is an implementation-defined complete object type
         # (glibc: __mbstate_t with a union; libpy: one unsigned state word).
         "wchar.h": [

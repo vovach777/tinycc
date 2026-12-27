@@ -4,7 +4,8 @@
 Reads LibPy's `cabi.py`, `posix.py`, `tasks.py` and `atomics.py` statically (AST) and
 writes `libpy.a`: one pygen ELF object
 whose section `.pycabi` holds the name of each `@cfunc` (NUL-terminated) and a global
-STT_FUNC symbol at it: the address of a C function is its name in the linked image.  py-tcc links a program against it like against any C library; pymat sees
+STT_FUNC symbol at it: the address of a C function is its name in the linked image; the
+variables (VARS) lie in `.pyvars`, pymat tells LibPy where that came to be.  py-tcc links a program against it like against any C library; pymat sees
 a call to an address in `.pycabi` and calls the LibPy function of that name.
 
     pycabi.py [--libpy ROOT] -o libpy.a
@@ -42,8 +43,17 @@ def cfunc_names(src):
     return names
 
 
-def elf_object(names):
-    shstr = b"\0" + SECTION.encode() + b"\0.symtab\0.strtab\0.shstrtab\0"
+def variables(src):
+    """VARS of a module: the variables of the library a C program sees, name -> first value,
+    8 bytes each.  They are ordinary data of the program: section .pyvars."""
+    for node in ast.parse(src).body:
+        if isinstance(node, ast.Assign) and getattr(node.targets[0], "id", "") == "VARS":
+            return ast.literal_eval(node.value)
+    return {}
+
+
+def elf_object(names, vars):
+    shstr = b"\0" + SECTION.encode() + b"\0.symtab\0.strtab\0.shstrtab\0.pyvars\0"
     off_sec, off_sym = 1, 1 + len(SECTION) + 1
     off_str, off_shs = off_sym + len(".symtab") + 1, off_sym + len(".symtab.strtab") + 2
     strtab = bytearray(b"\0")
@@ -52,15 +62,20 @@ def elf_object(names):
     text = bytearray()
     for n in names:
         # the section is self-describing: a function's address is its name
-        syms.append(struct.pack("<IBBHQQ", len(strtab), (1 << 4) | 2, 0, 1, len(text),
+        # weak: a program may have a getline or an optarg of its own
+        syms.append(struct.pack("<IBBHQQ", len(strtab), (2 << 4) | 2, 0, 1, len(text),
                                 len(n) + 1))
         strtab += n.encode() + b"\0"
         text += n.encode() + b"\0"
+    for i, n in enumerate(vars):
+        syms.append(struct.pack("<IBBHQQ", len(strtab), (2 << 4) | 1, 0, 5, 8 * i, 8))
+        strtab += n.encode() + b"\0"
     symtab = b"".join(syms)
+    values = b"".join(v.to_bytes(8, "little") for v in vars.values())
     text = bytes(text) or b"\0"
     body = bytearray(b"\0" * 64)
     layout = []
-    for data in (text, symtab, bytes(strtab), shstr):
+    for data in (text, symtab, bytes(strtab), shstr, values):
         while len(body) % 8:
             body.append(0)
         layout.append((len(body), len(data)))
@@ -74,6 +89,7 @@ def elf_object(names):
     sh.append(struct.pack("<IIQQQQIIQQ", off_sym, 2, 0, 0, *layout[1], 3, 2, 8, 24))
     sh.append(struct.pack("<IIQQQQIIQQ", off_str, 3, 0, 0, *layout[2], 0, 0, 1, 0))
     sh.append(struct.pack("<IIQQQQIIQQ", off_shs, 3, 0, 0, *layout[3], 0, 0, 1, 0))
+    sh.append(struct.pack("<IIQQQQIIQQ", shstr.index(b".pyvars"), 1, 0x3, 0, *layout[4], 0, 0, 8, 0))
     body += b"".join(sh)
     ident = b"\x7fELF\x02\x01\x01" + b"\0" * 9
     hdr = ident + struct.pack("<HHIQQQIHHHHHH", 1, EM_PYGEN, 1, 0, 0, shoff, 0,
@@ -103,15 +119,17 @@ def main(argv):
                     help="LibPy root (default: lib/py of this tree)")
     ap.add_argument("-o", dest="out", required=True)
     o = ap.parse_args(argv)
-    names = []
+    names, vars = [], {}
     for m in "cabi.py", "posix.py", "tasks.py", "atomics.py":
         with open(os.path.join(o.libpy, "libpy", m)) as fp:
-            names += cfunc_names(fp.read())
+            src = fp.read()
+            names += cfunc_names(src)
+            vars |= variables(src)
     twice = {n for n in names if names.count(n) > 1}
     if twice:
         sys.exit(f"pycabi: defined twice: {', '.join(sorted(twice))}")
-    obj = elf_object(names)
-    data = ar_archive("cabi.o", obj, names) if o.out.endswith(".a") else obj
+    obj = elf_object(names, vars)
+    data = ar_archive("cabi.o", obj, names + list(vars)) if o.out.endswith(".a") else obj
     with open(o.out, "wb") as fp:
         fp.write(data)
 
