@@ -1,5 +1,5 @@
 """Stacks of Python functions that can be left and gone on with: ordinary functions instead of
-generators for the tasks (pymat.py -fstacks).  CPython 3.13 of 64 bits with ctypes, no other.
+generators for the tasks (pymat.py -fstacks).  CPython 3.13 or 3.14 of 64 bits with ctypes.
 
 A call from Python to Python does not use the stack of C: the frames lie in memory of the
 interpreter, and `return` reads the frame to go on with from the frame that ends.  `_jump` writes
@@ -12,7 +12,9 @@ handler, a class): that has an interpreter loop of its own.  tasks._nested keeps
 `probe` looks whether this Python is laid out as expected before anything is written."""
 import sys
 
-FRAME, DEPTH, LIMIT, EXC = 72, 44, 48, 120      # in PyThreadState
+# in PyThreadState: current_frame, py_recursion_remaining, py_recursion_limit, exc_info
+LAYOUT = {(3, 13): (72, 44, 48, 120), (3, 14): (72, 48, 52, 120)}
+FRAME, DEPTH, LIMIT, EXC = LAYOUT.get(sys.version_info[:2], (0,) * 4)
 Q = I = _chunk = _top = _end = _frame = _depth = _exc = _full = None
 
 
@@ -30,8 +32,8 @@ _free: list = []
 def probe():
     """None, or why this Python is not fit.  Only reads."""
     global Q, I, _chunk, _top, _end, _frame, _depth, _exc
-    if sys.implementation.name != "cpython" or sys.version_info[:2] != (3, 13):
-        return f"needs CPython 3.13, this is {sys.implementation.name} {sys.version.split()[0]}"
+    if sys.implementation.name != "cpython" or sys.version_info[:2] not in LAYOUT:
+        return f"needs CPython 3.13 or 3.14, this is {sys.implementation.name} {sys.version.split()[0]}"
     if sys.maxsize < 2 ** 32:
         return "needs a 64-bit Python"
     if hasattr(sys, "gettotalrefcount"):

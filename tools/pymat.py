@@ -2545,7 +2545,7 @@ def main(argv):
     ap.add_argument("-O", dest="level", type=int, choices=(0, 1), default=1,
                     help="0: the translation as it is; 1: optimized by pyopt (default)")
     ap.add_argument("-fstacks", dest="stacks", action="store_true",
-                    help="tasks as stacks that switch, not generators: CPython 3.13 with ctypes")
+                    help="tasks as stacks that switch, not generators: CPython 3.13 or 3.14 with ctypes")
     ap.add_argument("-fno-whole-program", dest="whole", action="store_false",
                     help="the functions of the module are called from outside: keep them all, "
                          "assume nothing about their arguments")
