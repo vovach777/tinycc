@@ -712,6 +712,96 @@ def sscanf(s, fmt, *va):
     return _lc.sscanf(s, fmt, *va)
 
 
+class _Slots:
+    """The arguments behind a va_list, read when they are asked for."""
+    def __init__(self, ap):
+        self.ap = ap
+
+    def __len__(self):
+        return 1 << 30
+
+    def __getitem__(self, i):
+        return int.from_bytes(_mem.read_bytes(self.ap + 8 * i, 8), "little")
+
+
+@cfunc
+def scanf(fmt, *va):
+    return _scan(1, fmt, va)
+
+
+@cfunc
+def fscanf(f, fmt, *va):
+    return _scan(f, fmt, va)
+
+
+@cfunc
+def vscanf(fmt, ap):
+    return _scan(1, fmt, _Slots(ap))
+
+
+@cfunc
+def vfscanf(f, fmt, ap):
+    return _scan(f, fmt, _Slots(ap))
+
+
+@cfunc
+def vsscanf(s, fmt, ap):
+    return _lc.vsscanf(s, fmt, _Slots(ap))
+
+
+def _scan(f, fmt, ptrs):
+    return _lc.vfscanf(f, fmt, ptrs)
+
+
+def _scan_gen(f, fmt, ptrs):
+    """Nobody knows beforehand how many bytes a format takes: it is tried on what is there and,
+    when that is not enough, everything goes back until more has come."""
+    n = 1
+
+    def attempt():
+        nonlocal n
+        src = _io.source(f)
+        if src is None or not _px._sleeps(src):     # a file, or the end: nothing to wait for
+            return _scan(f, fmt, ptrs)
+        took = []
+
+        def getc():
+            if not _io.has(f, 1, False):
+                raise BlockingIOError
+            took.append(_io.fgetc(f))
+            return took[-1]
+
+        def ungetc(c):
+            took.pop()
+            _io.ungetc(c, f)
+        try:
+            return _lc._vscan(getc, ungetc, _lc._fmt_bytes(fmt), ptrs)
+        except BlockingIOError:
+            n = len(took) + 1
+            for c in reversed(took):
+                _io.ungetc(c, f)
+            return None
+    while (r := (yield from _read_gen(f, n, False, attempt))) is None:
+        pass
+    return r
+
+
+def scanf_gen(fmt, *va):
+    return (yield from _scan_gen(1, fmt, va))
+
+
+def fscanf_gen(f, fmt, *va):
+    return (yield from _scan_gen(f, fmt, va))
+
+
+def vscanf_gen(fmt, ap):
+    return (yield from _scan_gen(1, fmt, _Slots(ap)))
+
+
+def vfscanf_gen(f, fmt, ap):
+    return (yield from _scan_gen(f, fmt, _Slots(ap)))
+
+
 @cfunc
 def remove(path):
     return _lc.remove(path)

@@ -389,6 +389,21 @@ for n in paren_str ladder; do
     echo "PASS $n"
 done
 
+# scanf, fscanf, vscanf, vfscanf, vsscanf; with tasks the reader waits and the others run
+$CC -w "$here/scanf.c" -o "$t/scanf.ref" && "$t/scanf.ref" "$t/sf.tmp" < "$here/scanf.txt" > "$t/scanf_ref.txt"
+$CC -w "$here/scanf_tasks.c" -pthread -o "$t/scanft.ref" && "$t/scanft.ref" > "$t/scanft_ref.txt"
+for n in scanf scanf_tasks; do
+    $LCC -Wall -Werror "$here/$n.c" "$t/libpy.a" -o "$t/$n.elf" && $PYMAT "$t/$n.elf" -o "$t/$n.py" \
+        || { echo "FAIL $n"; exit 1; }
+done
+PYTHONPATH="$LIBPY" python3 "$t/scanf.py" "$t/sf.tmp" < "$here/scanf.txt" | cmp - "$t/scanf_ref.txt" \
+    && PYTHONPATH="$LIBPY" timeout 20 python3 "$t/scanf_tasks.py" | cmp - "$t/scanft_ref.txt" \
+    || { echo "FAIL scanf"; exit 1; }
+printf '#include <stdio.h>\nint main() { int a; return sscanf("1 2", "%%d %%d", &a); }\n' > "$t/sfew.c"
+$LCC "$t/sfew.c" "$t/libpy.a" -o "$t/sfew.elf" && $PYMAT "$t/sfew.elf" -o "$t/sfew.py"
+PYTHONPATH="$LIBPY" python3 "$t/sfew.py" 2>&1 | grep -q "more pointers" && echo "PASS scanf" \
+    || { echo "FAIL scanf: a missing pointer"; exit 1; }
+
 # stages 6, 7: tcc in Python against its native twin, byte by byte; the fixed point
 PYTCC="$PYTCC" sh "$here/selfhost.sh" "$t"
 
