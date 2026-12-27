@@ -877,6 +877,8 @@ class Image:
 
     def arguments(self, nparams, argv):
         """argc, argv, envp"""
+        if not nparams:                         # and there may be no heap to lay them out in
+            return ()
         mem, heap = self.mods["cabi"]._mem, self.mods["cabi"]._heap
 
         def vector(strings):
