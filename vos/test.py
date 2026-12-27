@@ -29,6 +29,7 @@ ok("deleted files of the system stay deleted", vos("rm /bin/bc; mv /bin/cc /bin/
 ok("the system itself is not in the file", (tarfile.open(D + "/vos.tar").getnames(),), lambda r: not any(n.startswith(("usr/", "bin/ls")) for n in r[0]) and "root/w/f" in r[0])
 ok("status and stderr", vos("echo e >&2; exit 7"), (7, "", "e\n"))
 ok("tcc and scanf", vos(C + "tcc a.c -o a && echo 6 7 8 9 | ./a"), (5, "42\n72\n"))
+ok("a program that needs nothing", vos("-n", "echo 'int main(){return 3;}' > m.c; cc m.c -o m; ./m; echo $?; echo 'int main(int c,char**v){return v[1][0];}' > m.c; cc m.c -o m; ./m A; echo $?")[:2], (0, "3\n65\n"))
 n = [m for m in tarfile.open(D + "/vos.tar").getnames() if m.startswith(".vos/code")]
 ok("its code is kept", (len(n),), (1,))
 a = vos("echo 2 3 | ./a"); ok("and used", a, (5, "6\n"))
