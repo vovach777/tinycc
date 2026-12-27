@@ -485,7 +485,11 @@ for n in scanf scanf_tasks; do
 done
 PYTHONPATH="$LIBPY" python3 "$t/scanf.py" "$t/sf.tmp" < "$here/scanf.txt" | cmp - "$t/scanf_ref.txt" \
     && PYTHONPATH="$LIBPY" timeout 20 python3 "$t/scanf_tasks.py" | cmp - "$t/scanft_ref.txt" \
-    && echo "PASS scanf" || { echo "FAIL scanf"; exit 1; }
+    || { echo "FAIL scanf"; exit 1; }
+printf '#include <stdio.h>\nint main() { int a; return sscanf("1 2", "%%d %%d", &a); }\n' > "$t/sfew.c"
+$LCC "$t/sfew.c" "$t/libpy.a" -o "$t/sfew.elf" && $PYMAT "$t/sfew.elf" -o "$t/sfew.py"
+PYTHONPATH="$LIBPY" python3 "$t/sfew.py" 2>&1 | grep -q "more pointers" && echo "PASS scanf" \
+    || { echo "FAIL scanf: a missing pointer"; exit 1; }
 
 # stages 6, 7: tcc in Python against its native twin, byte by byte; the fixed point
 PYTCC="$PYTCC" sh "$here/selfhost.sh" "$t"

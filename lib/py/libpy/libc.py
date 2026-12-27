@@ -179,7 +179,9 @@ class Libc:
 
             def dst():
                 nonlocal ai
-                p = ptrs[ai] if ai < len(ptrs) else 0
+                if ai >= len(ptrs):
+                    raise SystemExit("scanf: the format wants more pointers than there are (UB, C11 7.21.6.2p2)")
+                p = ptrs[ai]
                 ai += 1
                 return p
 
@@ -378,6 +380,9 @@ class Libc:
         return self._rc(fmt)
 
     def fscanf(self, f, fmt, *ptrs):
+        return self.vfscanf(f, fmt, ptrs)
+
+    def vfscanf(self, f, fmt, ptrs):
         st = self.stdio
         return self._vscan(lambda: st.fgetc(f), lambda c: st.ungetc(c, f), self._fmt_bytes(fmt), ptrs)
 
@@ -385,6 +390,9 @@ class Libc:
         return self.fscanf(1, fmt, *ptrs)
 
     def sscanf(self, src, fmt, *ptrs):
+        return self.vsscanf(src, fmt, ptrs)
+
+    def vsscanf(self, src, fmt, ptrs):
         data = self._rc(src)
         pos = [0]
 
