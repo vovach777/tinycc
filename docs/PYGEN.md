@@ -207,6 +207,7 @@ Python: cppinsights-подобная генерация (`tools/pyinsights.py`) 
    значение, по 8 байт. pycabi кладёт их в `libpy.a` обычными данными (`.pyvars`), линковщик даёт им место в
    памяти программы, `_c.vars_at(адрес)` говорит LibPy где; `V.optind` — адрес. Символы `libpy.a` слабые:
    программа может иметь свой `getline` или `optarg`.
+   `<regex.h>` — `regex.py`, свой движок над байтами: `re` берёт первую подошедшую ветку, а нужна самая длинная.
    Реестр `_FN` регистрируется в `_c.FN` (через него `qsort`, `atexit`). Заголовки —
    из LibPy (`-nostdinc -I lib/py/libpy/include -I include`).
    Гейт: `tests/pygen/tests2.py --gate tests2.pass` — 93 теста tests2 проходят (вывод

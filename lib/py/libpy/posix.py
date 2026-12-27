@@ -19,6 +19,7 @@ import struct as _struct
 import subprocess as _subprocess
 import time as _time
 
+from . import regex as _rx
 from . import tasks as _tk
 from . import vfs as _vfs
 from .abi import cfunc, cgen
@@ -1632,6 +1633,63 @@ def getopt_long(argc, argv, spec, longs, index):
 @cfunc
 def getopt_long_only(argc, argv, spec, longs, index):
     return _options.next(argc, argv, _mem.read_cstr(spec), longs, index, True)
+
+
+# ---------------------------------------------------------------- <regex.h>: the engine is regex.py
+
+_regexes: dict = {}                     # the number in regex_t -> what regcomp was given
+
+
+@cfunc
+def regcomp(preg, pattern, cflags):
+    src = _mem.read_cstr(pattern)
+    try:
+        r = _rx.compile(src, cflags & 0xFFFFFFFF)
+    except _rx.Error as e:
+        return e.code
+    n = max(_regexes, default=0) + 1
+    _regexes[n] = src, cflags & 0xFFFFFFFF
+    _mem.write_bytes(preg, bytes(64))
+    _put(preg, n, 8)
+    _put(preg + 48, r.groups, 8)
+    return 0
+
+
+@cfunc
+def regexec(preg, text, nmatch, pmatch, eflags):
+    what = _regexes.get(_get(preg, 8))
+    if what is None:
+        raise SystemExit("regexec: this regex_t has no expression: not compiled, or freed (UB)")
+    begin = 0
+    if eflags & _rx.STARTEND:
+        begin, end = _get(pmatch), _get(pmatch + 4)
+        s = _mem.read_bytes(text, end)
+    else:
+        s = _mem.read_cstr(text)
+    if what[1] & _rx.NOSUB:
+        nmatch = 0
+    m = _rx.compile(*what).search(s, eflags & 3, nmatch > 1, begin)
+    if m is None:
+        return _rx.NOMATCH
+    if nmatch:
+        m = m[:nmatch] + [(-1, -1)] * (nmatch - len(m))
+        _mem.write_bytes(pmatch, _struct.pack(f"<{2 * nmatch}i", *(x for g in m for x in g)))
+    return 0
+
+
+@cfunc
+def regfree(preg):
+    _regexes.pop(_get(preg, 8), None)
+    _put(preg, 0, 8)
+
+
+@cfunc
+def regerror(code, preg, buf, size):
+    s = _rx.MESSAGES[code].encode() + b"\0" if 0 <= code < len(_rx.MESSAGES) else b"Unknown error\0"
+    if size:
+        _mem.write_bytes(buf, s if len(s) <= size else s[:size - 1] + b"\0")
+    return len(s)
+
 
 
 __all__ = [_n for _n, _f in list(globals().items()) if hasattr(_f, "__cfunc__")] + [
