@@ -476,6 +476,17 @@ for n in paren_str ladder; do
     echo "PASS $n"
 done
 
+# scanf, fscanf, vscanf, vfscanf, vsscanf; with tasks the reader waits and the others run
+$CC -w "$here/scanf.c" -o "$t/scanf.ref" && "$t/scanf.ref" "$t/sf.tmp" < "$here/scanf.txt" > "$t/scanf_ref.txt"
+$CC -w "$here/scanf_tasks.c" -pthread -o "$t/scanft.ref" && "$t/scanft.ref" > "$t/scanft_ref.txt"
+for n in scanf scanf_tasks; do
+    $LCC -Wall -Werror "$here/$n.c" "$t/libpy.a" -o "$t/$n.elf" && $PYMAT "$t/$n.elf" -o "$t/$n.py" \
+        || { echo "FAIL $n"; exit 1; }
+done
+PYTHONPATH="$LIBPY" python3 "$t/scanf.py" "$t/sf.tmp" < "$here/scanf.txt" | cmp - "$t/scanf_ref.txt" \
+    && PYTHONPATH="$LIBPY" timeout 20 python3 "$t/scanf_tasks.py" | cmp - "$t/scanft_ref.txt" \
+    && echo "PASS scanf" || { echo "FAIL scanf"; exit 1; }
+
 # stages 6, 7: tcc in Python against its native twin, byte by byte; the fixed point
 PYTCC="$PYTCC" sh "$here/selfhost.sh" "$t"
 
