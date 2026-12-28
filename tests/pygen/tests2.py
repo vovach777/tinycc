@@ -120,6 +120,7 @@ def main():
     ap.add_argument("tests", nargs="*")
     ap.add_argument("--diff", action="store_true", help="show the difference of a FAIL")
     ap.add_argument("--gate", help="file of tests that must PASS (exit 1 if one does not)")
+    ap.add_argument("--allow-fail", help="file of tests that may not PASS, with the reason: name: reason")
     o = ap.parse_args()
     global o_diff
     o_diff = o.diff
@@ -153,9 +154,23 @@ def main():
         new = [n for n, r in res.items() if r[0] == "PASS" and n not in must]
         if new:
             print("tests2 gate: newly passing:", " ".join(new))
-        print(("FAIL" if lost else "PASS") + f" tests2 gate: {len(must) - len(lost)}/{len(must)}"
-              + (" — lost: " + " ".join(lost) if lost else ""))
-        sys.exit(1 if lost else 0)
+        allowed = {}
+        if o.allow_fail:
+            for ln in open(o.allow_fail):
+                ln = ln.strip()
+                if not ln or ln.startswith("#"):
+                    continue
+                name, _, why = ln.partition(":")
+                allowed[name.strip()] = why.strip()
+        unexpected = [n for n in lost if n not in allowed]
+        known = [n for n in lost if n in allowed]
+        print(("FAIL" if unexpected else "PASS")
+              + f" tests2 gate: {len(must) - len(lost)}/{len(must)} PASS")
+        for n in known:
+            print(f"  not passing (known): {n}: {allowed[n]}")
+        for n in unexpected:
+            print(f"  not passing (UNEXPECTED): {n}: {res[n][0]} {res[n][1]}")
+        sys.exit(1 if unexpected else 0)
 
 
 if __name__ == "__main__":

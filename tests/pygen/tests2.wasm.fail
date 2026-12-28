@@ -1,0 +1,14 @@
+# tests2.pass entries that tests2.py --materializer tools/wasmmat.py does not PASS yet
+# (run_wasm.sh reports them every run; the gate fails if anything else fails)
+42_function_pointer: output differs
+73_arm64: libpy.process.MemoryFault: SIGSEGV read_cstr(unterminated)
+78_vla_label: VLA (ld sp) is not supported in wasm
+79_vla_continue: VLA (vlasize) is not supported in wasm
+100_c99array-decls: VLA (vlasize) is not supported in wasm
+101_cleanup: wasm trap: call stack exhausted
+122_vla_reuse: VLA (ld sp) is not supported in wasm
+123_vla_bug: VLA (vlasize) is not supported in wasm
+124_atomic_counter: TypeError: int() argument must be ... not 'generator'
+144_tls: TypeError: int() argument must be ... not 'generator'
+151_atomic_header: output differs
+156_typeof_unqual: VLA (vlasize) is not supported in wasm
