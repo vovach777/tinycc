@@ -353,6 +353,24 @@ class FInfo:
         self.tidx = tidx
 
 
+class Import:
+    """One wasm import: a LibPy C function called through a host callback.
+
+    The wasm signature is the call-site signature (ints -> i64, floats -> f64);
+    `params` are the IR types of the arguments so the host can decode them, and
+    `cfunc` is the LibPy name."""
+
+    def __init__(self, idx, name, cfunc, params, result, wparams, wres, tidx):
+        self.idx = idx
+        self.name = name
+        self.cfunc = cfunc
+        self.params = params
+        self.result = result
+        self.wparams = wparams
+        self.wres = wres
+        self.tidx = tidx
+
+
 # ---------------------------------------------------------------- one function
 
 class FuncGen:
@@ -1083,12 +1101,28 @@ class FuncGen:
             addr = int(tgt[1:], 16)
             callee_fi = self.gen.fi_by_addr.get(addr)
             if callee_fi is None:
-                nm = self.gen.cabi.get(addr)
-                if nm is not None:
-                    raise WasmError(f"{self.f.name}: call to LibPy C function {nm} "
-                                     f"(0x{addr:x}) is not supported in wasm yet")
-                raise WasmError(f"{self.f.name}: call to 0x{addr:x}, neither a function "
-                                 f"of the program nor a LibPy C function")
+                # a LibPy C function: a wasm import with the call site's signature
+                key = (addr, tuple(args[k].ty for k in keys), ty)
+                imp = self.gen.import_of.get(key)
+                if imp is None:
+                    raise WasmError(f"{self.f.name}: call to 0x{addr:x} has no import")
+                for k in keys:
+                    aty = args[k].ty
+                    if aty in FLOAT_TYPE_LIST:
+                        self.get_arg_f(k)
+                    else:
+                        c.get(self.arg_i(k))
+                c.op(CALL)
+                c.u(imp.idx)
+                res_ir = ty
+                if ty in ("void", ""):
+                    return
+                if ty in FLOAT_TYPE_LIST:
+                    self.set_f(dst)
+                else:
+                    self.norm_int(ty)
+                    c.set(self.ilocal(dst))
+                return
             callee = callee_fi.f
             nfixed = len(callee.params)
             for k in range(nfixed):
@@ -1204,6 +1238,8 @@ class WasmGen:
         self.types = []
         self.type_map = {}
         self.fis = []
+        self.imports = []
+        self.import_of = {}
         self.fidx_index = None
         self.has_indirect = any(ins.op == "call" and not ins.args[1].startswith("$")
                                  for f in self.funcs for ins in f.body)
@@ -1229,7 +1265,57 @@ class WasmGen:
                     chunks.append((s["addr"], self.elf_bytes[s["off"]:s["off"] + s["size"]]))
         return chunks, end
 
+    def collect_imports(self):
+        """Imports of the LibPy C functions the program calls directly.
+
+        Each distinct (address, argument types, result type) call site shape gets its
+        own wasm import with the same name as the C function (a second shape of the
+        same function gets the suffix `$1`, `$2`, ...), so the wasm type of the import
+        is exactly the call site's type."""
+        imports, import_of, taken = [], {}, {}
+        for f in self.funcs:
+            cur = {}
+            for ins in f.body:
+                if ins.op == "arg":
+                    cur[int(ins.args[0][1:])] = ins
+                elif ins.op == "call":
+                    tgt = ins.args[1]
+                    if tgt.startswith("$"):
+                        addr = int(tgt[1:], 16)
+                        if addr not in self.by_addr:
+                            nm = self.cabi.get(addr)
+                            if nm is None:
+                                raise WasmError(
+                                    f"{f.name}: call to 0x{addr:x}, neither a function "
+                                    f"of the program nor a LibPy C function")
+                            keys = sorted(cur)
+                            if keys != list(range(len(keys))):
+                                raise WasmError(
+                                    f"{f.name}: call to LibPy C function {nm} at "
+                                    f"0x{ins.addr:x} has non-contiguous arguments {keys}")
+                            argtypes = tuple(cur[k].ty for k in keys)
+                            ty = ins.ty
+                            key = (addr, argtypes, ty)
+                            if key not in import_of:
+                                wparams = [F64 if t in FLOAT_TYPES else I64
+                                            for t in argtypes]
+                                wres = [] if ty in ("void", "") else [
+                                    F64 if ty in FLOAT_TYPES else I64]
+                                tidx = self.intern_type(wparams, wres)
+                                n = taken.get(nm, 0)
+                                taken[nm] = n + 1
+                                name = nm if n == 0 else f"{nm}${n}"
+                                imp = Import(len(imports), name, nm, list(argtypes), ty,
+                                              wparams, wres, tidx)
+                                imports.append(imp)
+                                import_of[key] = imp
+                    cur = {}
+        self.imports, self.import_of = imports, import_of
+
     def build(self):
+        # imports of LibPy C functions first: they take the first function indices
+        self.collect_imports()
+        nimports = len(self.imports)
         # function signatures
         for idx, f in enumerate(self.funcs):
             result_ir = func_result(f)
@@ -1239,14 +1325,14 @@ class WasmGen:
             res_vt = None if result_ir is None else (
                 F64 if result_ir in FLOAT_TYPES else I64)
             tidx = self.intern_type(wparams, [res_vt] if res_vt is not None else [])
-            self.fis.append(FInfo(f, idx, result_ir, wparams, res_vt, tidx))
+            self.fis.append(FInfo(f, nimports + idx, result_ir, wparams, res_vt, tidx))
         self.fi_by_addr = {fi.f.addr: fi for fi in self.fis}
         nfuncs = len(self.funcs)
         # helper type indices
         if self.has_indirect:
-            self.fidx_index = nfuncs
+            self.fidx_index = nimports + nfuncs
             fidx_tidx = self.intern_type([I64], [I32])
-        start_idx = nfuncs + (1 if self.has_indirect else 0)
+        start_idx = nimports + nfuncs + (1 if self.has_indirect else 0)
         entry_fi = None
         for fi in self.fis:
             if fi.f is self.entry:
@@ -1276,12 +1362,12 @@ class WasmGen:
         fidx_code = None
         if self.has_indirect:
             fidx_code = Code()
-            for fi in self.fis:
+            for slot, fi in enumerate(self.fis):
                 fidx_code.get(0)
                 fidx_code.i64c(fi.f.addr)
                 fidx_code.op(I64_EQ)
                 fidx_code.op(IF, VOID)
-                fidx_code.i32c(fi.idx)
+                fidx_code.i32c(slot)
                 fidx_code.op(RETURN)
                 fidx_code.op(END)
             fidx_code.op(UNREACHABLE)
@@ -1311,6 +1397,10 @@ class WasmGen:
             "stack_top": stack_top,
             "stack_limit": stack_limit,
             "data_end": data_end,
+            "imports": [{"name": im.name, "cfunc": im.cfunc,
+                          "params": list(im.params), "result": im.result}
+                         for im in self.imports],
+            "pyvars": [s["addr"] for s in self.elf["sections"] if s["name"] == ".pyvars"],
             "functions": {
                 fi.pyname: {
                     "addr": fi.f.addr,
@@ -1340,6 +1430,15 @@ class WasmGen:
             p += uleb(len(results))
             p += bytes(results)
         section(1, p)
+        # 2: import
+        if self.imports:
+            p = bytearray(uleb(len(self.imports)))
+            for im in self.imports:
+                p += wstr("env")
+                p += wstr(im.name)
+                p.append(0x00)
+                p += uleb(im.tidx)
+            section(2, p)
         # 3: function
         ftypes = [fi.tidx for fi in self.fis]
         if self.has_indirect:
@@ -1389,7 +1488,7 @@ class WasmGen:
             p.append(END)
             p += uleb(nfuncs)
             for i in range(nfuncs):
-                p += uleb(i)
+                p += uleb(len(self.imports) + i)
             section(9, p)
         # 10: code
         bodies = [(code, decls) for _, code, decls in compiled]

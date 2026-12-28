@@ -8,10 +8,12 @@ an f64) and converts the result back to the C type of the IR function.
 Needs the `wasmtime` Python package (tools/py in this workspace);
 run with PYTHONPATH=tools/py.
 """
+import ctypes
 import json
 import os
 import sys
 import struct
+import types
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -95,6 +97,118 @@ def _ret(ir_ty, v):
     return v
 
 
+def _import_libpy():
+    """libpy of this tree (tinycc/lib/py), the library the ELF was linked against."""
+    root = os.path.abspath(os.path.join(_HERE, os.pardir, "lib", "py"))
+    if root not in sys.path:
+        sys.path.insert(0, root)
+    from libpy import cabi, process
+    return cabi, process
+
+
+def _flat_memory_class():
+    from libpy.process import FlatMemory
+
+    class WasmFlatMemory(FlatMemory):
+        """LibPy's FlatMemory over the wasm module's linear memory.
+
+        LibPy (printf, malloc, files, posix, ...) reads and writes the very bytes the
+        wasm code sees, so pointers, strings and structures cross the host boundary
+        unchanged.  Growing the heap grows the wasm memory."""
+
+        __slots__ = ("memory", "store", "_raw")
+
+        def __init__(self, memory, store):
+            self.memory = memory
+            self.store = store
+            self._on_error = None
+            self.backend = "wasm"
+            self._raw = None
+            self._attach()
+
+        def _attach(self):
+            self._raw = self.memory.get_buffer_ptr(self.store)
+            self.buf = memoryview(self._raw).cast("B")
+            self._build_views()
+
+        def _build_views(self):
+            base = self.buf
+            self._base = base
+            self.i8 = base.cast("b")
+            self.i16 = base.cast("h")
+            self.u16 = base.cast("H")
+            self.i32 = base.cast("i")
+            self.u32 = base.cast("I")
+            self.i64 = base.cast("q")
+            self.u64 = base.cast("Q")
+            self.f32 = base.cast("f")
+            self.f64 = base.cast("d")
+
+        def read_cstr(self, p):
+            # memoryview has no .find: scan in chunks of the C string (flat memory's
+            # read_cstr does buf.find(b"\0", p))
+            p = int(p)
+            buf = self.buf
+            n = len(buf)
+            if p <= 0 or p >= n:
+                self._segfault("read_cstr", p, 1)
+            pos = p
+            while pos < n:
+                chunk = buf[pos:pos + 4096].tobytes()
+                i = chunk.find(b"\0")
+                if i >= 0:
+                    return buf[p:pos + i].tobytes()
+                pos += len(chunk)
+            self._segfault("read_cstr(unterminated)", p, n - p)
+
+        def get_buf(self):
+            return self.buf
+
+        def reserve(self, need):
+            if need <= len(self.buf):
+                return True
+            self._release_views()
+            self.buf = None
+            self._raw = None
+            pages = (need + 0xFFFF) // 0x10000
+            have = self.memory.size(self.store)
+            if pages > have:
+                if self.memory.grow(self.store, pages - have) < 0:
+                    self._attach()
+                    return False
+            self._attach()
+            return True
+
+        def close(self):
+            self._release_views()
+
+    return WasmFlatMemory
+
+
+def _decode_arg(caller, ir_ty, v):
+    if ir_ty in FLOAT_TYPES:
+        return float(v)
+    if ir_ty.startswith("b"):
+        n = int(ir_ty[1:])
+        addr = int(v) & 0xFFFFFFFF
+        return bytes(caller.get("memory").read(caller, addr, addr + n))
+    bits, signed = INT_TYPES[ir_ty]
+    u = int(v) & MASK64
+    u &= (1 << bits) - 1
+    if signed and u >> (bits - 1):
+        u -= 1 << bits
+    return u
+
+
+def _encode_result(ir_ty, res):
+    if ir_ty in ("void", "", None):
+        return None
+    if ir_ty in FLOAT_TYPES:
+        return float(res)
+    v = int(res if res is not None else 0) & MASK64
+    return v - (1 << 64) if v >= 1 << 63 else v
+
+
 class WasmModule:
     def __init__(self, path):
         wasmtime = _import_wasmtime()
@@ -105,7 +219,24 @@ class WasmModule:
         self.engine = wasmtime.Engine()
         self.module = wasmtime.Module(self.engine, data)
         self.store = wasmtime.Store(self.engine)
-        self.instance = wasmtime.Instance(self.store, self.module, [])
+        self.imports = self.meta.get("imports", [])
+        self._cabi = None
+        if self.imports:
+            linker = wasmtime.Linker(self.engine)
+            for imp in self.imports:
+                wparams = [wasmtime.ValType.f64() if t in FLOAT_TYPES
+                            else wasmtime.ValType.i64() for t in imp["params"]]
+                res = imp["result"]
+                wres = [] if res in ("void", "", None) else [
+                    wasmtime.ValType.f64() if res in FLOAT_TYPES
+                    else wasmtime.ValType.i64()]
+                ftype = wasmtime.FuncType(wparams, wres)
+                func = wasmtime.Func(self.store, ftype, self._host(imp),
+                                      access_caller=True)
+                linker.define(self.store, "env", imp["name"], func)
+            self.instance = linker.instantiate(self.store, self.module)
+        else:
+            self.instance = wasmtime.Instance(self.store, self.module, [])
         self.exports = self.instance.exports(self.store)
         self.memory = self.exports["memory"]
         self.functions = self.meta.get("functions", {})
@@ -115,7 +246,6 @@ class WasmModule:
         if name not in funcs:
             raise AttributeError(name)
         info = funcs[name]
-        raw = self.exports[name]
 
         def call(*args):
             return self.call(name, *args)
@@ -134,7 +264,56 @@ class WasmModule:
         return _ret(info["result"], res)
 
     def start(self):
+        if self.imports:
+            return self._start_libpy()
         return int(self.exports["_start"](self.store))
+
+    def _start_libpy(self):
+        """Run the entry point with the C library: LibPy's `start` lays out argv,
+        catches exit()/atexit and flushes the streams, as pymat does."""
+        cabi = self._ensure_libpy()
+        entry = self.meta.get("entry")
+        info = self.functions[entry]
+
+        def main_fn(*args):
+            return self.call(entry, *args)
+        return cabi.start(main_fn, len(info["params"]), sys.argv)
+
+    def _ensure_libpy(self, caller=None):
+        if self._cabi is not None:
+            return self._cabi
+        cabi, process = _import_libpy()
+        store = self.store
+        proxy = _flat_memory_class()(self.memory, store)
+        top = int(self.meta.get("stack_top", 0))
+        rt = process.ProcessRuntime(mem=proxy, brk=top)
+        holder = types.ModuleType("libpy._process")
+        holder.runtime = rt
+        sys.modules["libpy._process"] = holder
+        cabi.memory(top)
+        for addr in self.meta.get("pyvars", []):
+            cabi.vars_at(addr)
+        self._proxy = proxy
+        self._cabi = cabi
+        self._register_fn(cabi)
+        return cabi
+
+    def _register_fn(self, cabi):
+        """Let LibPy call back into the wasm program (atexit, qsort, signal handlers)."""
+        for name, info in self.functions.items():
+            def cb(*args, _name=name):
+                return self.call(_name, *args)
+            cabi.FN[info["addr"]] = cb
+
+    def _host(self, imp):
+        params, result = imp["params"], imp["result"]
+
+        def host(caller, *wargs):
+            cabi = self._ensure_libpy(caller)
+            fn = getattr(cabi, imp["cfunc"])
+            pyargs = [_decode_arg(caller, ty, v) for ty, v in zip(params, wargs)]
+            return _encode_result(result, fn(*pyargs))
+        return host
 
     def read_memory(self, addr, size):
         return bytes(self.memory.read(self.store, addr, addr + size))
