@@ -1,8 +1,7 @@
 /* What a frame takes and where it lies.  Only what lives in memory is in the frame, the
    other locals are Python's.  A function that calls nobody may have the whole stack, the
    others FRAME_LIMIT bytes; more goes to the heap.  The lines `@ function place bytes`
-   are checked by run.sh against the module (stack: at most so many bytes; a piece may cost
-   up to 15 more for its alignment). */
+   are checked by run.sh against the module (stack: at most so many bytes). */
 #include <setjmp.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -41,7 +40,7 @@ static __attribute__((noinline)) long mixed(struct P by, char c, int n)
     return s1[n] + s2[0] + sh[2] + b.c[n] + (long)(b.d * 4) + bb.i + bb.c[2] + by.a + by.b + c +
         (long)(d[n & 1] * 2) + g5 + ((size_t)d % 8) + ((size_t)&b % 8) + ((size_t)sh % 2);
 }
-/* @ leaf stack 12016 */
+/* @ leaf stack 12000 */
 static __attribute__((noinline)) int leaf(int n)
 {
     int a[3000], i, r = 0;
@@ -52,7 +51,7 @@ static __attribute__((noinline)) int leaf(int n)
     return r;
 }
 /* LibPy below, not the program: still a leaf
-   @ leaf_lib stack 6016 */
+   @ leaf_lib stack 6000 */
 static __attribute__((noinline)) int leaf_lib(int n) { char b[6000]; memset(b, n, sizeof b); return b[5999] + (int)strlen("ab"); }
 /* @ too_large heap */
 static __attribute__((noinline)) int too_large(int n) { int a[5000]; a[n] = n; a[4999] = 1; return a[n] + a[4999]; }
