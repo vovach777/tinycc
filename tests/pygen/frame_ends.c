@@ -21,9 +21,16 @@ static int scalar(int n) { int x = n; long y = n; return sum(&x, &x + 1) + (int)
 static int member(void) { struct S s, t; fill(&s.h, 5, 1); fill(&t.h, 5, 50); return sum(s.v, s.v + 4) + sum(t.v, t.v + 4) + (int)dist(&s, &s + 1); }
 static int param(struct S s, int k) { return sum(s.v, s.v + 4) + sum(&k, &k + 1); }
 
+/* only the end goes out: the array is in memory all the same, and so is its neighbour or not */
+static int back(const int *e, int n) { int s = 0; while (n--) s = s * 10 + *--e; return s; }
+static int only_end(int x) { int b = x, a[3]; a[0] = 1; a[1] = 2; a[2] = 3; return back(a + 3, 3) + b; }
+static int both(int x) { int b = x, a[3]; a[0] = 4; a[1] = 5; a[2] = 6; return back(a + 3, 3) + back(&b + 1, 1); }
+static int one(int x) { int a = x + 1; return back(&a + 1, 1); }
+
 int main(void)
 {
     struct S s = { 1, { 2, 3, 4, 5 } };
     printf("%d %d %d %d %d\n", first(), gap(), scalar(7), member(), param(s, 9));
+    printf("%d %d %d\n", only_end(0), both(1), one(6));
     return 0;
 }
