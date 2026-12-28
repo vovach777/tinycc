@@ -23,6 +23,7 @@ for _n, _b in (("i8", 8), ("u8", 8), ("i16", 16), ("u16", 16),
     INT_TYPES[_n] = (_b, _n[0] == "i")
 FLOAT_TYPES = ("f32", "f64")
 MASK64 = (1 << 64) - 1
+SETJMP_NAMES = ("setjmp", "_setjmp", "sigsetjmp", "__sigsetjmp")
 
 
 def _import_wasmtime():
@@ -209,6 +210,12 @@ def _encode_result(ir_ty, res):
     return v - (1 << 64) if v >= 1 << 63 else v
 
 
+class _WasmLongJmp(Exception):
+    """A longjmp happened while running a wasm callback invoked by LibPy: the
+    pending jump is in the module globals, unwind the host code back to the
+    wasm caller and let its check resume."""
+
+
 class WasmModule:
     def __init__(self, path):
         wasmtime = _import_wasmtime()
@@ -240,6 +247,12 @@ class WasmModule:
         self.exports = self.instance.exports(self.store)
         self.memory = self.exports["memory"]
         self.functions = self.meta.get("functions", {})
+        self._lj_env = None
+        self._lj_val = None
+        self._LongJmp = None
+        if self.meta.get("setjmp"):
+            self._lj_env = self.exports[self.meta["setjmp"]["env"]]
+            self._lj_val = self.exports[self.meta["setjmp"]["val"]]
 
     def __getattr__(self, name):
         funcs = self.functions
@@ -276,13 +289,19 @@ class WasmModule:
         info = self.functions[entry]
 
         def main_fn(*args):
-            return self.call(entry, *args)
+            res = self.call(entry, *args)
+            if self._lj_env is not None and self._lj_env.value(self.store) != 0:
+                self._lj_env.set_value(self.store, 0)
+                raise RuntimeError("longjmp to a setjmp outside any active call")
+            return res
         return cabi.start(main_fn, len(info["params"]), sys.argv)
 
     def _ensure_libpy(self, caller=None):
         if self._cabi is not None:
             return self._cabi
         cabi, process = _import_libpy()
+        from libpy.libc import LongJmp
+        self._LongJmp = LongJmp
         store = self.store
         proxy = _flat_memory_class()(self.memory, store)
         top = int(self.meta.get("stack_top", 0))
@@ -302,7 +321,12 @@ class WasmModule:
         """Let LibPy call back into the wasm program (atexit, qsort, signal handlers)."""
         for name, info in self.functions.items():
             def cb(*args, _name=name):
-                return self.call(_name, *args)
+                res = self.call(_name, *args)
+                if self._lj_env is not None and self._lj_env.value(self.store) != 0:
+                    # a longjmp out of this callback: unwind the host code
+                    # (qsort, signal handler, ...) back to the wasm caller
+                    raise _WasmLongJmp()
+                return res
             cabi.FN[info["addr"]] = cb
 
     def _host(self, imp):
@@ -310,9 +334,27 @@ class WasmModule:
 
         def host(caller, *wargs):
             cabi = self._ensure_libpy(caller)
-            fn = getattr(cabi, imp["cfunc"])
             pyargs = [_decode_arg(caller, ty, v) for ty, v in zip(params, wargs)]
-            return _encode_result(result, fn(*pyargs))
+            if imp["cfunc"] == "__fidx_unknown":
+                # an indirect call whose address is not a function of the program
+                name = self.meta.get("cabi", {}).get(hex(pyargs[0] & MASK64))
+                if name in SETJMP_NAMES:
+                    cabi.setjmp(0)     # the exact UB message of LibPy
+                cabi._trap(f"call to {name or hex(pyargs[0] & MASK64)} through a "
+                            f"pointer is not supported in wasm")
+            fn = getattr(cabi, imp["cfunc"])
+            try:
+                return _encode_result(result, fn(*pyargs))
+            except _WasmLongJmp:
+                # a callback raised a longjmp: the pending jump is in the
+                # module globals, return to wasm right after this call
+                return _encode_result(result, 0)
+            except self._LongJmp as e:
+                if self._lj_env is None:
+                    raise
+                self._lj_env.set_value(self.store, e.buf)
+                self._lj_val.set_value(self.store, e.val)
+                return _encode_result(result, 0)
         return host
 
     def read_memory(self, addr, size):

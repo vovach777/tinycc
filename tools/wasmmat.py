@@ -108,6 +108,7 @@ F64_LE = 0x65
 F64_GE = 0x66
 
 # i32 arithmetic (only used by the harness-side helpers)
+I32_EQZ = 0x45
 I32_EQ = 0x46
 I32_AND = 0x71
 
@@ -180,6 +181,15 @@ FC_MEMORY_COPY = (0xFC, 0x0A, 0x00, 0x00)
 # globals
 G_SP = 0
 G_SL = 1
+G_LJ = 2                     # pending longjmp: address of the jmp_buf, or 0
+G_LJV = 3                    # the value passed to longjmp
+
+# setjmp / longjmp (LibPy C ABI names)
+SETJMP_NAMES = ("setjmp", "_setjmp", "sigsetjmp", "__sigsetjmp")
+LONGJMP_NAMES = ("longjmp", "_longjmp", "siglongjmp", "__siglongjmp")
+
+MARKERS = (".switch", ".swdisp", ".endswitch", ".goto", ".noreturn")
+CMP_OPS = {"eq", "ne", "lt", "le", "gt", "ge"}
 
 MASK64 = (1 << 64) - 1
 STACK_SIZE = 1 << 20        # 1 MiB of frames (pymat: 16 KiB and a heap fallback)
@@ -371,16 +381,28 @@ class Import:
         self.tidx = tidx
 
 
+class SjSite:
+    """One setjmp call site: its instruction, result register and resume block."""
+
+    def __init__(self, sid, f, insn, dst):
+        self.id = sid
+        self.f = f
+        self.insn = insn          # instruction index in f.body
+        self.dst = dst            # IR register receiving the setjmp result
+        self.block = None        # block after the call (None: end of function)
+
+
 # ---------------------------------------------------------------- one function
 
 class FuncGen:
-    def __init__(self, gen, fi):
+    def __init__(self, gen, fi, resume=None):
         self.gen = gen
         self.fi = fi
         self.f = fi.f
         self.c = Code()
         self.local_types = []
-        self.nparams = len(fi.wparams)
+        self.resume = resume      # resume export: params (act, fb, val)
+        self.nparams = len(fi.wparams) if resume is None else 3
         self.by_key = {}
         self.fb = self.new_local(I64)
         self.sp0 = self.new_local(I64)
@@ -389,6 +411,12 @@ class FuncGen:
         self.va_blocks = {}
         self.total = 0
         self.blocks = []
+        self.cur_block = 0
+        self.sj_site_list = gen.sj_by_func.get(fi.f.addr, [])
+        self.sj_map = {s.insn: s for s in self.sj_site_list}
+        self.sj_act = None
+        if self.sj_site_list:
+            self.sj_act = self.new_local(I64)
 
     # ---- locals
     def new_local(self, vt):
@@ -456,6 +484,8 @@ class FuncGen:
                     leaders.add(i + 1)
             elif ins.op in (".switch", ".swdisp", ".endswitch"):
                 leaders.add(i)
+            if i in self.sj_map and i + 1 < len(body):
+                leaders.add(i + 1)    # a longjmp resumes right after the call
         starts = sorted(x for x in leaders if x < len(body))
         blocks = []
         for k, st in enumerate(starts):
@@ -649,15 +679,30 @@ class FuncGen:
                 store = {8: I64_STORE8, 16: I64_STORE16, 32: I64_STORE32,
                          64: I64_STORE}[bits]
                 c.mem(store, log2(bits // 8), 0)
+        if self.sj_act is not None:
+            # register this setjmp activation so a longjmp can be told apart
+            # from a longjmp to a dead frame
+            c.op(CALL)
+            c.u(self.gen.sj_enter_idx)
+            c.set(self.sj_act)
 
     def emit_epilogue(self):
+        c = self.c
+        if self.sj_act is not None:
+            # sj_leave in the epilogue: every exit path (including an unwinding
+            # return) drops this activation
+            c.get(self.sj_act)
+            c.op(CALL)
+            c.u(self.gen.sj_leave_idx)
         if self.total > 0:
-            c = self.c
             c.get(self.fb)
             c.gset(G_SP)
 
     def emit_return_default(self):
         self.emit_epilogue()
+        self.emit_default_value()
+
+    def emit_default_value(self):
         c = self.c
         if self.fi.res_vt is None:
             c.op(RETURN)
@@ -672,6 +717,14 @@ class FuncGen:
     def compile(self):
         f = self.f
         self.blocks = self.build_blocks()
+        self.block_of = {}
+        for k, blk in enumerate(self.blocks):
+            for i in range(blk[0], blk[1]):
+                self.block_of[i] = k
+        for site in self.sj_site_list:
+            site.block = self.block_of.get(site.insn + 1)
+        if self.sj_site_list:
+            self.check_setjmp()
         self.call_args_map = self.scan_args()
         va = self.scan_varargs()
         frame_ir = self.frame_ir()
@@ -681,39 +734,75 @@ class FuncGen:
             off += size
             self.va_blocks[i] = (-off, slots)     # below the IR frame
         self.total = align16(off)
-        self.prologue()
         c = self.c
         K = len(self.blocks)
-        simple = K == 1 and (not f.body or f.body[-1].op not in ("jmp", "bnz", "bz"))
+        if self.resume is not None:
+            self.resume_prologue()
+            if self.resume.block is None:
+                self.emit_epilogue()
+                self.emit_default_value()
+            else:
+                self.emit_machine()
+            c.op(END)
+            return
+        self.prologue()
+        simple = (K == 1 and not self.gen.has_sj
+                  and (not f.body or f.body[-1].op not in ("jmp", "bnz", "bz")))
         if simple:
             self.emit_block(0)
         else:
-            # block $exit; loop $dispatch; block $b0; ...; block $b(K-1);
-            # local.get $pc; br_table K-1..0 0;
-            # end; <code of block K-1>; end; <code of block K-2>; ...; end; <code of block 0>;
-            # end; end
-            # Branching to the label of block i lands right after its `end`,
-            # i.e. at the start of block i's code; `br` to $dispatch from the code
-            # of block i has depth i (i + 1 inside an `if`).
-            c.op(BLOCK, VOID)
-            c.op(LOOP, VOID)
-            for _ in range(K):
-                c.op(BLOCK, VOID)
-            c.get(self.pc)
-            c.op(BR_TABLE)
-            c.u(K)
-            for i in range(K):
-                c.u(K - 1 - i)
-            c.u(0)
-            for i in reversed(range(K)):
-                c.op(END)
-                self.emit_block(i)
-            c.op(END)   # loop
-            c.op(END)   # exit
-            if self.fi.res_vt is not None:
-                # the dispatch loop never exits by falling out; satisfy validation
-                c.op(UNREACHABLE)
+            self.emit_machine()
         c.op(END)
+
+    def emit_machine(self):
+        c = self.c
+        K = len(self.blocks)
+        # block $exit; loop $dispatch; block $b0; ...; block $b(K-1);
+        # local.get $pc; br_table K-1..0 0;
+        # end; <code of block K-1>; end; <code of block K-2>; ...; end; <code of block 0>;
+        # end; end
+        # Branching to the label of block i lands right after its `end`,
+        # i.e. at the start of block i's code; `br` to $dispatch from the code
+        # of block i has depth i (i + 1 inside an `if`).
+        c.op(BLOCK, VOID)
+        c.op(LOOP, VOID)
+        for _ in range(K):
+            c.op(BLOCK, VOID)
+        c.get(self.pc)
+        c.op(BR_TABLE)
+        c.u(K)
+        for i in range(K):
+            c.u(K - 1 - i)
+        c.u(0)
+        for i in reversed(range(K)):
+            c.op(END)
+            self.emit_block(i)
+        c.op(END)   # loop
+        c.op(END)   # exit
+        if self.fi.res_vt is not None:
+            # the dispatch loop never exits by falling out; satisfy validation
+            c.op(UNREACHABLE)
+
+    def resume_prologue(self):
+        """Entry used after a longjmp that crossed a host callback (a Python
+        exception): the caller restores this activation's frame from the jmp_buf."""
+        c = self.c
+        site = self.resume
+        c.get(0)                                # the setjmp activation id
+        c.set(self.sj_act)
+        c.get(1)                                # the frame base saved at setjmp
+        c.set(self.fb)
+        c.get(self.fb)
+        if self.total > 0:
+            c.i64c(self.total)
+            c.op(I64_SUB)
+        c.gset(G_SP)                            # this frame's bottom
+        c.get(2)                                # the longjmp value
+        c.set(self.ilocal(site.dst))
+        c.i64c(0)
+        c.gset(G_LJ)
+        c.i32c(site.block)
+        c.set(self.pc)
 
     def emit_block(self, i):
         blk = self.blocks[i]
@@ -722,6 +811,9 @@ class FuncGen:
         for j in range(blk[0], blk[1]):
             self.insn_index = j
             self.emit_insn(body[j])
+            if self.gen.has_sj and body[j].op == "call":
+                # a longjmp may have been delivered by this call
+                self.emit_lj_check(i)
         last = body[blk[1] - 1] if blk[1] > blk[0] else None
         op = last.op if last is not None else None
         if op == "jmp":
@@ -761,6 +853,199 @@ class FuncGen:
             c.set(self.pc)
             c.op(BR)
             c.u(depth)
+
+    # ---- setjmp validation (ISO C 7.13.1.1, same rules as pymat)
+    @staticmethod
+    def _ins_dst(ins):
+        if ins.op in ("st", "ret", "jmp", "bnz", "bz", "copy", "arg") or ins.op in MARKERS:
+            return None
+        return ins.args[0] if ins.args and ins.args[0] != "sp" else None
+
+    @staticmethod
+    def _regs_in(arg):
+        arg = arg.strip("[]")
+        return [arg] if arg.startswith("r") else []
+
+    def _src_operands(self, ins):
+        out = []
+        if ins.op == "st":
+            out += self._regs_in(ins.args[0]) + self._regs_in(ins.args[1])
+        elif ins.op == "ret":
+            out += self._regs_in(ins.args[0]) if ins.args else []
+        elif ins.op in ("bnz", "bz"):
+            out += self._regs_in(ins.args[0])
+        elif ins.op == "jmp" or ins.op in MARKERS:
+            pass
+        elif ins.op == "copy":
+            out += self._regs_in(ins.args[0]) + self._regs_in(ins.args[1])
+        elif ins.op == "claim":
+            out += self._regs_in(ins.args[0])
+        else:
+            for a in ins.args[1:]:
+                out += self._regs_in(a)
+        return out
+
+    def check_setjmp(self):
+        """ISO C 7.13.1.1: setjmp may only be a whole expression statement, or the
+        controlling expression of if/switch/while/do/for, alone, under `!`, or compared
+        with an integer constant.  Anything else is UB and a compile error here: values
+        computed before the setjmp would be live across it, or its value would be stored,
+        computed with or passed on."""
+        body = self.f.body
+        n = len(self.blocks)
+        succs = [[t for t in blk[2] if t is not None] for blk in self.blocks]
+        use = [set() for _ in range(n)]
+        defs = [set() for _ in range(n)]
+        for k, blk in enumerate(self.blocks):
+            for i in range(blk[0], blk[1]):
+                ins = body[i]
+                for r in self._src_operands(ins):
+                    if r not in defs[k]:
+                        use[k].add(r)
+                d = self._ins_dst(ins)
+                if d and d.startswith("r"):
+                    defs[k].add(d)
+        live_in = [set() for _ in range(n)]
+        live_out = [set() for _ in range(n)]
+        changed = True
+        while changed:
+            changed = False
+            for k in reversed(range(n)):
+                out = set()
+                for t in succs[k]:
+                    out |= live_in[t]
+                inn = use[k] | (out - defs[k])
+                if out != live_out[k] or inn != live_in[k]:
+                    live_out[k], live_in[k] = out, inn
+                    changed = True
+        leader_set = {blk[0] for blk in self.blocks}
+        for site in self.sj_site_list:
+            i = site.insn
+            ins = body[i]
+            line = getattr(ins, "line", None)
+            where = f"{line}: setjmp" if line else f"0x{ins.addr:x}: setjmp"
+            k = self.block_of.get(i + 1)
+            live = (live_in[k] if k is not None else set()) - {ins.args[0]}
+            if live:
+                raise WasmError(
+                    f"{where} inside an expression ({self.f.name}): ISO C 7.13.1.1 "
+                    f"allows it only as a whole controlling expression or statement "
+                    f"(UB)")
+            # follow the value: copies, compares with a constant, branches
+            work, seen = [(i + 1, frozenset([ins.args[0]]), frozenset())], set()
+            while work:
+                j, val, flag = work.pop()
+                if (j, val, flag) in seen or j >= len(body):
+                    continue
+                seen.add((j, val, flag))
+                while val or flag:
+                    x = body[j]
+                    srcs = self._src_operands(x)
+                    d = self._ins_dst(x)
+                    used = [r for r in srcs if r in val or r in flag]
+                    nval, nflag = set(val), set(flag)
+                    if d:
+                        nval.discard(d)
+                        nflag.discard(d)
+                    if used:
+                        other = [a for a in x.args[1:] if a not in used]
+                        if x.op == "mov" and len(srcs) == 1 and srcs[0] in val:
+                            nval.add(d)
+                        elif x.op in CMP_OPS and x.ty not in FLOAT_TYPES and len(used) == 1 \
+                                and other and other[0].startswith("#") \
+                                and not other[0].startswith("#f"):
+                            nflag.add(d)
+                        elif x.op in ("bz", "bnz"):
+                            pass
+                        else:
+                            text = getattr(x, "text", x.op)
+                            raise WasmError(
+                                f"{where} whose value is used by `{text.strip()}` "
+                                f"({self.f.name}): ISO C 7.13.1.1 allows its value only as a "
+                                f"controlling expression, alone, under `!` or compared with an "
+                                f"integer constant (UB)")
+                    val, flag = frozenset(nval), frozenset(nflag)
+                    if x.op in ("jmp", "bz", "bnz", "ret") or j + 1 in leader_set:
+                        kk = self.block_of.get(j)
+                        if kk is None:
+                            break
+                        for t in succs[kk]:
+                            work.append((self.blocks[t][0], val, flag))
+                        break
+                    j += 1
+
+    def emit_return_value_local(self, r):
+        """Return from the function with the value of IR register r, as the
+        function's result type (used when a setjmp site is the last thing)."""
+        self.emit_epilogue()
+        ty = self.fi.result_ir
+        c = self.c
+        if ty is not None:
+            if ty in FLOAT_TYPES:
+                self.push_float(r)
+                if ty == "f32":
+                    self.round_f32()
+            else:
+                self.push_int(r, ty)
+        c.op(RETURN)
+
+    def emit_setjmp(self, site):
+        """setjmp(env): write (activation, site id, frame base) into the jmp_buf
+        and produce 0.  A longjmp fills the module globals; the check after
+        each call compares the activation and the site id and resumes here."""
+        c = self.c
+        for off, val in ((0, None), (8, site.id), (16, None)):
+            c.get(self.arg_i(0))
+            c.op(I32_WRAP_I64)
+            if off == 0:
+                c.get(self.sj_act)
+            elif off == 8:
+                c.i64c(val)
+            else:
+                c.get(self.fb)
+            c.mem(I64_STORE, 3, off)
+        c.i64c(0)
+        c.set(self.ilocal(site.dst))
+
+    def emit_lj_check(self, i):
+        """If a longjmp is pending: resume at this function's matching setjmp
+        site, or (no site here) unwind, returning a default value."""
+        c = self.c
+        c.gget(G_LJ)
+        c.op(I64_EQZ)
+        c.op(I32_EQZ)
+        c.op(IF, VOID)
+        if self.sj_site_list:
+            for site in self.sj_site_list:
+                c.gget(G_LJ)
+                c.op(I32_WRAP_I64)
+                c.mem(I64_LOAD, 3, 0)          # env[0] == this activation
+                c.get(self.sj_act)
+                c.op(I64_EQ)
+                c.gget(G_LJ)
+                c.op(I32_WRAP_I64)
+                c.mem(I64_LOAD, 3, 8)          # env[8] == this site
+                c.i64c(site.id)
+                c.op(I64_EQ)
+                c.op(I32_AND)
+                c.op(IF, VOID)
+                c.gget(G_LJV)
+                c.set(self.ilocal(site.dst))
+                c.i64c(0)
+                c.gset(G_LJ)
+                if site.block is not None:
+                    c.i32c(site.block)
+                    c.set(self.pc)
+                    c.op(BR)
+                    c.u(i + 2)
+                else:
+                    self.emit_return_value_local(site.dst)
+                c.op(END)
+            # a longjmp to a frame outside this function: unwind to the caller
+            self.emit_return_default()
+        else:
+            self.emit_return_default()
+        c.op(END)
 
     def emit_insn(self, ins):
         op, ty, a = ins.op, ins.ty, ins.args
@@ -1099,6 +1384,9 @@ class FuncGen:
         keys = sorted(args)
         if tgt.startswith("$"):
             addr = int(tgt[1:], 16)
+            if self.insn_index in self.sj_map:
+                self.emit_setjmp(self.sj_map[self.insn_index])
+                return
             callee_fi = self.gen.fi_by_addr.get(addr)
             if callee_fi is None:
                 # a LibPy C function: a wasm import with the call site's signature
@@ -1245,6 +1533,37 @@ class WasmGen:
                                  for f in self.funcs for ins in f.body)
         self.entry = self.by_addr.get(self.elf["entry"])
         self.meta = {}
+        # setjmp / longjmp: the sites and the two imports the mechanism needs
+        self.sj_sites = []
+        self.sj_by_func = {}
+        self.has_sj = False
+        self.sj_enter_idx = None
+        self.sj_leave_idx = None
+        self.fidx_unknown_idx = None
+        self.resume_infos = []
+        self.find_setjmp()
+
+    def find_setjmp(self):
+        """Find setjmp call sites (direct calls to a LibPy setjmp name) and
+        whether any longjmp is called directly at all."""
+        for f in self.funcs:
+            for i, ins in enumerate(f.body):
+                if ins.op != "call":
+                    continue
+                tgt = ins.args[1]
+                if not tgt.startswith("$"):
+                    continue
+                addr = int(tgt[1:], 16)
+                if addr in self.by_addr:
+                    continue
+                nm = self.cabi.get(addr)
+                if nm in SETJMP_NAMES:
+                    site = SjSite(len(self.sj_sites), f, i, ins.args[0])
+                    self.sj_sites.append(site)
+                    self.sj_by_func.setdefault(f.addr, []).append(site)
+                    self.has_sj = True
+                elif nm in LONGJMP_NAMES:
+                    self.has_sj = True
 
     def intern_type(self, params, results):
         key = (tuple(params), tuple(results))
@@ -1288,6 +1607,10 @@ class WasmGen:
                                 raise WasmError(
                                     f"{f.name}: call to 0x{addr:x}, neither a function "
                                     f"of the program nor a LibPy C function")
+                            if nm in SETJMP_NAMES:
+                                # a setjmp site: compiled inline and resumed by
+                                # the longjmp check, not a host call
+                                continue
                             keys = sorted(cur)
                             if keys != list(range(len(keys))):
                                 raise WasmError(
@@ -1310,6 +1633,28 @@ class WasmGen:
                                 imports.append(imp)
                                 import_of[key] = imp
                     cur = {}
+        if self.has_sj:
+            for nm, cfunc, params, result in (
+                    ("__sj_enter", "sj_enter", [], "i64"),
+                    ("__sj_leave", "sj_leave", ["i64"], "void")):
+                wparams = [I64 for _ in params]
+                wres = [] if result in ("void", "") else [I64]
+                tidx = self.intern_type(wparams, wres)
+                imp = Import(len(imports), nm, cfunc, list(params), result,
+                              wparams, wres, tidx)
+                imports.append(imp)
+                if cfunc == "sj_enter":
+                    self.sj_enter_idx = imp.idx
+                else:
+                    self.sj_leave_idx = imp.idx
+        if self.has_indirect and self.cabi:
+            # called by __fidx for an address that is not a function of the
+            # program (a LibPy C function taken as a pointer, or a bad pointer)
+            tidx = self.intern_type([I64], [I64])
+            imp = Import(len(imports), "__fidx_unknown", "__fidx_unknown",
+                          ["i64"], "i64", [I64], [I64], tidx)
+            imports.append(imp)
+            self.fidx_unknown_idx = imp.idx
         self.imports, self.import_of = imports, import_of
 
     def build(self):
@@ -1370,7 +1715,14 @@ class WasmGen:
                 fidx_code.i32c(slot)
                 fidx_code.op(RETURN)
                 fidx_code.op(END)
-            fidx_code.op(UNREACHABLE)
+            if self.fidx_unknown_idx is not None:
+                fidx_code.get(0)
+                fidx_code.op(CALL)
+                fidx_code.u(self.fidx_unknown_idx)
+                fidx_code.op(I32_WRAP_I64)
+                fidx_code.op(RETURN)
+            else:
+                fidx_code.op(UNREACHABLE)
             fidx_code.op(END)
         # compile all IR functions
         compiled = []
@@ -1412,6 +1764,15 @@ class WasmGen:
                 } for fi in self.fis
             },
         }
+        if self.has_sj:
+            meta["setjmp"] = {
+                "env": "__lj_env",
+                "val": "__lj_val",
+                "sites": [{"id": site.id, "function": site.f.pyname,
+                            "dst": site.dst} for site in self.sj_sites],
+            }
+        if self.fidx_unknown_idx is not None:
+            meta["cabi"] = {hex(a): n for a, n in sorted(self.cabi.items())}
         self.meta = meta
         # ---- sections
         out = bytearray(b"\0asm\x01\x00\x00\x00")
@@ -1461,8 +1822,11 @@ class WasmGen:
         p += uleb(pages)
         section(5, p)
         # 6: globals
-        p = bytearray(uleb(2))
-        for init in (stack_top, stack_limit):
+        g_inits = [stack_top, stack_limit]
+        if self.has_sj:
+            g_inits += [0, 0]          # G_LJ, G_LJV
+        p = bytearray(uleb(len(g_inits)))
+        for init in g_inits:
             p.append(I64)
             p.append(0x01)
             p.append(I64_CONST)
@@ -1473,6 +1837,9 @@ class WasmGen:
         exps = [(fi.pyname, 0x00, fi.idx) for fi in self.fis]
         exps.append(("_start", 0x00, start_idx))
         exps.append(("memory", 0x02, 0))
+        if self.has_sj:
+            exps.append(("__lj_env", 0x03, G_LJ))
+            exps.append(("__lj_val", 0x03, G_LJV))
         p = bytearray(uleb(len(exps)))
         for nm, kind, idx in exps:
             p += wstr(nm)
