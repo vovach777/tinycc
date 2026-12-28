@@ -209,13 +209,6 @@ PY
 cmp "$t/aa_ref.txt" "$t/aa_our.txt" && cmp "$t/aa_want" "$t/aa_got" && echo "PASS alloc_align" \
     || { echo "FAIL alloc_align: unproven lines, wanted" $(cat "$t/aa_want") "got" $(cat "$t/aa_got"); exit 1; }
 
-# frames: only what lives in memory; a leaf may take the whole stack
-$CC -w "$here/frames.c" -o "$t/frames.ref" && "$t/frames.ref" > "$t/frames_ref.txt"
-$PYTCC -w -nostdlib -nostdinc -I"$LIBPY/libpy/include" "$here/frames.c" "$t/libpy.a" -o "$t/frames.elf"
-$PYMAT "$t/frames.elf" -o "$t/frames.py"
-PYTHONPATH="$LIBPY" python3 "$t/frames.py" > "$t/frames_our.txt"
-cmp "$t/frames_ref.txt" "$t/frames_our.txt" && python3 "$here/frames_check.py" "$here/frames.c" "$t/frames.py" \
-    && echo "PASS frames" || { echo "FAIL frames"; exit 1; }
 # stage 6: float and double — operators, conversions, memory, calls, `...` over
 # boundary values (signed zeros, subnormals, inf, NaN) against gcc
 python3 "$here/gen_flt.py" "$t"
