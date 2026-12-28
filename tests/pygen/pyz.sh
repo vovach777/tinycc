@@ -69,7 +69,9 @@ python3 -I d.pyz | head -2 | tr '\n' ' ' | grep -q '^other \[one\]\[two\]\[THREE
 echo 'def f(): return 1 // 0
 f()' > t.py
 python3 "$top/tools/pack_pyz.py" t.py -o t.pyz > /dev/null
-for i in 1 2; do python3 -I t.pyz 2>&1 | grep -q 'def f(): return 1 // 0' || fail "traceback $i"; done
+# Python 3.12 does not look for the text of a line in an archive
+want='def f(): return 1 // 0'; python3 -c 'import sys; sys.exit(sys.version_info >= (3, 13))' && want=', line 1, in f$'
+for i in 1 2; do python3 -I t.pyz 2>&1 | grep -q "$want" || fail "traceback $i"; done
 rm -rf cache; PYZ_NO_CACHE=1 python3 -I d.pyz > /dev/null; [ ! -e cache ] || fail "PYZ_NO_CACHE"
 PYZ_CACHE_DIR=/dev/null/x python3 -I d.pyz > /dev/null || fail "cache: nowhere to write"
 

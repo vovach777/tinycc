@@ -30,8 +30,8 @@ import pyinline  # noqa: E402
 import pyopt  # noqa: E402
 from pyalign import Align  # noqa: E402
 
-if sys.version_info < (3, 13):
-    sys.exit("pymat: Python 3.13+ required (py313-cpython-libpy)")
+if sys.version_info < (3, 12):
+    sys.exit("pymat: Python 3.12+ required")
 
 EM_PYGEN = 0x5059
 SHF_TLS = 0x400
@@ -2518,7 +2518,7 @@ def main(argv):
     ap.add_argument("-O", dest="level", type=int, choices=(0, 1), default=1,
                     help="0: the translation as it is; 1: optimized by pyopt (default)")
     ap.add_argument("-fstacks", dest="stacks", action="store_true",
-                    help="tasks as stacks that switch, not generators: CPython 3.13 or 3.14 with ctypes")
+                    help="tasks as stacks that switch, not generators: CPython 3.12 to 3.14 with ctypes")
     ap.add_argument("-fno-whole-program", dest="whole", action="store_false",
                     help="the functions of the module are called from outside: keep them all, "
                          "assume nothing about their arguments")

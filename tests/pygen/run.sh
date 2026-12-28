@@ -361,11 +361,11 @@ KEEP=$PYMAT PYMAT="$PYMAT -fstacks"
 . "$here/tasks.sh"
 if grep -q "yield from\|(yield" "$t/forks.py" || ! grep -q "_pause()" "$t/forks.py"; then echo "FAIL -fstacks: generators"; exit 1; fi
 PYMAT=$KEEP
-if PYTHONPATH="$LIBPY" python3 -c 'import sys; sys.version_info = (3, 12, 0); import runpy
+if PYTHONPATH="$LIBPY" python3 -c 'import sys; sys.version_info = (3, 11, 0); import runpy
 runpy.run_path(sys.argv[1], run_name="__main__")' "$t/forks.py" > "$t/tk.txt" 2>&1; then
     echo "FAIL -fstacks: went on with a strange Python"; exit 1
 fi
-grep -q "pygen: -fstacks: needs CPython 3.13" "$t/tk.txt"
+grep -q "pygen: -fstacks: needs CPython 3.12" "$t/tk.txt"
 echo "PASS -fstacks: the same with stacks"
 
 # strings in parentheses as initializers; a long ladder of early returns against Python's

@@ -32,8 +32,8 @@ import os
 import sys
 import zipfile
 
-if sys.version_info < (3, 13):
-    sys.exit("Python 3.13+ required (py313-cpython-libpy)")
+if sys.version_info < (3, 12):
+    sys.exit("Python 3.12+ required")
 
 from libpy import vfs
 
