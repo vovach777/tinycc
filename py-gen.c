@@ -299,7 +299,16 @@ ST_FUNC void load(int r, SValue *sv)
             py_emit("mov.%s r%d, #%lld", py_ty(ft), r, (long long)sv->c.i);
         }
     } else if (v == VT_LOCAL) {
-        py_emit("addr r%d, L%d", r, fc);
+        /* An address at the end of an object or outside of it is told by its object: another
+           one may lie there, and pymat has to know whose address it is. */
+        int al, n = 0, base = fc;
+        Sym *y = sv->sym;
+        if (y && (y->r & VT_VALMASK) == VT_LOCAL && (n = type_size(&y->type, &al)) > 0
+            && (fc < y->c || fc >= y->c + n))
+            base = y->c;
+        py_emit("addr r%d, L%d", r, base);
+        if (fc != base)
+            py_emit("add.64 r%d, r%d, #%d", r, r, fc - base);
     } else if (v == VT_CMP) {
         int a = sv->cmp_r & 0xff;
         if (sv->cmp_op == TOK_NE)
