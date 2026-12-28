@@ -68,7 +68,7 @@ def reason(text):
 o_diff = False
 
 
-def run_one(name, pytcc, libpy, cabi, tmp):
+def run_one(name, pytcc, libpy, cabi, tmp, materializer=None):
     src = os.path.join(t2, name + ".c")
     exe = os.path.join(tmp, name)
     cc = [pytcc, "-nostdlib", "-nostdinc", "-I" + os.path.join(libpy, "libpy", "include"),
@@ -82,11 +82,14 @@ def run_one(name, pytcc, libpy, cabi, tmp):
     if r.returncode:
         return "ERR compile", reason(r.stderr + r.stdout), r.stderr
     warnings = r.stderr               # tcc -run prints them before the program's output
-    r = subprocess.run([sys.executable, os.path.join(top, "tools", "pymat.py"),
-                        "--libpy", libpy, exe, "-o", exe + ".py"] + PYMAT.get(name, []),
-                       capture_output=True, text=True)
+    mat = materializer or os.path.join(top, "tools", "pymat.py")
+    if os.path.basename(mat) == "wasmmat.py":
+        mcmd = [sys.executable, mat, exe, "-o", exe + ".py"]
+    else:
+        mcmd = [sys.executable, mat, "--libpy", libpy, exe, "-o", exe + ".py"] + PYMAT.get(name, [])
+    r = subprocess.run(mcmd, capture_output=True, text=True)
     if r.returncode:
-        return "ERR pymat", reason(r.stderr), r.stderr
+        return "ERR " + os.path.basename(mat).replace(".py", ""), reason(r.stderr), r.stderr
     env = dict(os.environ, PYTHONPATH=libpy)
     try:
         r = subprocess.run([sys.executable, exe + ".py"] + ARGS.get(name, []),
@@ -111,6 +114,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--py-tcc", default=os.path.join(top, "py-tcc"))
     ap.add_argument("--libpy", default=os.path.join(top, "lib", "py"))
+    ap.add_argument("--materializer", default=None,
+                    help="pymat.py (default) or wasmmat.py")
     ap.add_argument("-v", action="store_true")
     ap.add_argument("tests", nargs="*")
     ap.add_argument("--diff", action="store_true", help="show the difference of a FAIL")
@@ -132,7 +137,7 @@ def main():
             if n in SKIP and not o.tests:
                 res[n] = ("SKIP", "", "")
                 continue
-            res[n] = run_one(n, o.py_tcc, o.libpy, cabi, tmp)
+            res[n] = run_one(n, o.py_tcc, o.libpy, cabi, tmp, o.materializer)
             k, why, out = res[n]
             print(f"{k:12} {n}" + (f"  — {why}" if why else ""), flush=True)
             if o.v and k != "PASS":
