@@ -59,6 +59,7 @@ class Process {
   constructor(scheduler, pid, ppid, moduleRec) {
     this.sched = scheduler;
     this.pid = pid;
+    this.pgid = pid;
     this.ppid = ppid;
     this.moduleRec = moduleRec;
     this.status = 'ready';   // ready | running | blocked | forking | execing | exited
@@ -236,4 +237,6 @@ class Scheduler {
   }
 }
 
-module.exports = { Scheduler, Process, Pipe, ExitError, TerminateError };
+globalThis.WasmGenProc = { Scheduler, Process, Pipe, ExitError, TerminateError };
+if (typeof module !== 'undefined' && module.exports)
+  module.exports = globalThis.WasmGenProc;

@@ -1,0 +1,485 @@
+#!/usr/bin/env node
+// Check that the host core (tools/wasmcore.js + tools/wasmproc.js) runs inside
+// a bare vm context without any node globals, with an in-memory filesystem.
+// It runs busybox sh for the first four shell scenarios, a sqlite3 database
+// file, and tcc -c byte for byte against py-tcc.
+//
+// Usage: node wasmcore_vm_check.js --busybox busybox.wasm --sqlite3 sqlite3.wasm
+//          --tcc tcc.wasm --pytcc tinycc/py-tcc
+
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+const vm = require('vm');
+const os = require('os');
+const crypto = require('crypto');
+const util = require('util');
+const child_process = require('child_process');
+
+function arg(name, def) {
+  const i = process.argv.indexOf('--' + name);
+  if (i < 0) return def;
+  return process.argv[i + 1];
+}
+
+const busyboxBytes = new Uint8Array(fs.readFileSync(arg('busybox')));
+const sqliteBytes = new Uint8Array(fs.readFileSync(arg('sqlite3')));
+const tccBytes = new Uint8Array(fs.readFileSync(arg('tcc')));
+const pytcc = arg('pytcc');
+const toolsDir = path.resolve(__dirname, '..', '..', 'tools');
+const wasmprocSrc = fs.readFileSync(path.join(toolsDir, 'wasmproc.js'), 'utf8');
+const wasmcoreSrc = fs.readFileSync(path.join(toolsDir, 'wasmcore.js'), 'utf8');
+
+const APPLETS = new Set([
+  '[', '[[', 'ash', 'awk', 'base64', 'basename', 'cat', 'chmod', 'cksum', 'cmp',
+  'comm', 'cp', 'cut', 'date', 'dd', 'diff', 'dirname', 'du', 'echo', 'env',
+  'expr', 'false', 'find', 'fold', 'grep', 'head', 'hexdump', 'id', 'kill',
+  'ln', 'ls', 'md5sum', 'mkdir', 'mktemp', 'mv', 'nl', 'od', 'paste', 'printf',
+  'pwd', 'readlink', 'realpath', 'rm', 'rmdir', 'sed', 'seq', 'sh', 'sha1sum',
+  'sha256sum', 'sha512sum', 'sleep', 'sort', 'split', 'stat', 'strings', 'tail',
+  'tar', 'tee', 'test', 'timeout', 'touch', 'tr', 'true', 'uname', 'uniq',
+  'usleep', 'wc', 'which', 'xargs', 'xxd', 'yes'
+]);
+
+const S_IFREG = 0o100000, S_IFDIR = 0o040000, S_IFLNK = 0o120000, S_IFCHR = 0o020000;
+function fail(code) { const e = new Error(code); e.code = code; throw e; }
+function norm(p) {
+  p = String(p);
+  if (!p.startsWith('/')) p = '/work/' + p;
+  return path.posix.resolve('/', p);
+}
+
+class MemoryFs {
+  constructor() {
+    this.files = new Map();
+    this.ino = 1;
+    this.mkdirp('/');
+    this.mkdirp('/bin');
+    this.mkdirp('/tmp');
+    this.mkdirp('/dev');
+    this.mkdirp('/work');
+    this.put('/bin/sh', new Uint8Array(0), 0o755);
+    this.put('/bin/sqlite3', new Uint8Array(0), 0o755);
+    this.put('/bin/tcc', new Uint8Array(0), 0o755);
+    this.add('/dev/null', { type: 'chr', mode: S_IFCHR | 0o666, data: new Uint8Array(0), ino: this.ino++ });
+    this.add('/dev/zero', { type: 'chr', mode: S_IFCHR | 0o666, data: new Uint8Array(0), ino: this.ino++ });
+  }
+  add(p, e) {
+    const t = Date.now();
+    e.atimeMs = e.mtimeMs = e.ctimeMs = t;
+    if (e.data === undefined) e.data = new Uint8Array(0);
+    this.files.set(norm(p), e);
+    return e;
+  }
+  mkdirp(p) {
+    const segs = norm(p).split('/').filter(Boolean);
+    let cur = '';
+    for (const s of segs) {
+      cur += '/' + s;
+      if (!this.files.has(cur)) this.add(cur, { type: 'dir', mode: S_IFDIR | 0o755, data: new Uint8Array(0), ino: this.ino++ });
+    }
+  }
+  put(p, data, mode) {
+    return this.add(p, { type: 'file', mode: S_IFREG | ((mode === undefined ? 0o644 : mode) & 0o7777),
+      data: Uint8Array.from(data), ino: this.ino++ });
+  }
+  resolve(p, depth) {
+    depth = depth || 0;
+    if (depth > 16) fail('ELOOP');
+    p = norm(p);
+    if (p === '/') return p;
+    const segs = p.split('/').filter(Boolean);
+    let cur = '';
+    for (let i = 0; i < segs.length; i++) {
+      cur += '/' + segs[i];
+      const e = this.files.get(cur);
+      if (e && e.type === 'symlink') {
+        let target = e.target;
+        if (!target.startsWith('/')) target = path.posix.dirname(cur) + '/' + target;
+        const rest = segs.slice(i + 1).join('/');
+        return this.resolve(target + (rest ? '/' + rest : ''), depth + 1);
+      }
+    }
+    return p;
+  }
+  get(p, follow) {
+    return this.files.get(follow === false ? norm(p) : this.resolve(p));
+  }
+  statObj(e) {
+    const size = e.type === 'file' ? e.data.length
+      : (e.type === 'symlink' ? e.target.length : (e.type === 'dir' ? 4096 : 0));
+    return {
+      dev: 1, ino: e.ino, mode: e.mode, nlink: 1, uid: 1000, gid: 1000, rdev: 0,
+      size, blksize: 4096, blocks: Math.ceil(size / 512),
+      atimeMs: e.atimeMs, mtimeMs: e.mtimeMs, ctimeMs: e.ctimeMs,
+      isFile: () => e.type === 'file',
+      isDirectory: () => e.type === 'dir',
+      isSymbolicLink: () => e.type === 'symlink',
+      isCharacterDevice: () => e.type === 'chr'
+    };
+  }
+  parentOk(p) {
+    const par = path.posix.dirname(p);
+    const pe = this.files.get(par);
+    if (!pe) fail('ENOENT');
+    if (pe.type !== 'dir') fail('ENOTDIR');
+  }
+  readdir(p) {
+    p = this.resolve(p);
+    const e = this.files.get(p);
+    if (!e) fail('ENOENT');
+    if (e.type !== 'dir') fail('ENOTDIR');
+    const names = new Set();
+    for (const k of this.files.keys()) {
+      if (k === p) continue;
+      if (path.posix.dirname(k) === p) names.add(path.posix.basename(k));
+    }
+    return [...names].sort().map((name) => {
+      const ne = this.files.get(path.posix.join(p, name));
+      return {
+        name,
+        isFile: () => ne.type === 'file',
+        isDirectory: () => ne.type === 'dir',
+        isSymbolicLink: () => ne.type === 'symlink'
+      };
+    });
+  }
+}
+
+function makeHost(mem, programMap, io) {
+  const fds = new Map();
+  let nextFd = 10;
+  function alloc(obj) { const fd = nextFd++; fds.set(fd, obj); return fd; }
+  function getFd(fd) {
+    const o = fds.get(fd);
+    if (!o) fail('EBADF');
+    return o;
+  }
+  function readStdin(buf, off, len) {
+    const avail = io.stdin.length - io.stdinPos;
+    if (avail <= 0) return 0;
+    const n = Math.min(len, avail);
+    for (let i = 0; i < n; i++) buf[off + i] = io.stdin[io.stdinPos + i];
+    io.stdinPos += n;
+    return n;
+  }
+  function reader(fd, buf, off, len, pos) {
+    if (fd === 0) return readStdin(buf, off, len);
+    if (fd === 1 || fd === 2) fail('EBADF');
+    const o = getFd(fd);
+    if (o.kind === 'stdout' || o.kind === 'stderr') fail('EBADF');
+    if (o.kind === 'null') return 0;
+    if (o.kind === 'zero') {
+      for (let i = 0; i < len; i++) buf[off + i] = 0;
+      return len;
+    }
+    if (o.kind === 'stdin') return readStdin(buf, off, len);
+    const e = mem.get(o.path);
+    if (!e || e.type !== 'file') fail('EBADF');
+    const start = (pos === undefined || pos === null) ? o.pos : pos;
+    if (start >= e.data.length) return 0;
+    const n = Math.min(len, e.data.length - start);
+    for (let i = 0; i < n; i++) buf[off + i] = e.data[start + i];
+    if (pos === undefined || pos === null) o.pos = start + n;
+    return n;
+  }
+  function writer(fd, buf, off, len, pos) {
+    if (fd === 1 || fd === 2) {
+      const dst = fd === 1 ? io.stdout : io.stderr;
+      for (let i = 0; i < len; i++) dst.push(buf[off + i]);
+      return len;
+    }
+    if (fd === 0) fail('EBADF');
+    const o = getFd(fd);
+    if (o.kind === 'stdin') fail('EBADF');
+    if (o.kind === 'null') return len;
+    if (o.kind === 'stdout' || o.kind === 'stderr') {
+      const dst = o.kind === 'stdout' ? io.stdout : io.stderr;
+      for (let i = 0; i < len; i++) dst.push(buf[off + i]);
+      return len;
+    }
+    const e = mem.get(o.path);
+    if (!e || e.type !== 'file') fail('EBADF');
+    const start = (pos === undefined || pos === null)
+      ? ((o.flags & 0o2000) ? e.data.length : o.pos) : pos;
+    const need = start + len;
+    if (need > e.data.length) {
+      const nd = new Uint8Array(need);
+      nd.set(e.data);
+      e.data = nd;
+    }
+    for (let i = 0; i < len; i++) e.data[start + i] = buf[off + i];
+    if (pos === undefined || pos === null) o.pos = start + len;
+    e.mtimeMs = Date.now();
+    return len;
+  }
+  const host = {
+    open(p, flags, mode) {
+      p = mem.resolve(p);
+      if (p === '/dev/null') return alloc({ kind: 'null' });
+      if (p === '/dev/zero') return alloc({ kind: 'zero' });
+      let e = mem.files.get(p);
+      const create = !!(flags & 0o100), excl = !!(flags & 0o200), trunc = !!(flags & 0o1000);
+      if (!e) {
+        if (!create) fail('ENOENT');
+        mem.parentOk(p);
+        e = mem.put(p, new Uint8Array(0), (mode || 0o666) & 0o777);
+      } else if (excl && create) fail('EEXIST');
+      if (e.type === 'dir') fail('EISDIR');
+      if (trunc && ((flags & 3) !== 0)) { e.data = new Uint8Array(0); e.mtimeMs = Date.now(); }
+      return alloc({ kind: 'file', path: p, pos: 0, flags: flags || 0 });
+    },
+    close(fd) { if (fd === 0 || fd === 1 || fd === 2) return 0; if (!fds.has(fd)) fail('EBADF'); fds.delete(fd); return 0; },
+    read: reader,
+    write: writer,
+    fstat(fd) {
+      if (fd === 0 || fd === 1 || fd === 2) {
+        const t = Date.now();
+        return { dev: 1, ino: fd + 1, mode: S_IFCHR | 0o666, nlink: 1, uid: 1000, gid: 1000,
+          rdev: 0, size: fd === 0 ? io.stdin.length : 0, blksize: 4096, blocks: 0,
+          atimeMs: t, mtimeMs: t, ctimeMs: t,
+          isFile: () => false, isDirectory: () => false, isSymbolicLink: () => false };
+      }
+      const o = getFd(fd);
+      if (o.kind === 'file') {
+        const e = mem.get(o.path);
+        if (!e) fail('EBADF');
+        return mem.statObj(e);
+      }
+      const t = Date.now();
+      const size = o.kind === 'stdin' ? io.stdin.length : 0;
+      return { dev: 1, ino: 2, mode: S_IFCHR | 0o666, nlink: 1, uid: 1000, gid: 1000,
+        rdev: 0, size, blksize: 4096, blocks: 0, atimeMs: t, mtimeMs: t, ctimeMs: t,
+        isFile: () => false, isDirectory: () => false, isSymbolicLink: () => false };
+    },
+    stat(p) { const e = mem.get(p); if (!e) fail('ENOENT'); return mem.statObj(e); },
+    lstat(p) { const e = mem.get(p, false); if (!e) fail('ENOENT'); return mem.statObj(e); },
+    access(p, mode) {
+      const e = mem.get(p);
+      if (!e) fail('ENOENT');
+      const m = e.mode & 0o777;
+      if ((mode & 1) && !(m & 0o111)) fail('EACCES');
+      if ((mode & 2) && !(m & 0o222)) fail('EACCES');
+      if ((mode & 4) && !(m & 0o444)) fail('EACCES');
+    },
+    unlink(p) {
+      p = mem.resolve(p); const e = mem.files.get(p);
+      if (!e) fail('ENOENT'); if (e.type === 'dir') fail('EISDIR');
+      mem.files.delete(p);
+    },
+    rename(a, b) {
+      a = mem.resolve(a); b = mem.resolve(b);
+      const e = mem.files.get(a); if (!e) fail('ENOENT');
+      const be = mem.files.get(b);
+      if (be && be.type === 'dir' && e.type !== 'dir') fail('EISDIR');
+      mem.parentOk(b); mem.files.delete(a); mem.files.set(b, e);
+    },
+    mkdir(p, mode) {
+      p = mem.resolve(p);
+      if (mem.files.has(p)) fail('EEXIST');
+      mem.parentOk(p);
+      mem.add(p, { type: 'dir', mode: S_IFDIR | ((mode || 0o755) & 0o7777), data: new Uint8Array(0), ino: mem.ino++ });
+      return 0;
+    },
+    rmdir(p) {
+      p = mem.resolve(p); const e = mem.files.get(p);
+      if (!e) fail('ENOENT'); if (e.type !== 'dir') fail('ENOTDIR');
+      if (mem.readdir(p).length) fail('ENOTEMPTY');
+      mem.files.delete(p); return 0;
+    },
+    chmod(p, mode) {
+      const e = mem.get(p); if (!e) fail('ENOENT');
+      e.mode = (e.mode & ~0o7777) | (mode & 0o7777); return 0;
+    },
+    fsync() { return 0; },
+    fdatasync() { return 0; },
+    ftruncate(fd, n) {
+      const o = getFd(fd); if (o.kind !== 'file') fail('EINVAL');
+      const e = mem.get(o.path); if (!e) fail('EBADF');
+      const nd = new Uint8Array(Number(n)); nd.set(e.data.subarray(0, Math.min(e.data.length, nd.length))); e.data = nd; return 0;
+    },
+    fchmod(fd, mode) {
+      const o = getFd(fd); if (o.kind !== 'file') return 0;
+      const e = mem.get(o.path); if (!e) fail('EBADF');
+      e.mode = (e.mode & ~0o7777) | (mode & 0o7777); return 0;
+    },
+    fchown() { return 0; },
+    utimes(p, at, mt) {
+      const e = mem.get(p); if (!e) fail('ENOENT');
+      const conv = (v) => {
+        if (v instanceof Date) return v.getTime();
+        v = Number(v);
+        return v < 1e12 ? v * 1000 : v;
+      };
+      e.atimeMs = conv(at); e.mtimeMs = conv(mt); e.ctimeMs = Date.now(); return 0;
+    },
+    realpath(p) {
+      const rp = mem.resolve(p);
+      if (!mem.files.has(rp)) fail('ENOENT');
+      return rp;
+    },
+    readlink(p) {
+      const e = mem.get(p, false); if (!e) fail('ENOENT');
+      if (e.type !== 'symlink') fail('EINVAL');
+      return e.target;
+    },
+    symlink(target, p) {
+      p = mem.resolve(p);
+      if (mem.files.has(p)) fail('EEXIST');
+      mem.parentOk(p);
+      mem.add(p, { type: 'symlink', mode: S_IFLNK | 0o777, data: new Uint8Array(0),
+        target: String(target), ino: mem.ino++ });
+      return 0;
+    },
+    link(a, b) {
+      a = mem.resolve(a); b = mem.resolve(b);
+      const e = mem.files.get(a); if (!e) fail('ENOENT');
+      if (e.type === 'dir') fail('EPERM');
+      if (mem.files.has(b)) fail('EEXIST');
+      mem.parentOk(b); mem.files.set(b, e); return 0;
+    },
+    readdir(p) { return mem.readdir(p); },
+    readFile(p) { const e = mem.get(p); if (!e) fail('ENOENT'); if (e.type === 'dir') fail('EISDIR'); return Uint8Array.from(e.data); },
+    readHead(p, n) { const e = mem.get(p); if (!e) fail('ENOENT'); if (e.type !== 'file') fail('EISDIR'); return Uint8Array.from(e.data.subarray(0, n)); },
+    randomBytes(n) { return new Uint8Array(crypto.randomBytes(n)); },
+    umask() { return 0o022; },
+    writeStderr(bytes) {
+      for (let i = 0; i < bytes.length; i++) io.stderr.push(bytes[i]);
+      return bytes.length;
+    },
+    now() { return Date.now(); },
+    hrtimeNs() { return process.hrtime.bigint(); },
+    sleep(ms) { return new Promise((resolve) => setTimeout(resolve, Math.max(0, ms))); },
+    sleepSync(ms) {
+      try {
+        const sab = new SharedArrayBuffer(4);
+        Atomics.wait(new Int32Array(sab), 0, 0, Math.max(0, ms));
+      } catch (e) {}
+    },
+    getuid() { return 1000; },
+    geteuid() { return 1000; },
+    getgid() { return 1000; },
+    userInfo() { return { uid: 1000, gid: 1000, username: 'user', homedir: '/work', shell: '/bin/sh' }; },
+    memoryUsageRss() { return process.memoryUsage().rss; },
+    isatty() { return false; },
+    ttySize() { return null; },
+    watchSignal() { return false; },
+    unwatchSignal() {},
+    killSelf() {},
+    installSigint() {},
+    exit(code) { io.hostExit = code; },
+    strerror(code) {
+      try { return util.getSystemErrorMessage(-Math.abs(Number(code))) || ('Unknown error ' + code); }
+      catch (e) { return 'Unknown error ' + code; }
+    },
+    spawn(cmd, opts) {
+      return { status: 127, signal: null, signalNumber: 0, stdout: new Uint8Array(0), stderr: new Uint8Array(0) };
+    },
+    runSystem() { return { status: 127, signal: null, signalNumber: 0, signals: [] }; },
+    findProgram(name) {
+      name = path.basename(String(name || ''));
+      if (name === 'sqlite3') return { name: 'sqlite3', moduleBytes: sqliteBytes };
+      if (name === 'tcc') return { name: 'tcc', moduleBytes: tccBytes };
+      if (APPLETS.has(name)) return { name: 'busybox', moduleBytes: busyboxBytes };
+      return null;
+    },
+    materializeElf() { return null; }
+  };
+  host.__fds = fds;
+  host.__alloc = alloc;
+  return host;
+}
+
+async function runProgram(mem, rootBytes, rootName, argv, env, stdin) {
+  const io = {
+    stdin: Uint8Array.from(stdin || []), stdinPos: 0, stdout: [], stderr: [], hostExit: null
+  };
+  const host = makeHost(mem, null, io);
+  // std descriptors as the core expects to find them in its own table?  The
+  // core installs 0/1/2 itself; the host only sees nodeFd 1/2 through write.
+  const context = vm.createContext({
+    WebAssembly, TextEncoder, TextDecoder, console: undefined,
+    Uint8Array, Int32Array, DataView, ArrayBuffer, BigInt, Map, Set, Promise, JSON,
+    Math, Date, Number, String, Object, Array, Error, TypeError, RangeError,
+    Symbol, Boolean, RegExp, parseInt, parseFloat, isNaN, isFinite,
+    Infinity, NaN, undefined,
+    __host: host,
+    __options: {
+      rootBytes, rootName, argv, env,
+      cwd: '/work', interactive: false, virtualTime: false,
+      pid: 1000 + (mem.pidSeq = (mem.pidSeq || 0) + 1), ppid: 1, umask: 0o022
+    }
+  });
+  const strip = (s) => s.replace(/^#!.*\n/, '');
+  vm.runInContext('(function(){\n' + strip(wasmprocSrc) + '\n})()', context, { filename: 'wasmproc.js' });
+  vm.runInContext('(function(){\n' + strip(wasmcoreSrc) + '\n})()', context, { filename: 'wasmcore.js' });
+  let code;
+  try {
+    code = await vm.runInContext('globalThis.WasmGenCore.create(__host, __options).run()', context);
+  } catch (e) {
+    return { code: 1, stdout: Buffer.from(io.stdout), stderr: Buffer.from(io.stderr), error: e };
+  }
+  if (io.hostExit !== null && (code === undefined || code === null)) code = io.hostExit;
+  return { code, stdout: Buffer.from(io.stdout), stderr: Buffer.from(io.stderr) };
+}
+
+(async () => {
+  const mem = new MemoryFs();
+  const env = { PATH: '/bin', HOME: '/work', PWD: '/work', LANG: 'C' };
+  let good = 0, total = 0;
+  function check(name, cond, detail) {
+    total++;
+    if (cond) { good++; console.log('PASS ' + name); }
+    else { console.log('FAIL ' + name + (detail ? ' — ' + detail : '')); }
+  }
+  async function shell(cmd, opts) {
+    opts = opts || {};
+    return runProgram(mem, busyboxBytes, 'busybox.wasm', ['busybox.wasm', 'sh', '-c', cmd],
+      opts.env || env, opts.stdin);
+  }
+
+  // scenarios 1-4 from mysh.py
+  let r = await shell('echo a | cat');
+  check('scenario 1: echo a | cat', r.code === 0 && r.stdout.toString() === 'a\n',
+    `rc=${r.code} out=${JSON.stringify(r.stdout.toString())} err=${JSON.stringify(r.stderr.toString())}`);
+  r = await shell('x=$(echo hi); echo $x');
+  check('scenario 2: $(echo hi)', r.code === 0 && r.stdout.toString() === 'hi\n',
+    `rc=${r.code} out=${JSON.stringify(r.stdout.toString())} err=${JSON.stringify(r.stderr.toString())}`);
+  r = await shell('echo "$(echo "$(echo "$(echo deep)")")"');
+  check('scenario 3: nested $()', r.code === 0 && r.stdout.toString() === 'deep\n',
+    `rc=${r.code} out=${JSON.stringify(r.stdout.toString())} err=${JSON.stringify(r.stderr.toString())}`);
+  r = await shell('x=$(exit 7); echo $?');
+  check('scenario 4: status of $()', r.code === 0 && r.stdout.toString() === '7\n',
+    `rc=${r.code} out=${JSON.stringify(r.stdout.toString())} err=${JSON.stringify(r.stderr.toString())}`);
+
+  // sqlite3 with a database file in the in-memory filesystem, across two runs
+  r = await shell(`echo 'create table t(a,b); insert into t values(1,"x"),(2,"y");' | sqlite3 /work/db`);
+  check('sqlite3 create db in memory', r.code === 0,
+    `rc=${r.code} out=${JSON.stringify(r.stdout.toString())} err=${JSON.stringify(r.stderr.toString())}`);
+  r = await shell(`echo 'select a,b from t order by a desc;' | sqlite3 /work/db`);
+  check('sqlite3 select from db file', r.code === 0 && r.stdout.toString() === '2|y\n1|x\n',
+    `rc=${r.code} out=${JSON.stringify(r.stdout.toString())} err=${JSON.stringify(r.stderr.toString())}`);
+
+  // tcc -c inside the in-memory filesystem, compared with native py-tcc
+  const hello = 'int f(int a, int b){return a*b+3;}\n';
+  mem.put('/work/hello.c', Buffer.from(hello), 0o644);
+  r = await shell('tcc -c hello.c -o hello.o');
+  const obj = mem.get('/work/hello.o');
+  let refBytes = null;
+  if (pytcc) {
+    const td = fs.mkdtempSync(path.join(os.tmpdir(), 'vmref-'));
+    try {
+      fs.writeFileSync(path.join(td, 'hello.c'), hello);
+      const pr = child_process.spawnSync(path.resolve(pytcc), ['-c', 'hello.c', '-o', 'hello.o'], { cwd: td });
+      if (pr.status === 0) refBytes = fs.readFileSync(path.join(td, 'hello.o'));
+    } finally { fs.rmSync(td, { recursive: true, force: true }); }
+  }
+  const same = !!(obj && refBytes && Buffer.compare(Buffer.from(obj.data), refBytes) === 0);
+  check('tcc -c hello.c in vm equals py-tcc', r.code === 0 && same,
+    `rc=${r.code} out=${JSON.stringify(r.stdout.toString())} err=${JSON.stringify(r.stderr.toString())} ` +
+    `obj=${obj ? obj.data.length : 'none'} ref=${refBytes ? refBytes.length : 'none'}`);
+
+  console.log(`wasm core in vm: ${good}/${total}`);
+  process.exit(good === total ? 0 : 1);
+})().catch((e) => { console.error(e && e.stack || e); process.exit(1); });
