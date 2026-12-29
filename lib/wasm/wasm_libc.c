@@ -260,12 +260,13 @@ static void heap_mark(void *q, size_t n)
 #ifdef WASM_LIBC_DEBUG
 /* Debug build: report a bad free immediately instead of corrupting the heap. */
 extern ssize_t write(int fd, void *buf, size_t n);
+extern void _exit(int status);
 static void heap_debug(const char *msg)
 {
     size_t n = 0;
     while (msg[n]) n++;
     write(2, (void *)msg, n);
-    __builtin_trap();
+    _exit(134);
 }
 static void heap_check_ptr(void *p)
 {

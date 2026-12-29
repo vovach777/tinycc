@@ -25,35 +25,105 @@ def make_fixture(d, wasm):
 
 
 CASES = [
-    ("pipes", "printf 'a\\nb\\nc\\n' | grep b"),
-    ("cmdsubst", "x=$(echo hi); echo \"$x\""),
+    ("pipes", r"printf 'a\nb\nc\n' | grep b"),
+    ("cmdsubst", r'x=$(echo hi); echo "$x"'),
     ("subshell", "(echo a; echo b) | wc -l"),
     ("amp_wait", "sleep 0.05 & echo started; wait; echo done"),
     ("trap", "trap 'echo caught' TERM; kill -TERM $$; echo after"),
     ("heredoc", "cat <<EOF\nline1\nline2\nEOF"),
     ("kill_pct", "sleep 5 & kill %1; wait $!; echo rc=$?"),
     ("pipefail", "set -o pipefail; false | true; echo rc=$?"),
-    ("xargs", "printf 'a\\nb\\n' | xargs echo"),
-    ("find_exec", "find . -name '*.txt' -exec echo {} \\; | sort"),
+    ("xargs", r"printf 'a\nb\n' | xargs echo"),
+    ("find_exec", r"find . -name '*.txt' -exec echo {} \; | sort"),
     ("yes_head", "yes | head -n 3"),
     ("seq_sort_awk", "seq 200000 | sort -rn | awk 'NR<=3 || NR==200000 {print NR, $1}'"),
     ("sort_desc", "seq 200000 -1 1 | sort -rn | head -n 2"),
     ("sort_equal", "yes 42 | head -n 200000 | sort -rn | uniq -c"),
     ("sort_saw", "awk 'BEGIN{for(i=0;i<200000;i++)print i%1000}' | sort -rn | head -n 3"),
-    ("utf8", "cat utf8.txt | wc -c; grep -c мир utf8.txt; sed 's/привет/ПРИВЕТ/' utf8.txt"),
-    ("empty", "wc -l empty.txt; cat empty.txt | wc -c"),
+    ("utf8", r"cat utf8.txt | wc -c; grep -c мир utf8.txt; sed 's/привет/ПРИВЕТ/' utf8.txt"),
+    ("empty", r"wc -l empty.txt; cat empty.txt | wc -c"),
     ("big_pipe", "cat big.txt | sort -rn -k2 | head -n 3"),
     ("200_seq", "i=0; while [ $i -lt 200 ]; do (exit 0); i=$((i+1)); done; echo done"),
     ("200_bg", "i=0; while [ $i -lt 200 ]; do (exit 0) & i=$((i+1)); done; wait; echo done"),
+    # environment / getcwd / stdin / scripts / umask
+    ("pwd: PWD wrong", "mkdir d; cd d; pwd", {"env": {"PWD": "/nonexistent/pwd"}}),
+    ("pwd: PWD wrong subshell", "(cd /; pwd); pwd", {"env": {"PWD": "/nonexistent/pwd"}}),
+    ("pwd: no PWD", "mkdir d; cd d; pwd", {"unset_pwd": True}),
+    ("pwd: getcwd loop", "i=0; while [ $i -lt 200 ]; do p=$(pwd); i=$((i+1)); done; echo $p",
+     {"env": {"PWD": "/nonexistent/pwd"}}),
+    ("read: stdin pipe", 'read x; echo "x=$x"', {"stdin": "hello\n"}),
+    ("read: two lines", 'read a; read b; echo "$a/$b"', {"stdin": "one\ntwo\n"}),
+    ("read: /dev/null", "read x; echo rc=$? x=$x"),
+    ("sh from pipe", "sh", {"stdin": "cd /\npwd\necho alive\n"}),
+    ("sh -i from pipe", "sh -i", {"stdin": "cd /\npwd\necho alive\n"}),
+    ("sh script", r"printf 'echo script $1\n' > s.sh; sh s.sh arg"),
+    ("sh script cd", r"mkdir d; printf 'cd d; pwd\n' > d/s.sh; sh d/s.sh",
+     {"env": {"PWD": "/wrong"}}),
+    ("umask inherited", "umask 027; (umask); sh -c 'umask; : > f; stat -c %a f'"),
+]
+
+# The 42 scenarios from mysh.py, with stdin from /dev/null and PWD removed.
+MYSH_CASES = [
+    ("канал", "echo a | cat"),
+    ("подстановка", "x=$(echo hi); echo $x"),
+    ("вложенная подстановка", 'echo "$(echo "$(echo "$(echo deep)")")"'),
+    ("код из подстановки", "x=$(exit 7); echo $?"),
+    ("копия памяти", "x=1; (x=2; echo $x); echo $x"),
+    ("копия в канале", "n=0; seq 5 | while read a; do n=$((n+a)); done; echo $n"),
+    ("цикл в канал", "for i in 1 2 3; do echo $i; done | while read a; do echo \"<$a>\"; done"),
+    ("PIPESTATUS через pipefail", "set -o pipefail; (exit 3) | (exit 0); echo $?"),
+    ("sigpipe", "set -o pipefail; yes | head -n 1; echo $?"),
+    ("2 МБ через канал", "head -c 2000000 /dev/zero | tr '\\0' x | wc -c"),
+    ("2 МБ в подстановку", "x=$(head -c 300000 /dev/zero | tr '\\0' y); echo ${#x}"),
+    ("5 звеньев", "seq 20000 | grep 7 | sed 's/7/_/' | sort -r | tail -n 2"),
+    ("stderr в канал", "(echo out; echo err >&2) 2>&1 | sort"),
+    ("stderr отдельно", "ls /нет 2>/dev/null; echo $?"),
+    ("файл и дозапись", "echo a > f; echo b >> f; cat < f; rm f; ls"),
+    ("exec заменяет", "(exec echo replaced; echo никогда); echo дальше"),
+    ("exec файл", "exec 3> z; echo тест >&3; exec 3>&-; cat z"),
+    ("here-doc с подстановкой", "v=7; cat <<E | tr a-z A-Z\nv=$v $(echo sub)\nE"),
+    ("именованный канал", "mkfifo p; (echo через > p) & cat p; wait"),
+    ("порядок фоновых", "(sleep 0.3; echo второй) & (sleep 0.1; echo первый) & wait; echo всё"),
+    ("код фонового", "(exit 5) & wait $!; echo $?"),
+    ("kill -9", "sleep 9 & p=$!; kill -9 $p; wait $p; echo $?"),
+    ("trap EXIT", "trap 'echo пока' EXIT; echo работа; exit 4"),
+    ("trap в родителе, сигнал из ребёнка", "trap 'echo поймал' USR1; (kill -USR1 $$); echo конец"),
+    ("сигнал во время wait", "trap 'echo поймал' USR1; p=$$; (sleep 0.1; kill -USR1 $p) & wait; echo rc=$?"),
+    ("timeout", "timeout 0.3 sleep 5; echo $?"),
+    ("xargs по одному", "seq 5 | xargs -n 2 echo"),
+    ("xargs sh", "printf 'a b\\0c' | xargs -0 -n 1 sh -c 'echo \"[$0]\"'"),
+    ("find -exec +", "touch q1 q2 q3; find . -name 'q*' -exec echo {} + | tr ' ' '\\n' | sort"),
+    ("tar через канал", "mkdir d; echo 1 > d/a; tar cf - d | (mkdir e; cd e; tar xf -); cat e/d/a"),
+    ("gzip туда-обратно", "seq 5000 | gzip | gunzip | md5sum"),
+    ("awk с каналом", "awk 'BEGIN{\"echo из\" | getline x; print x; print \"b\\na\" | \"sort\"}'"),
+    ("рекурсия функций", 'f(){ [ $1 -eq 0 ] && return; echo $1 | cat; f $(($1-1)); }; f 6'),
+    ("300 процессов", 'i=0; while [ $i -lt 300 ]; do x=$(echo $i); i=$((i+1)); done; echo $x'),
+    ("код сигнала", "sh -c 'kill -TERM $$'; echo $?"),
+    ("нет программы", "нетакой 2>/dev/null; echo $?"),
+    ("окружение", "A=1 sh -c 'echo $A'; echo \"[$A]\"; export B=2; sh -c 'echo $B'"),
+    ("cd в подоболочке", "mkdir d; (cd d; pwd | sed 's/.*\\///'); pwd | wc -l"),
+    ("umask и права", "umask 077; echo > t; stat -c %a t"),
+    ("read из канала пополам", "printf 'a\\nb\\nc\\n' | { read x; cat; echo \"x=$x\"; }"),
+    ("tee", "echo hi | tee f1 f2 | cat; cat f1 f2"),
+    ("sort 100 000", "seq 100000 | sort -rn -k1.2 | md5sum"),
 ]
 
 
-def run_case(native, node, host, wasm, name, cmd):
+def run_one(native, node, host, wasm, name, cmd, opts):
+    env = os.environ.copy()
+    env.pop("PWD", None)
+    env.update(opts.get("env", {}))
+    stdin_data = opts.get("stdin")
+    kw = dict(stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=180, env=env)
+    if stdin_data is None:
+        kw["stdin"] = subprocess.DEVNULL
+    else:
+        kw["input"] = stdin_data.encode("utf-8") if isinstance(stdin_data, str) else stdin_data
+
     dn = tempfile.mkdtemp(prefix="shn_")
     try:
         make_fixture(dn, wasm)
-        pn = subprocess.run([native, "sh", "-c", cmd], cwd=dn,
-                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+        pn = subprocess.run([native, "sh", "-c", cmd], cwd=dn, **kw)
         rn, on, en = pn.returncode, pn.stdout, pn.stderr
     finally:
         shutil.rmtree(dn)
@@ -61,11 +131,19 @@ def run_case(native, node, host, wasm, name, cmd):
     try:
         make_fixture(dw, wasm)
         pw = subprocess.run([node, host, os.path.join(dw, "busybox.wasm"), "sh", "-c", cmd],
-                             cwd=dw, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=180)
+                             cwd=dw, **kw)
         rw, ow, ew = pw.returncode, pw.stdout, pw.stderr
     finally:
         shutil.rmtree(dw)
+    # pwd prints the fixture directory; normalize it so native and wasm compare
+    on = on.replace(dn.encode(), b"<DIR>")
+    ow = ow.replace(dw.encode(), b"<DIR>")
     ok = rn == rw and on == ow
+    return ok, name, rn, rw, on, ow, en, ew
+
+
+def show(res):
+    ok, name, rn, rw, on, ow, en, ew = res
     print(("PASS" if ok else "FAIL"), name, f"native_rc={rn} wasm_rc={rw}")
     if not ok:
         print("  native out:", on[:500])
@@ -87,16 +165,37 @@ def main():
     a.node = os.path.abspath(a.node)
     a.host = os.path.abspath(a.host)
     a.wasm = os.path.abspath(a.wasm)
+
+    def filtered(items):
+        out = []
+        for it in items:
+            name, cmd = it[0], it[1]
+            opts = it[2] if len(it) > 2 else {}
+            if a.only and name not in a.only:
+                continue
+            out.append((name, cmd, opts))
+        return out
+
+    from concurrent.futures import ThreadPoolExecutor
+    base = filtered(CASES)
+    mysh = filtered(MYSH_CASES)
+    with ThreadPoolExecutor(max_workers=3) as ex:
+        base_res = list(ex.map(lambda x: run_one(a.native, a.node, a.host, a.wasm, *x), base))
+        mysh_res = list(ex.map(lambda x: run_one(a.native, a.node, a.host, a.wasm, *x), mysh))
     bad = 0
-    total = 0
-    for name, cmd in CASES:
-        if a.only and name not in a.only:
-            continue
-        total += 1
-        if not run_case(a.native, a.node, a.host, a.wasm, name, cmd):
+    for res in base_res:
+        if not show(res):
             bad += 1
-    print(f"busybox sh: {total - bad}/{total} match native (stdout and exit code)")
-    return 1 if bad else 0
+    print("--- mysh.py scenarios ---")
+    myok = 0
+    for res in mysh_res:
+        if show(res):
+            myok += 1
+    print(f"mysh: {myok}/{len(mysh)} match native")
+    total = len(base_res) + len(mysh_res)
+    good = sum(1 for r in base_res + mysh_res if r[0])
+    print(f"busybox sh: {good}/{total} match native (stdout and exit code)")
+    return 1 if good != total else 0
 
 
 if __name__ == "__main__":

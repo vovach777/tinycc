@@ -200,6 +200,56 @@ else
     no "qsort (compile/materialize)"
 fi
 
+# getcwd(NULL,n) and realpath(NULL) return program-owned memory that may be freed;
+# random malloc/calloc/realloc/free with 16-byte alignment (hf.c) and 8-byte (hf8.c)
+if $CC -w -O0 "$here/getcwd_free.c" -o "$t/gc_ref" &&
+   "$t/gc_ref" > "$t/gc_ref.txt" &&
+   $LCC "$here/getcwd_free.c" "$t/wasm_libc.o" "$t/libpy.a" -o "$t/gc.elf" &&
+   $WASMMAT "$t/gc.elf" -o "$t/gc.wasm" &&
+   $CC -w -O0 "$here/malloc_fuzz.c" -o "$t/hf_ref" &&
+   $CC -w -O0 "$here/malloc_fuzz8.c" -o "$t/hf8_ref" &&
+   $LCC "$here/malloc_fuzz.c" "$t/wasm_libc.o" "$t/libpy.a" -o "$t/hf.elf" &&
+   $LCC "$here/malloc_fuzz8.c" "$t/wasm_libc.o" "$t/libpy.a" -o "$t/hf8.elf" &&
+   $WASMMAT "$t/hf.elf" -o "$t/hf.wasm" &&
+   $WASMMAT "$t/hf8.elf" -o "$t/hf8.wasm"; then
+    rc2=0; run_wasm "$t/gc.wasm" > "$t/gc.txt" || rc2=$?
+    if [ "$rc2" = 0 ] && cmp -s "$t/gc_ref.txt" "$t/gc.txt" &&
+       run_wasm "$t/hf.wasm" 200000 1 > "$t/hf.txt" &&
+       "$t/hf_ref" 200000 1 > "$t/hf_ref.txt" &&
+       cmp -s "$t/hf_ref.txt" "$t/hf.txt" &&
+       run_wasm "$t/hf.wasm" 200000 77 > "$t/hf.txt" &&
+       "$t/hf_ref" 200000 77 > "$t/hf_ref.txt" &&
+       cmp -s "$t/hf_ref.txt" "$t/hf.txt" &&
+       run_wasm "$t/hf8.wasm" 200000 77 > "$t/hf8.txt" &&
+       "$t/hf8_ref" 200000 77 > "$t/hf8_ref.txt" &&
+       cmp -s "$t/hf8_ref.txt" "$t/hf8.txt"; then
+        ok "getcwd/free and malloc fuzz (hf.c, hf8.c, 200000 ops)"
+    else
+        no "getcwd/free and malloc fuzz (exit $rc2)"
+    fi
+else
+    no "getcwd/free and malloc fuzz (compile/materialize)"
+fi
+
+# WASM_LIBC_DEBUG: free() of a foreign, interior or already free pointer reports at once
+if $PYTCC -c -w -DWASM_LIBC_DEBUG "$top/lib/wasm/wasm_libc.c" -o "$t/wasm_libc_dbg.o" &&
+   $LCC "$here/heap_debug.c" "$t/wasm_libc.o" "$t/libpy.a" -o "$t/hd.elf" &&
+   $LCC "$here/heap_debug.c" "$t/wasm_libc_dbg.o" "$t/libpy.a" -o "$t/hdd.elf" &&
+   $WASMMAT "$t/hd.elf" -o "$t/hd.wasm" &&
+   $WASMMAT "$t/hdd.elf" -o "$t/hdd.wasm" &&
+   run_wasm "$t/hd.wasm" > "$t/hd.txt" && grep -q '^ok$' "$t/hd.txt" &&
+   run_wasm "$t/hdd.wasm" > "$t/hd.txt" 2>&1 && grep -q '^ok$' "$t/hd.txt"; then
+    hdok=1
+    for m in 2:double free 3:not\ in\ the\ malloc\ heap 4:not\ a\ malloc\ block 5:not\ a\ malloc\ block; do
+        c=${m%%:*}; msg=${m#*:}
+        rc2=0; run_wasm "$t/hdd.wasm" "$c" > "$t/hd.txt" 2>&1 || rc2=$?
+        if [ "$rc2" = 0 ] || ! grep -q "free: $msg" "$t/hd.txt"; then hdok=0; fi
+    done
+    if [ "$hdok" = 1 ]; then ok "malloc debug: bad free reported at once"; else no "malloc debug: bad free"; fi
+else
+    no "malloc debug (compile/materialize)"
+fi
+
 # the same grid and control-flow fuzz as a whole program that prints the table itself
 if $PYTCC -w -nostdlib -nostdinc -I"$LIBPY/libpy/include" -I"$top/include" -I"$t" "$t/fuzz_ref.c" \
         "$t/wasm_libc.o" "$t/libpy.a" -o "$t/fuzz_w.elf" &&
@@ -315,7 +365,7 @@ fi
 
 # real programs from vos/programs, built without the network by tools/build_wasm.sh:
 # busybox applets and shell scenarios against busybox.native, ffmpeg against build/ffmpeg.py
-if sh "$top/tools/build_wasm.sh" "$t/wbuild" busybox ffmpeg > "$t/wbuild.log" 2>&1; then
+if sh "$top/tools/build_wasm.sh" "$t/wbuild" busybox ffmpeg sqlite3 tinycc > "$t/wbuild.log" 2>&1; then
     if $PY "$here/busybox_wasm_check.py" --native "$t/wbuild/busybox.native" \
             --node "$NODE" --host "$WASMHOST" --wasm "$t/wbuild/busybox.wasm" > "$t/bb.txt" 2>&1; then
         ok "busybox applets vs native"
@@ -334,6 +384,14 @@ if sh "$top/tools/build_wasm.sh" "$t/wbuild" busybox ffmpeg > "$t/wbuild.log" 2>
         ok "ffmpeg ppm->bmp vs build/ffmpeg.py"
     else
         cat "$t/ff.txt"; no "ffmpeg"
+    fi
+    if $PY "$here/busybox_programs_check.py" --native "$t/wbuild/busybox.native" \
+            --node "$NODE" --host "$WASMHOST" --busybox "$t/wbuild/busybox.wasm" \
+            --progdir "$t/wbuild" --pytcc "$PYTCC" --wasmmat "$top/tools/wasmmat.py" \
+            > "$t/bp.txt" 2>&1; then
+        ok "busybox sh: sqlite3, tcc, ffmpeg by PATH"
+    else
+        cat "$t/bp.txt"; no "busybox programs by PATH"
     fi
 else
     tail -20 "$t/wbuild.log"; no "build_wasm.sh busybox ffmpeg"

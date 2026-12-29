@@ -1741,28 +1741,25 @@ function main() {
   }
   function findExecModule(p, resolvedPath) {
     const base = path.basename(resolvedPath);
-    if (p.moduleRec && /^busybox(\.wasm)?$/.test(path.basename(p.moduleRec.name || ''))) return p.moduleRec;
+    const dirs = [];
+    if (process.env.WASMGEN_PROGDIR) dirs.push(process.env.WASMGEN_PROGDIR);
+    if (p.moduleRec && p.moduleRec.name) dirs.push(path.dirname(p.moduleRec.name));
+    if (rootModule.name) dirs.push(path.dirname(rootModule.name));
+    // A program of its own (e.g. sqlite3.wasm, tcc.wasm, ffmpeg.wasm) wins
+    // over the busybox applet of the same name; busybox is the fallback for
+    // all applets.
     const cands = [];
-    if (process.env.WASMGEN_PROGDIR) {
-      cands.push(path.join(process.env.WASMGEN_PROGDIR, base + '.wasm'));
-      cands.push(path.join(process.env.WASMGEN_PROGDIR, 'busybox.wasm'));
-    }
+    for (const d of dirs) cands.push(path.join(d, base + '.wasm'));
     if (process.env.WASMGEN_BUSYBOX) cands.push(process.env.WASMGEN_BUSYBOX);
-    if (p.moduleRec && p.moduleRec.name) {
-      const d = path.dirname(p.moduleRec.name);
-      cands.push(path.join(d, base + '.wasm'));
-      cands.push(path.join(d, 'busybox.wasm'));
-    }
-    if (rootModule.name) {
-      const d = path.dirname(rootModule.name);
-      cands.push(path.join(d, base + '.wasm'));
-      cands.push(path.join(d, 'busybox.wasm'));
-    }
+    for (const d of dirs) cands.push(path.join(d, 'busybox.wasm'));
     for (const c of cands) {
+      if (!c) continue;
       try {
         if (fs.existsSync(c) && fs.statSync(c).isFile()) return loadProgramModule(c);
       } catch (e) {}
     }
+    if (p.moduleRec && /^busybox(\.wasm)?$/.test(path.basename(p.moduleRec.name || '')))
+      return p.moduleRec;
     return null;
   }
   function startExec(p, file, argv, envMap) {
@@ -1946,7 +1943,7 @@ function main() {
       if (popenFds && popenFds.has(fd)) { oldFdTable.delete(fd); }
     }
     initRuntime(p, pend.moduleRec, pend.argv, pend.envMap,
-      { fdTable: oldFdTable, fdFlags: oldFdFlags, cwd: old.cwd });
+      { fdTable: oldFdTable, fdFlags: oldFdFlags, cwd: old.cwd, umask: old.procUmask });
     p.fresh = true;
     p.resuming = false;
     p.status = 'ready';
