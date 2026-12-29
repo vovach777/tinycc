@@ -416,6 +416,28 @@ function main() {
         process.stderr.write(msg);
         throw new ExitError(134);
       };
+      case '__wasmgen_die': return (kind, x, y, wid) => {
+        const wh = meta.where || [];
+        const where = wh[Number(wid)] ?? '?';
+        const k = Number(kind);
+        let msg;
+        if (k === 1)
+          msg = `pygen: variable length array of ${x} elements at ${where} (UB, C11 6.7.6.2p5)`;
+        else if (k === 2)
+          msg = `pygen: variable length array of ${x} * ${y} bytes at ${where}: the size does not fit`;
+        else if (k === 3)
+          msg = `pygen: out of memory: a variable length array of ${x} bytes at ${where}`;
+        else if (k === 4)
+          msg = 'pygen: longjmp to a setjmp in the scope of a variable length array that has been left (UB, ISO C 7.13.2.1p2)';
+        else if (k === 5)
+          msg = `pygen: out of memory: ${x} bytes on the stack at ${where}`;
+        else if (k === 6)
+          msg = `pygen: stack overflow: no memory for a frame of ${x} bytes (${where})`;
+        else
+          msg = `pygen: runtime diagnostic ${k} at ${where}`;
+        process.stderr.write(msg + '\n');
+        throw new ExitError(1);
+      };
       case '__fidx_unknown': return (addr) => {
         const name = (meta.cabi || {})[hex(addr)] || ('0x' + BigInt.asUintN(64, addr).toString(16));
         if (['setjmp', '_setjmp', 'sigsetjmp', '__sigsetjmp'].includes(name)) {
@@ -539,6 +561,7 @@ function main() {
   try {
     if (!exp[entry]) throw new Error(`entry ${entry} is not exported`);
     const r = exp[entry](...args);
+    if (meta.atexit && exp[meta.atexit]) exp[meta.atexit]();
     code = Number(BigInt.asIntN(64, BigInt(r))) & 0xff;
   } catch (e) {
     if (e instanceof ExitError) {

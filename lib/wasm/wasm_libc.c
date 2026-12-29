@@ -518,7 +518,8 @@ static void emit_num(Out *o, char *digits, int nd, int sign, int flags, int widt
 
 static double abs_d(double x) { return x < 0 ? -x : x; }
 
-/* format a non-negative double with %f, prec digits after the point */
+/* format a non-negative double with %f, prec digits after the point,
+   rounded to nearest (ties to even) like glibc */
 static void fmt_fixed(Out *o, double x, int prec)
 {
     unsigned long long ip;
@@ -526,22 +527,43 @@ static void fmt_fixed(Out *o, double x, int prec)
     int i;
     char tmp[40];
     int n;
+    char nb[1200];
+    int nl = 0, last, dot = -1;
+    if (prec > 1100) prec = 1100;
     if (x < 0) x = -x;
     ip = (unsigned long long)x;
     frac = x - (double)ip;
     n = to_dec(ip, tmp);
-    for (i = n - 1; i >= 0; i--) out_ch(o, tmp[i]);
+    for (i = n - 1; i >= 0; i--) nb[nl++] = tmp[i];
     if (prec > 0) {
-        out_ch(o, '.');
+        dot = nl;
+        nb[nl++] = '.';
         for (i = 0; i < prec; i++) {
+            int d;
             frac *= 10.0;
-            int d = (int)frac;
+            d = (int)frac;
             if (d < 0) d = 0;
             if (d > 9) d = 9;
-            out_ch(o, (char)('0' + d));
+            nb[nl++] = (char)('0' + d);
             frac -= d;
         }
     }
+    last = nl - 1;
+    if (prec > 0 && (frac > 0.5 || (frac == 0.5 && ((nb[last] - '0') & 1)))) {
+        int k = last;
+        for (;;) {
+            if (k == dot) { k--; continue; }
+            if (k < 0) break;
+            if (nb[k] == '9') { nb[k] = '0'; k--; }
+            else { nb[k]++; break; }
+        }
+        if (k < 0) {
+            for (i = nl; i > 0; i--) nb[i] = nb[i - 1];
+            nb[0] = '1';
+            nl++;
+        }
+    }
+    out_mem(o, nb, (size_t)nl);
 }
 
 static int fmt_double(Out *o, double x, char spec, int flags, int width, int prec, int hasprec)
@@ -764,14 +786,17 @@ typedef struct {
     int ungot;
     unsigned long rpos, rlen;
     unsigned char rbuf[FBUF];
+    unsigned long wlen;
+    unsigned char wbuf[FBUF];
 } WFile;
 static WFile wfiles[NFILE];
 static WFile wstdin;
 static int wstdin_ready;
+static WFile wstdout;
 
 static WFile *get_file(int f, int *fd)
 {
-    if (f == 2) { *fd = 1; return 0; }
+    if (f == 2) { *fd = 1; return &wstdout; }
     if (f == 3) { *fd = 2; return 0; }
     if (f == 1) {
         if (!wstdin_ready) { wstdin.fd = 0; wstdin.ungot = -1; wstdin_ready = 1; }
@@ -809,6 +834,7 @@ void *fopen(const char *path, const char *mode)
         wfiles[i].ungot = -1;
         wfiles[i].rpos = 0;
         wfiles[i].rlen = 0;
+        wfiles[i].wlen = 0;
         return (void *)(long)(i + 4);
     }
 }
@@ -824,21 +850,72 @@ void *fdopen(int fd, const char *mode)
     wfiles[i].ungot = -1;
     wfiles[i].rpos = 0;
     wfiles[i].rlen = 0;
+    wfiles[i].wlen = 0;
     return (void *)(long)(i + 4);
+}
+
+static int wfile_flush(int fd, WFile *wf)
+{
+    if (wf && wf->wlen) {
+        unsigned long n = wf->wlen;
+        wf->wlen = 0;
+        if (write_all(fd, (const char *)wf->wbuf, (size_t)n) < 0) {
+            wf->err = 1;
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static int wfile_write(int fd, WFile *wf, const char *p, size_t n)
+{
+    if (!wf) {
+        if (write_all(fd, p, n) < 0) return -1;
+        return 0;
+    }
+    if (wf->wlen + n > FBUF) {
+        if (wfile_flush(fd, wf) < 0) return -1;
+        if (n >= FBUF) {
+            if (write_all(fd, p, n) < 0) { wf->err = 1; return -1; }
+            return 0;
+        }
+    }
+    memcpy(wf->wbuf + wf->wlen, p, n);
+    wf->wlen += n;
+    return 0;
 }
 
 int fclose(void *f)
 {
-    int fd; WFile *wf = get_file((int)(long)f, &fd);
+    int fd, r; WFile *wf = get_file((int)(long)f, &fd);
     if (fd < 0) return -1;
+    r = wfile_flush(fd, wf);
     if (wf) wf->fd = 0;
-    return close(fd) < 0 ? -1 : 0;
+    if (close(fd) < 0) return -1;
+    return r;
 }
 
 int fflush(void *f)
 {
-    (void)f;
-    return 0;
+    int i, r = 0;
+    if (!f) {
+        if (wfile_flush(1, &wstdout) < 0) r = -1;
+        for (i = 0; i < NFILE; i++)
+            if (wfiles[i].fd > 0 && wfile_flush(wfiles[i].fd, &wfiles[i]) < 0) r = -1;
+        return r;
+    }
+    {
+        int fd; WFile *wf = get_file((int)(long)f, &fd);
+        if (fd < 0) return -1;
+        if (!wf) return 0;
+        return wfile_flush(fd, wf);
+    }
+}
+
+/* called by the wasmmat entry wrapper after main returns */
+void __wasmgen_atexit(void)
+{
+    fflush(0);
 }
 
 int ferror(void *f) { int fd; WFile *wf = get_file((int)(long)f, &fd); return wf ? wf->err : 0; }
@@ -874,10 +951,10 @@ size_t fread(void *ptr, size_t sz, size_t n, void *f)
 
 size_t fwrite(const void *ptr, size_t sz, size_t n, void *f)
 {
-    int fd; get_file((int)(long)f, &fd);
+    int fd; WFile *wf = get_file((int)(long)f, &fd);
     size_t want = sz * n;
     if (fd < 0) return 0;
-    if (write_all(fd, (const char *)ptr, want) < 0) return 0;
+    if (wfile_write(fd, wf, (const char *)ptr, want) < 0) return 0;
     return n;
 }
 
@@ -917,10 +994,10 @@ char *fgets(char *s, int n, void *f)
 
 int fputc(int c, void *f)
 {
-    int fd; get_file((int)(long)f, &fd);
+    int fd; WFile *wf = get_file((int)(long)f, &fd);
     unsigned char b = (unsigned char)c;
     if (fd < 0) return -1;
-    if (write_all(fd, (char *)&b, 1) < 0) return -1;
+    if (wfile_write(fd, wf, (const char *)&b, 1) < 0) return -1;
     return b;
 }
 
@@ -929,9 +1006,9 @@ int putchar(int c) { return fputc(c, (void *)2); }
 
 int fputs(const char *s, void *f)
 {
-    int fd; get_file((int)(long)f, &fd);
+    int fd; WFile *wf = get_file((int)(long)f, &fd);
     if (fd < 0) return -1;
-    if (write_all(fd, s, strlen(s)) < 0) return -1;
+    if (wfile_write(fd, wf, s, strlen(s)) < 0) return -1;
     return 0;
 }
 
@@ -944,7 +1021,7 @@ int puts(const char *s)
 
 int vfprintf(void *f, const char *fmt, va_list ap)
 {
-    int fd; get_file((int)(long)f, &fd);
+    int fd; WFile *wf = get_file((int)(long)f, &fd);
     char sbuf[2048];
     int n;
     va_list ap2;
@@ -953,7 +1030,7 @@ int vfprintf(void *f, const char *fmt, va_list ap)
     n = vsnprintf(sbuf, sizeof(sbuf), fmt, ap);
     if (n < (int)sizeof(sbuf)) {
         va_end(ap2);
-        if (write_all(fd, sbuf, (size_t)n) < 0) return -1;
+        if (wfile_write(fd, wf, sbuf, (size_t)n) < 0) return -1;
         return n;
     }
     {
@@ -961,7 +1038,7 @@ int vfprintf(void *f, const char *fmt, va_list ap)
         if (!big) { va_end(ap2); return -1; }
         vsnprintf(big, (size_t)n + 1, fmt, ap2);
         va_end(ap2);
-        if (write_all(fd, big, (size_t)n) < 0) { free(big); return -1; }
+        if (wfile_write(fd, wf, big, (size_t)n) < 0) { free(big); return -1; }
         free(big);
         return n;
     }
@@ -1003,3 +1080,10 @@ int dprintf(int fd, const char *fmt, ...)
 
 /* stubs for lookup helpers often used by programs */
 int isatty(int fd) { (void)fd; return 0; }
+
+extern void _exit(int);
+void exit(int status)
+{
+    __wasmgen_atexit();
+    _exit(status);
+}

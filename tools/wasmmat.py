@@ -183,6 +183,7 @@ G_SP = 0
 G_SL = 1
 G_LJ = 2                     # pending longjmp: address of the jmp_buf, or 0
 G_LJV = 3                    # the value passed to longjmp
+G_VLA_SEQ = 4               # monotonically increasing VLA record id
 
 # setjmp / longjmp (LibPy C ABI names)
 SETJMP_NAMES = ("setjmp", "_setjmp", "sigsetjmp", "__sigsetjmp")
@@ -460,6 +461,9 @@ class FuncGen:
         if self.alloca_sites:
             self.alloc_head = self.new_local(I64)
             self.alloc_cur = self.new_local(I64)
+        # arrays alive across setjmp must be tracked even when they fit on the stack
+        self.track_vla = (bool(self.sj_site_list)
+                           and any(ins.op == "vla" for ins in self.f.body))
 
     # ---- locals
     def new_local(self, vt):
@@ -558,6 +562,54 @@ class FuncGen:
             else:
                 blk[2] = [k + 1 if k + 1 < len(blocks) else None]
         return blocks
+
+    def check_vla_jumps(self):
+        """A jump into the scope of a variable length array (C11 6.8.6.1p1,
+        6.8.4.2p2), the same check as pymat's FuncGen.check_vla_jumps: tcc
+        accepts it, so the IR has to show that every use of an array is
+        reached after the array's slot was filled."""
+        body = self.f.body
+        vla = {f"[{slot}]" for slot in self.f.vlas}
+        if not vla:
+            return
+
+        def step(st, k):
+            st_, en, _ = self.blocks[k]
+            for i in range(st_, en):
+                ins = body[i]
+                if ins.op == "st" and ins.args[1] == "sp":
+                    slot = ins.args[0]
+                    st = (st[:st.index(slot)] if slot in st else st) + (slot,)
+                elif ins.op == "ld" and (ins.args[1] in vla or ins.args[0] == "sp"):
+                    slot = ins.args[1]
+                    if slot not in st:
+                        return ins
+                    # before a goto everything is given back, its label takes it again
+                    if ins.args[0] == "sp" and not (i and body[i - 1].op == ".goto"):
+                        st = st[:st.index(slot) + 1]
+            return st
+
+        entry, work = {0: ()}, [0]
+        while work:
+            k = work.pop()
+            out = step(entry[k], k)
+            if not isinstance(out, tuple):
+                continue                        # reported below
+            for t in self.blocks[k][2]:
+                if t is None:
+                    continue
+                old = entry.get(t)
+                # what is filled on every way (in the order of filling)
+                new = out if old is None else tuple(x for x in old if x in out)
+                if new != old:
+                    entry[t] = new
+                    work.append(t)
+        for k in sorted(entry):
+            bad = step(entry[k], k)
+            if not isinstance(bad, tuple):
+                raise WasmError(
+                    f"{self.f.file or '?'}:{bad.line or '?'}: jump into the scope of a variable "
+                    f"length array ({self.f.name}; C11 6.8.6.1p1, 6.8.4.2p2)")
 
     def scan_args(self):
         """The `arg` instructions of every `call`, by call index in f.body.
@@ -701,10 +753,12 @@ class FuncGen:
             c.op(I64_SUB)
             c.set(self.sp0)
             if self.f.name not in ("malloc", "free"):
+                # keep STACK_RESERVE bytes of stack above the data segment for
+                # libc helpers (malloc/free and friends) called from this frame
                 c.get(self.sp0)
+                c.gget(G_SL)
                 c.i64c(STACK_RESERVE)
                 c.op(I64_ADD)
-                c.gget(G_SL)
                 c.op(I64_LT_S)
                 c.op(IF, VOID)
                 c.i64c(self.total)
@@ -868,6 +922,7 @@ class FuncGen:
     def compile(self):
         f = self.f
         self.blocks = self.build_blocks()
+        self.check_vla_jumps()
         self.block_of = {}
         for k, blk in enumerate(self.blocks):
             for i in range(blk[0], blk[1]):
@@ -1140,6 +1195,76 @@ class FuncGen:
                 self.push_int(r, ty)
         c.op(RETURN)
 
+    def _emit_vla_jump(self, ins):
+        """longjmp resumes here: arrays alive at the setjmp must still be alive."""
+        c = self.c
+        # target = env[24] (the VLA list saved by setjmp)
+        c.gget(G_LJ)
+        c.op(I32_WRAP_I64)
+        c.mem(I64_LOAD, 3, 24)
+        c.set(self.vla_level)        # the record id saved by setjmp (0: none)
+        c.get(self.vla_hs)
+        c.set(self.vla_cur)
+        c.i32c(0)
+        c.set(self.vla_found)
+        c.op(BLOCK, VOID)
+        c.op(LOOP, VOID)
+        c.get(self.vla_cur)
+        c.op(I64_EQZ)
+        c.op(BR_IF)
+        c.u(1)
+        c.get(self.vla_cur)
+        c.op(I32_WRAP_I64)
+        c.mem(I64_LOAD, 3, 32)
+        c.get(self.vla_level)
+        c.op(I64_EQ)
+        c.op(IF, VOID)
+        c.i32c(1)
+        c.set(self.vla_found)
+        c.op(BR)
+        c.u(2)
+        c.op(END)
+        c.get(self.vla_cur)
+        c.op(I32_WRAP_I64)
+        c.mem(I64_LOAD, 3, 0)
+        c.set(self.vla_rec)          # next record
+        if self.gen.free_idx is not None:
+            c.get(self.vla_cur)
+            c.op(I32_WRAP_I64)
+            c.mem(I64_LOAD, 3, 24)
+            c.set(self.vla_tmp)
+            c.get(self.vla_tmp)
+            c.op(I64_EQZ)
+            c.op(I32_EQZ)
+            c.op(IF, VOID)
+            c.get(self.vla_tmp)
+            c.op(CALL)
+            c.u(self.gen.free_idx)
+            c.op(END)
+            c.get(self.vla_cur)
+            c.op(CALL)
+            c.u(self.gen.free_idx)
+        c.get(self.vla_rec)
+        c.set(self.vla_cur)
+        c.op(BR)
+        c.u(0)
+        c.op(END)
+        c.op(END)
+        # no VLA alive at setjmp: all newer records were freed above
+        c.get(self.vla_level)
+        c.op(I64_EQZ)
+        c.op(IF, VOID)
+        c.i32c(1)
+        c.set(self.vla_found)
+        c.op(END)
+        c.get(self.vla_found)
+        c.op(I32_EQZ)
+        c.op(IF, VOID)
+        self._die(4, "#0", "#0", ins)
+        c.op(END)
+        c.get(self.vla_cur)
+        c.set(self.vla_hs)
+
     def emit_setjmp(self, site):
         """setjmp(env): write (activation, site id, frame base) into the jmp_buf
         and produce 0.  A longjmp fills the module globals; the check after
@@ -1155,6 +1280,23 @@ class FuncGen:
             else:
                 c.get(self.fb)
             c.mem(I64_STORE, 3, off)
+        if self.track_vla and self.vla_hs is not None:
+            # remember the id of the newest VLA record alive at setjmp
+            c.i64c(0)
+            c.set(self.vla_tmp)
+            c.get(self.vla_hs)
+            c.op(I64_EQZ)
+            c.op(I32_EQZ)
+            c.op(IF, VOID)
+            c.get(self.vla_hs)
+            c.op(I32_WRAP_I64)
+            c.mem(I64_LOAD, 3, 32)
+            c.set(self.vla_tmp)
+            c.op(END)
+            c.get(self.arg_i(0))
+            c.op(I32_WRAP_I64)
+            c.get(self.vla_tmp)
+            c.mem(I64_STORE, 3, 24)
         c.i64c(0)
         c.set(self.ilocal(site.dst))
 
@@ -1180,6 +1322,8 @@ class FuncGen:
                 c.op(I64_EQ)
                 c.op(I32_AND)
                 c.op(IF, VOID)
+                if self.track_vla:
+                    self._emit_vla_jump(self.f.body[i])
                 c.gget(G_LJV)
                 c.set(self.ilocal(site.dst))
                 c.i64c(0)
@@ -1252,6 +1396,66 @@ class FuncGen:
         c.get(self.vla_tmp)
         c.set(self.vla_mark_token)
 
+    def _die(self, kind, a, b, ins):
+        """Runtime diagnostic through the host, then trap.
+
+        kind: 1 = VLA with <= 0 elements; 2 = VLA size does not fit;
+              3 = VLA out of memory; 4 = VLA left before longjmp."""
+        c = self.c
+        c.i64c(kind)
+        self.push_int(a)
+        self.push_int(b)
+        c.i64c(self.gen.where_id(self.f, ins))
+        c.op(CALL)
+        c.u(self.gen.die_idx)
+        c.op(UNREACHABLE)
+
+    def _emit_vla_push_record(self, array_local, block_local, a, ins, level_local=None):
+        """Push a VLA record [next, array, level, block, id] onto vla_hs."""
+        c = self.c
+        c.i64c(40)
+        c.op(CALL)
+        c.u(self.gen.malloc_idx)
+        c.set(self.vla_cur)
+        c.get(self.vla_cur)
+        c.op(I64_EQZ)
+        c.op(IF, VOID)
+        self._die(3, a[1], "#0", ins)
+        c.op(END)
+        # unique id: a freed record can be reallocated at the same address
+        c.gget(G_VLA_SEQ)
+        c.i64c(1)
+        c.op(I64_ADD)
+        c.gset(G_VLA_SEQ)
+        c.get(self.vla_cur)
+        c.op(I32_WRAP_I64)
+        c.get(self.vla_hs)
+        c.mem(I64_STORE, 3, 0)
+        c.get(self.vla_cur)
+        c.op(I32_WRAP_I64)
+        c.get(array_local)
+        c.mem(I64_STORE, 3, 8)
+        c.get(self.vla_cur)
+        c.op(I32_WRAP_I64)
+        if level_local is None:
+            c.gget(G_SP)
+        else:
+            c.get(level_local)
+        c.mem(I64_STORE, 3, 16)
+        c.get(self.vla_cur)
+        c.op(I32_WRAP_I64)
+        if block_local is None:
+            c.i64c(0)
+        else:
+            c.get(block_local)
+        c.mem(I64_STORE, 3, 24)
+        c.get(self.vla_cur)
+        c.op(I32_WRAP_I64)
+        c.gget(G_VLA_SEQ)
+        c.mem(I64_STORE, 3, 32)
+        c.get(self.vla_cur)
+        c.set(self.vla_hs)
+
     def _emit_vla(self, ins):
         c = self.c
         a = ins.args
@@ -1283,10 +1487,15 @@ class FuncGen:
         c.op(I64_GE_S)
         c.op(I32_AND)
         c.op(IF, VOID)
+        c.gget(G_SP)
+        c.set(self.vla_rec)
         c.get(self.vla_tmp)
         c.gset(G_SP)
         c.get(self.vla_tmp)
         c.set(self.vla_vp)
+        if self.track_vla:
+            self._emit_vla_push_record(self.vla_tmp, None, a, ins,
+                                        level_local=self.vla_rec)
         c.op(ELSE)
         # heap: block = malloc(n + align)
         self.push_int(a[1])
@@ -1297,7 +1506,9 @@ class FuncGen:
         c.set(self.vla_rec)          # block
         c.get(self.vla_rec)
         c.op(I64_EQZ)
-        c.op(IF, VOID, UNREACHABLE, END)
+        c.op(IF, VOID)
+        self._die(3, a[1], "#0", ins)
+        c.op(END)
         # p = (block + align - 1) & -align
         c.get(self.vla_rec)
         c.i64c(align - 1)
@@ -1308,31 +1519,7 @@ class FuncGen:
         c.get(self.vla_tmp)
         c.set(self.vla_vp)
         # record: [next, array, level, block]
-        c.i64c(32)
-        c.op(CALL)
-        c.u(self.gen.malloc_idx)
-        c.set(self.vla_cur)
-        c.get(self.vla_cur)
-        c.op(I64_EQZ)
-        c.op(IF, VOID, UNREACHABLE, END)
-        c.get(self.vla_cur)
-        c.op(I32_WRAP_I64)
-        c.get(self.vla_hs)
-        c.mem(I64_STORE, 3, 0)
-        c.get(self.vla_cur)
-        c.op(I32_WRAP_I64)
-        c.get(self.vla_vp)
-        c.mem(I64_STORE, 3, 8)
-        c.get(self.vla_cur)
-        c.op(I32_WRAP_I64)
-        c.gget(G_SP)
-        c.mem(I64_STORE, 3, 16)
-        c.get(self.vla_cur)
-        c.op(I32_WRAP_I64)
-        c.get(self.vla_rec)
-        c.mem(I64_STORE, 3, 24)
-        c.get(self.vla_cur)
-        c.set(self.vla_hs)
+        self._emit_vla_push_record(self.vla_vp, self.vla_rec, a, ins)
         c.op(END)
 
     def _emit_vla_save(self):
@@ -1574,6 +1761,25 @@ class FuncGen:
                 c.mem(store, log2(bits // 8), 0)
             return
         if op == "vlasize":
+            if self.gen.die_idx is not None:
+                # n <= 0 is UB (C11 6.7.6.2p5)
+                self.push_int(a[1])
+                c.i64c(0)
+                c.op(I64_LE_S)
+                c.op(IF, VOID)
+                self._die(1, a[1], "#0", ins)
+                c.op(END)
+                # n * size must fit into a signed 64-bit offset
+                self.push_int(a[1])
+                self.push_int(a[2])
+                c.op(I64_MUL)
+                c.i64c(63)
+                c.op(I64_SHR_U)
+                c.op(I64_EQZ)
+                c.op(I32_EQZ)
+                c.op(IF, VOID)
+                self._die(2, a[1], a[2], ins)
+                c.op(END)
             self.push_int(a[1])
             self.push_int(a[2])
             c.op(I64_MUL)
@@ -2019,6 +2225,9 @@ class WasmGen:
         self.free_idx = None
         self.malloc_imp_idx = None
         self.free_imp_idx = None
+        self.die_idx = None
+        self.where_strings = []
+        self.where_ids = {}
         self.types = []
         self.type_map = {}
         self.fis = []
@@ -2067,6 +2276,14 @@ class WasmGen:
             self.type_map[key] = len(self.types)
             self.types.append(key)
         return self.type_map[key]
+
+    def where_id(self, f, ins):
+        """Index of the source position string for runtime diagnostics."""
+        key = f"{f.file or '?'}:{ins.line or '?'}"
+        if key not in self.where_ids:
+            self.where_ids[key] = len(self.where_strings)
+            self.where_strings.append(key)
+        return self.where_ids[key]
 
     def build_data(self):
         elf = self.elf
@@ -2148,7 +2365,7 @@ class WasmGen:
                     continue
                 existing = None
                 for imp in imports:
-                    if imp.cfunc == nm and imp.argtypes == params and imp.result == result:
+                    if imp.cfunc == nm and imp.params == params and imp.result == result:
                         existing = imp
                         break
                 if existing is not None:
@@ -2192,6 +2409,15 @@ class WasmGen:
                           ["i64"], "i64", [I64], [I64], tidx)
             imports.append(imp)
             self.fidx_unknown_idx = imp.idx
+        if self.needs_vla or self.has_alloca:
+            # runtime diagnostics of wasmmat (VLA/alloca limits and UB):
+            # arguments are (kind, a, b, where index into meta["where"])
+            tidx = self.intern_type([I64, I64, I64, I64], [])
+            imp = Import(len(imports), "__wasmgen_die", "__wasmgen_die",
+                          ["i64", "i64", "i64", "i64"], "void",
+                          [I64, I64, I64, I64], [], tidx)
+            imports.append(imp)
+            self.die_idx = imp.idx
         self.imports, self.import_of = imports, import_of
 
     def build(self):
@@ -2224,9 +2450,15 @@ class WasmGen:
             fidx_tidx = self.intern_type([I64], [I32])
         start_idx = nimports + nfuncs + (1 if self.has_indirect else 0)
         entry_fi = None
+        exit_hook_idx = None
+        exit_hook_name = None
         for fi in self.fis:
             if fi.f is self.entry:
                 entry_fi = fi
+            elif (fi.f.name == "__wasmgen_atexit" and not fi.wparams
+                  and fi.res_vt is None):
+                exit_hook_idx = fi.idx
+                exit_hook_name = fi.pyname
         start_tidx = self.intern_type([], [I32])
         start_code = Code()
         if entry_fi is None:
@@ -2248,6 +2480,10 @@ class WasmGen:
                 start_code.i32c(0)
             else:
                 start_code.i32c(0)
+        if exit_hook_idx is not None:
+            # a program with the C library flushes its stdio before returning
+            start_code.op(CALL)
+            start_code.u(exit_hook_idx)
         start_code.op(END)
         fidx_code = None
         if self.has_indirect:
@@ -2318,6 +2554,10 @@ class WasmGen:
             }
         if self.fidx_unknown_idx is not None:
             meta["cabi"] = {hex(a): n for a, n in sorted(self.cabi.items())}
+        if self.where_strings:
+            meta["where"] = list(self.where_strings)
+        if exit_hook_name is not None:
+            meta["atexit"] = exit_hook_name
         self.meta = meta
         # ---- sections
         out = bytearray(b"\0asm\x01\x00\x00\x00")
@@ -2370,6 +2610,9 @@ class WasmGen:
         g_inits = [stack_top, stack_limit]
         if self.has_sj:
             g_inits += [0, 0]          # G_LJ, G_LJV
+        if self.needs_vla:
+            while len(g_inits) <= G_VLA_SEQ:
+                g_inits.append(0)      # unused G_LJ/G_LJV when there is no setjmp
         p = bytearray(uleb(len(g_inits)))
         for init in g_inits:
             p.append(I64)

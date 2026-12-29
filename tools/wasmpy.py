@@ -293,6 +293,9 @@ class WasmModule:
             if self._lj_env is not None and self._lj_env.value(self.store) != 0:
                 self._lj_env.set_value(self.store, 0)
                 raise RuntimeError("longjmp to a setjmp outside any active call")
+            hook = self.meta.get("atexit")
+            if hook and hook in self.functions:
+                self.call(hook)
             return res
         return cabi.start(main_fn, len(info["params"]), sys.argv)
 
@@ -333,6 +336,9 @@ class WasmModule:
         params, result = imp["params"], imp["result"]
 
         def host(caller, *wargs):
+            if imp["cfunc"] == "__wasmgen_die":
+                a = [_decode_arg(caller, ty, v) for ty, v in zip(params, wargs)]
+                raise SystemExit(self._wasmgen_message(a))
             cabi = self._ensure_libpy(caller)
             pyargs = [_decode_arg(caller, ty, v) for ty, v in zip(params, wargs)]
             if imp["cfunc"] == "__fidx_unknown":
@@ -356,6 +362,27 @@ class WasmModule:
                 self._lj_val.set_value(self.store, e.val)
                 return _encode_result(result, 0)
         return host
+
+    def _wasmgen_message(self, a):
+        kind, x, y, wid = a
+        wh = self.meta.get("where", [])
+        where = wh[wid] if 0 <= wid < len(wh) else "?"
+        if kind == 1:
+            return (f"pygen: variable length array of {x} elements at {where} "
+                    f"(UB, C11 6.7.6.2p5)")
+        if kind == 2:
+            return (f"pygen: variable length array of {x} * {y} bytes at {where}: "
+                    f"the size does not fit")
+        if kind == 3:
+            return f"pygen: out of memory: a variable length array of {x} bytes at {where}"
+        if kind == 4:
+            return ("pygen: longjmp to a setjmp in the scope of a variable length "
+                    "array that has been left (UB, ISO C 7.13.2.1p2)")
+        if kind == 5:
+            return f"pygen: out of memory: {x} bytes on the stack at {where}"
+        if kind == 6:
+            return f"pygen: stack overflow: no memory for a frame of {x} bytes ({where})"
+        return f"pygen: runtime diagnostic {kind} at {where}"
 
     def read_memory(self, addr, size):
         return bytes(self.memory.read(self.store, addr, addr + size))
