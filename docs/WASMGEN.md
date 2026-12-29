@@ -8,8 +8,8 @@
 |---|---|---|
 | компилятор | tcc + `py-gen.c`: C → IR в секции `.text` ELF `EM_PYGEN` | этот репозиторий, `./py-tcc` |
 | материализатор | Python (только stdlib): IR → байты wasm | `tools/wasmmat.py` |
-| библиотека C | C, компилируется `py-tcc` и линкуется в программу: память, строки, malloc, printf, stdio, getopt | `lib/wasm/wasm_libc.c` |
-| хозяин для node | JavaScript (stdlib node): файлы, время, процесс, атомики, setjmp-активации | `tools/wasmhost.js` |
+| библиотека C | C, компилируется `py-tcc` и линкуется в программу: память, строки, malloc, точный printf/scanf, stdio, getopt, strto* и регулярные выражения | `lib/wasm/wasm_libc.c` |
+| хозяин для node | JavaScript (stdlib node): файлы и каталоги, время, процесс, сигналы, popen, mmap, атомики, setjmp-активации | `tools/wasmhost.js` |
 | рантайм-обёртка (второй судья) | Python + `wasmtime`: загрузить модуль, вызвать функции | `tools/wasmpy.py` |
 | гейты | те же C-файлы и проверки, что у pymat | `tests/pygen/run_wasm.sh` |
 
@@ -222,18 +222,31 @@ python3 tools/pycabi.py -o libpy.a
 (`tools/wasmhost.js`). В `wasm_libc.c` сейчас:
 
 - память и строки: `memcpy/memmove/memset/memcmp/memchr`, `strlen/strcpy/strncpy/strcat/strncat/
-  strcmp/strncmp/strchr/strrchr/strstr/strspn/strcspn/strpbrk/strtok/strtok_r/strdup/strndup`;
+  strcmp/strncmp/strchr/strrchr/strstr/strspn/strcspn/strpbrk/strtok/strtok_r/strdup/strndup`,
+  `strcasecmp/strncasecmp`;
 - `ctype`, `abs/labs/llabs`;
 - `malloc/calloc/realloc/free/aligned_alloc/memalign/posix_memalign` — в статическом массиве
   64 МиБ внутри линейной памяти;
-- `strtoul/strtol/strtoull/strtoll`, `atoi/atol/atoll`, `qsort`, `bsearch`;
+- `strtoul/strtol/strtoull/strtoll` (переполнение и `ERANGE` как в glibc, границы
+  `LONG_MIN`/`LONG_MAX`/`ULLONG_MAX`), `atoi/atol/atoll`, `qsort`, `bsearch`;
 - `printf/vprintf/fprintf/vfprintf/sprintf/vsprintf/snprintf/vsnprintf/dprintf/puts/putchar/
   putc/fputc/fputs/getchar/getc/fgetc/fgets/ungetc/fopen/fdopen/fclose/fflush/fread/fwrite/
   fseek/ftell/rewind/feof/ferror/clearerr/setvbuf/setbuf/setlinebuf` — буферизация 4 KiB,
   таблица `wfiles[64]` плюс `stdin/stdout/stderr`; `__wasmgen_atexit()` сбрасывает буферы;
-  `exit(status)` зовёт его и `_exit(status)`;
+  `exit(status)` зовёт его и `_exit(status)`. Числа с точкой (`%f`, `%e`, `%g`, `%a`) считаются
+  точно по десятичным цифрам двоичного double и округляются как glibc; `%lld`/`LLONG_MIN`
+  печатается с знаком;
+- `scanf/sscanf/fscanf/vscanf/vsscanf/vfscanf` — с теми же форматами и сообщением о нехватке
+  указателей, что у LibPy;
+- `regcomp/regexec/regerror/regfree` — собственный разборчик POSIX-выражений с кодами и
+  сообщениями ошибок glibc;
+- `perror`, `strerror` (через хозяина), `popen/pclose` — обёртки над хозяином
+  `__wasmgen_popen`/`__wasmgen_pclose`;
 - `getopt/getopt_long/getopt_long_only` с глобалами `optarg`, `optind`, `opterr`, `optopt`
   (поведение и сообщения как у glibc).
+
+Всё остальное (файлы, время, каталоги, сигналы, `mmap`, атомики и т.п.) реализует хозяин; их
+состав — в 2.11.
 
 **setjmp/longjmp.** Реализованы без развёртки стека wasm, через активации:
 - `setjmp(env)` (прямой вызов) пишет в `jmp_buf` тройку `(активация, id места, fb)` и даёт 0;
@@ -253,10 +266,10 @@ python3 tools/pycabi.py -o libpy.a
 и longjmp освобождает только записи, созданные после setjmp (ISO C 6.8.4.2p2). Неверные
 переходы через границу VLA дают ошибки компиляции, как в `pymat.check_vla_jumps`.
 
-**Процессы и хозяин.** В wasm нет системных вызовов: всё, что делает ОС (файлы, время,
-процесс, атомики, setjmp-активации), пересекает границу wasm-импортом. Полный список — в
-2.11. `system()` есть в хозяине node через `child_process`; `fork`/`exec`/`waitpid` и
-истинные сигналы в `tools/wasmhost.js` пока не реализованы (см. 2.11 и 4).
+**Процессы и хозяин.** В wasm нет системных вызовов: всё, что делает ОС (файлы, каталоги,
+время, процесс, сигналы, `mmap`, атомики, setjmp-активации), пересекает границу wasm-импортом.
+Полный список — в 2.11. `system()`, `popen()` и синхронная доставка сигналов в
+`tools/wasmhost.js` реализованы; `fork`/`exec`/`waitpid` и `pipe` — нет (см. 2.11 и 2.12).
 
 **always_inline, -finline-functions, -fno-whole-program.** Модуль всегда содержит все
 функции и экспортирует их; инлайна нет (это оптимизация, на семантику не влияет).
@@ -314,19 +327,33 @@ wasm `i64`, числа с плавающей точкой — как `f64`/`f32`
   — пишут `struct stat` в формате LibPy.
 - `access(path, mode:int) -> 0|-1`, `unlink(path) -> 0|-1`, `remove(path) -> 0|-1`,
   `rename(old, new) -> 0|-1`, `mkdir(path, mode:int) -> 0|-1`, `rmdir(path) -> 0|-1`,
-  `chmod(path, mode:int) -> 0|-1`, `fsync(fd) -> 0|-1`.
+  `chmod(path, mode:int) -> 0|-1`, `fsync(fd) -> 0|-1`, `fdatasync(fd) -> 0|-1`,
+  `ftruncate(fd, n) -> 0|-1`, `fchmod(fd, mode) -> 0|-1`, `creat(path, mode) -> fd|-1`,
+  `isatty(fd:int) -> 0|1`, `dup(fd) -> fd|-1`, `dup2(old, new) -> fd|-1`,
+  `fcntl(fd, cmd, arg) -> int`, `ioctl(fd, req, arg) -> int`, `mkstemp(template:ptr) -> fd|-1`,
+  `utimes(path, times) -> 0|-1`, `utime(path, times) -> 0|-1`, `symlink(target, link) -> 0|-1`.
 - `getcwd(buf:ptr, size:int) -> ptr|0`, `chdir(path) -> 0|-1`.
 - `realpath(path, resolved:ptr) -> ptr|0`, `readlink(path, buf:ptr, size:int) -> n:int|-1`.
+- `opendir(path:ptr) -> ptr|0`, `readdir(dir:ptr) -> ptr|0`, `closedir(dir) -> 0|-1`.
+- `mmap(addr, len, prot, flags, fd, off) -> ptr|-1` и `munmap(addr, len) -> 0|-1`:
+  только анонимные (`MAP_PRIVATE|MAP_ANONYMOUS`) и файловые `MAP_PRIVATE` (содержимое
+  читается в память), из статической области хозяина в линейной памяти (отдельно от
+  `malloc` из `wasm_libc.c`); `MAP_SHARED` и `MAP_FIXED` дают `EINVAL`.
 - `getenv(name) -> ptr|0` — указатель на строку в арене хозяина (освобождать не нужно).
 
 **Процесс, окружение, время.**
 - `getpid() -> int`, `getppid() -> int`, `getuid() -> int`, `geteuid() -> int`,
   `getgid() -> int`.
 - `getpwuid(uid:int) -> ptr` — `struct passwd` в арене хозяина (`pw_name`, `pw_uid`, `pw_gid`).
-- `getrusage(who:int, buf:ptr) -> 0|-1` — сейчас обнуляет 144 байта.
+- `getrusage(who:int, buf:ptr) -> 0|-1` — пишет 144 байта, `ru_maxrss` — RSS процесса в КиБ.
 - `sysconf(name:int) -> int` — для 8 (`_SC_PAGESIZE`) даёт 4096, иначе `-1`.
 - `system(cmd) -> status:int` — в node запускает `child_process.spawnSync(cmd, {shell:true})`
-  и ждёт завершения; в браузере такой синхронный запуск невозможен.
+  и ждёт завершения; `kill` к своему pid из этой оболочки доставляется зарегистрированному
+  обработчику сигнала. В браузере такой синхронный запуск невозможен.
+- `__wasmgen_popen(cmd, mode) -> fd|-1`, `__wasmgen_pclose(fd) -> status`: обёртки `popen`/
+  `pclose` из `wasm_libc.c`. В node это `spawnSync`: режим `r` запускает команду сразу и
+  копит stdout (до 256 МиБ), режим `w` копит вход и запускает команду при `pclose`. Не
+  потоковый ввод-вывод.
 - `exit(code:int)`, `_exit(code:int)` — завершают программу с кодом `code & 0xff`;
   `abort() ->` код 134.
 - `atexit(fn:ptr) -> 0` — хозяин записывает адрес функции; сейчас `wasmhost.js` его не
@@ -335,9 +362,13 @@ wasm `i64`, числа с плавающей точкой — как `f64`/`f32`
 - `time(tp:ptr) -> сек:int` (пишет i64 по `tp`, если он не 0).
 - `gettimeofday(tv:ptr) -> 0` — пишет `{sec:int64, usec:int64}`.
 - `clock_gettime(clk:int, tp:ptr) -> 0` — пишет `{sec:int64, nsec:int64}`.
-- `localtime(tp:ptr) -> ptr`, `gmtime(tp:ptr) -> ptr` — `struct tm` в арене хозяина.
-- `nanosleep(req, rem) -> 0`, `sleep(sec) -> 0`, `usleep(usec) -> 0`, `sched_yield() -> 0` —
-  сейчас заглушки, потому что хозяин синхронный и не может ждать, не блокируя воркер.
+- `localtime(tp:ptr) -> ptr`, `gmtime(tp:ptr) -> ptr`, `localtime_r`, `gmtime_r` —
+  `struct tm` в арене хозяина; `asctime`, `ctime`, `strftime`, `difftime` — там же.
+- `nanosleep(req, rem) -> 0`: `SharedArrayBuffer` + `Atomics.wait` в `try/catch`; в node
+  спит, а на чужой странице без SAB (или без `Atomics.wait`) сразу возвращает 0.
+  `sleep(sec) -> 0`, `usleep(usec) -> 0`, `sched_yield() -> 0` — заглушки без ожидания.
+  `mktime` и `clock` хозяином не реализованы.
+- `fork`, `execve/execvp`, `wait/waitpid`, `pipe` — не реализованы.
 
 **stdio, ошибки, числа.**
 - `__errno_location() -> ptr` — адрес 8-байтовой ячейки `errno`.
@@ -348,11 +379,16 @@ wasm `i64`, числа с плавающей точкой — как `f64`/`f32`
 - `strtod(s, endp:ptr) -> f64`, `strtold(s, endp) -> f64`, `strtof(s, endp) -> f64`,
   `atof(s) -> f64`.
 
-**Сигналы (пока заглушки).**
+**Сигналы.**
 - `signal(sig, handler) -> ptr`, `sigaction(sig, act, oldact) -> int`,
   `sigemptyset(set)`, `sigfillset(set)`, `sigaddset(set, sig)`, `sigdelset(set, sig)`,
-  `sigismember(set, sig)`, `sigprocmask(how, set, oldset)`, `kill(pid, sig)` — сейчас
-  возвращают 0 и ничего не делают.
+  `sigismember(set, sig)`, `sigprocmask(how, set, oldset)`, `kill(pid, sig)`,
+  `__libpy_raise(sig)`. Поддерживаются `SA_RESTART`, `SA_NODEFER`, `SA_RESETHAND`,
+  маска из `sigaction` и ожидающие заблокированные сигналы. `kill` к своему pid и
+  `__libpy_raise` доставляют сигнал синхронно, вызывая обработчик из wasm; для чужих pid —
+  `process.kill`. Внешние сигналы через `process.on` доставляются, когда управление
+  вернётся в цикл событий node, — посреди непрерывного счёта wasm их быть не может.
+  `SIGKILL`/`SIGSTOP` и `sigaction` с обработчиком без `SA_RESTART` не поддерживаются.
 
 **setjmp/longjmp.**
 - `sj_enter()` / `__sj_enter() -> активация:int` — выдать номер живой активации.
@@ -392,12 +428,11 @@ wasm `i64`, числа с плавающей точкой — как `f64`/`f32`
   и ошибка.
 
 **Что граница ещё не покрывает.** В `tools/wasmhost.js` из имён, нужных собранным
-программам, пока нет: `__libpy_raise, clock, closedir, creat, ctime, dup, dup2, execve,
-execvp, fchmod, fchown, fcntl, fork, frexp, ftruncate, gmtime_r, ioctl, localtime_r, mkstemp,
-mktime, mmap, opendir, pclose, perror, pipe, popen, readdir, scalbn, sscanf, strcasecmp,
-strftime, strncasecmp, symlink, utimes, wait, waitpid`. `mmap` нужен `posix.c`, `scanf` и
-`sscanf` нужны тестам и sqlite/busybox/ffmpeg, `opendir/readdir` и остальное — busybox/
-sqlite/ffmpeg.
+программам, пока нет только `clock`, `fchown`, `mktime`, `pipe`, `fork`, `execve`, `execvp`,
+`wait`, `waitpid`. Остальной список прошлого круга (`__libpy_raise`, каталоги, `creat`,
+`dup/dup2`, время, `fcntl/ioctl`, `mmap`, `mkstemp`, `popen/pclose`, `scanf`, `strcasecmp`,
+`strftime`, `symlink`, `utimes` и т.п.) уже реализован; `scanf/sscanf` и регулярные
+выражения — в `wasm_libc.c`.
 
 **Как эта граница ляжет на несколько процессов, fork/waitpid, блокирующее чтение и сигналы.**
 Сейчас каждый запуск — один синхронный стек wasm в одном воркере; `SharedArrayBuffer` на
@@ -415,20 +450,46 @@ sqlite/ffmpeg.
    возвращает статус. Для конвейера с параллельно живущими процессами этого мало: один из
    процессов должен уметь остановиться в середине C-стека.
 3. **Блокирующее чтение из канала и `waitpid`** без `SharedArrayBuffer`/`Atomics.wait`
-   делаются приостановкой стека wasm. Рекомендуемый путь для vos.js: если доступен
-   `WebAssembly.Suspending`/`WebAssembly.promising` (JSPI), объявить все ОС-импорты
-   suspending, а экспортированные функции запускать через `WebAssembly.promising`; тогда
-   `read`/`waitpid` возвращают Promise, а планировщик хозяина переключает процессы по await.
-   Если JSPI недоступен, нужен Asyncify-подобный трансформ wasm — сохранять стек и локальные
-   переменные в линейную память на входе в каждый ОС-импорт и восстанавливать при
-   возобновлении; это можно делать в `wasmmat.py` на уровне генерируемых функций. Пока
-   ничего из этого не реализовано: в node один процесс, а `sleep`/`nanosleep` — заглушки.
+   делаются приостановкой стека wasm. JSPI (`WebAssembly.Suspending`/`WebAssembly.promising`)
+   умеет приостановить стек, но не копирует его: он не даёт снимка и повторного запуска из
+   одной точки. Поэтому `fork`, который возвращается дважды посреди C-функции, на одном JSPI
+   не сделать, а оболочка busybox держится именно на `fork`. **Выбранный путь для vos.js —
+   копируемый стек в линейной памяти** (Asyncify-подобный трансформ wasm), прототип которого
+   описан в 2.12. JSPI остаётся дешёвым вариантом для приостановки без `fork`.
 4. **Сигналы** при синхронном планировщике доставляются только в точках вызова хозяина:
    хозяин держит у каждого процесса маску ожидающих сигналов и проверяет её в начале
    каждого импорта (и, при необходимости, в дополнительных точках между вызовами
    сгенерированного кода); обработчик вызывается, только когда стек этого процесса наверху.
-   Асинхронного прерывания посреди чистой арифметики без таймера/потоков быть не может. В
-   `wasmhost.js` сигналы пока заглушки.
+   Асинхронного прерывания посреди чистой арифметики без таймера/потоков быть не может.
+   В `wasmhost.js` сигналы реализованы синхронно (см. 2.11).
+
+### 2.12. Замер: копируемый стек против JSPI
+
+Прототип в `tools/wasmmat.py` (флаг `--copy-stack`, по умолчанию выключен) сохраняет
+локальные переменные функций в теневой стек в линейной памяти при входе/выходе и вокруг
+IR-вызовов: в модуле появляются глобалы `__cs_top = 5`, `__cs_cur = 6`, `__cs_saved_top = 7`,
+`__cs_suspend = 8`, размер копируемого стека `CS_SIZE = 1 << 20`. При приостановке стек
+остаётся в линейной памяти, его можно снять копией `memory.buffer` и возобновить несколько
+раз из одной точки. На образце `/tmp/cswork/cs_sample.c` (рекурсия с вызовом `__cs_pause`)
+прямой запуск даёт код 236; запуск с приостановкой возвращает 0 и сохраняет стек
+(`__cs_top - __cs_saved_top = 224`), а два последовательных возобновления из одного снимка
+дают 236 и 236. `wasm-validate` на модулях с `--copy-stack`
+проходит.
+
+Цена на готовых программах (sqlite3 — 30000 строк из `WITH RECURSIVE`, индекс и два запроса
+из `/tmp/csbench/test.sql`; tcc — самосборка `tcc.c` с целью x86-64 и флагами из
+`tests/pygen/selfhost_wasm.sh`; три прогона каждого варианта):
+
+| что | обычный wasm | `--copy-stack` | замедление | размер модуля |
+|---|---|---|---|---|
+| sqlite3 | 0,482 / 0,487 / 0,502 с | 0,796 / 0,905 / 1,134 с | медиана 0,487 → 0,905 с, ~1,86× | 5 520 066 → 11 959 829 байт (2,17×) |
+| tcc.c → tcc.o | 0,466 / 0,481 / 0,496 с | 0,606 / 0,658 / 0,675 с | медиана 0,481 → 0,658 с, ~1,37× | 1 557 875 → 3 281 601 байт (2,11×) |
+| `build/tcc.elf` | — | — | — | 1 019 931 → 2 151 982 байт (2,11×) |
+| `build/sqlite3.elf` | — | — | — | 5 127 766 → 10 720 917 байт (2,09×) |
+
+Вывод: для vos.js брать копируемый стек в линейной памяти, несмотря на ~1,4–1,9×
+замедление и ~2,1× размер модуля, потому что без копирования стека нет `fork`. В этом круге
+трансформ не включён по умолчанию и во все программы не внедряется.
 
 ## 3. Расхождения с PYGEN.md / pymat (и причины)
 
@@ -461,10 +522,10 @@ sqlite/ffmpeg.
    поддерживается (ошибка `functions returning several types`): у wasm-функции один тип
    результата. `pymat` такое допускает.
 7. **Библиотека C**. Реализована внутри wasm (`lib/wasm/wasm_libc.c`): память, строки,
-   `malloc`, `printf`, `stdio`, `getopt`, `strto*`, `qsort`; `setjmp`/`longjmp` сделаны через
-   активации хозяина, VLA поддержаны (см. 2.8). Чего нет в `wasm_libc.c` (например,
-   `scanf`/`sscanf`, регулярные выражения), остаётся wasm-импортом; `fork`/`exec`/`waitpid`
-   и сигналы не реализованы хозяином.
+   `malloc`, точный `printf`, `scanf`, `stdio`, `getopt`, `strto*`, `qsort`, `regcomp/
+   regexec/regerror/regfree`; `setjmp`/`longjmp` сделаны через активации хозяина, VLA
+   поддержаны (см. 2.8). Синхронная доставка сигналов, `mmap`, каталоги, время, `popen` и
+   остальное сделаны в хозяине (2.11); `fork`/`exec`/`waitpid`/`pipe` пока не реализованы.
 8. **FFI-адреса функций**: C-указатель на функцию — это ELF-адрес (i64), не индекс таблицы;
    вызов идёт через `__fidx` + `call_indirect`. Из этого несовпадение типов call-site и
    объявленной сигнатуры ловится валидатором wasm как ошибка (у pymat — Python TypeError).
@@ -488,36 +549,25 @@ sh tests/pygen/run_wasm.sh
 program, goto, setjmp, fuzz и UB, selfhost и tests2 — в node через `tools/wasmhost.js` и
 `wasm_libc.o`.
 
-Последний прогон (wasm-гейты на node 22, около 61 с):
-`wasm gates passed: 39`, скрипт выходит с кодом 1, потому что в конце есть список не
-прошедших гейтов. Прошли:
-- 9 чистых гейтов: `return42`, `arith1`, `alu2`, `ctl`, `fuzz`, `mem`, `call`, `align`,
-  `flt`;
+Последний прогон (wasm-гейты на node 22, около 1 минуты):
+**`wasm gates passed: 46`**, 0 FAIL, скрипт выходит с кодом 0. Прошли все гейты, в том числе:
+- 9 чистых гейтов в wasmtime через `tools/wasmpy.py`: `return42`, `arith1`, `alu2`, `ctl`,
+  `fuzz`, `mem`, `call`, `align`, `flt`;
 - `fuzz, whole program`, `goto 0..3`, `setjmp (exit 3)`,
   `setjmp_ub: 3 compile errors, 3 traps`;
 - программы с библиотекой C: `names`, `errno`, `dead`, `cond`, `exits`, `opt`, `inline`,
   `files`, `files, stdout to a full disk`, `volatile (exit 80)`, `ainline`, `getopt`,
   `getopt_own`, `frame_ends`, `frame_outside`, `noreturn (exit 7)`, `paren_str`, `ladder`,
   `link: objects, library, partial link`;
+- `libc_cmp (exit 3)` и fuzz библиотеки: `printf/strtol/strings fuzz` против gcc на
+  случайных форматах, числах и граничных значениях с постоянным зерном;
+- `posix`, `signals`, `scanf`, `scanf: a missing pointer`, `regex`;
 - VLA: `vla: vla.c, stack.c, 7 UB cases, 17 jumps as gcc`, `vla fuzz`;
-- selfhost: `selfhost wasm: hello.o, tcc.o (721970 bytes), foldub.o as the native tcc`;
-- `tests2`: gate 117/121 PASS (4 известных FAIL в `tests2.wasm.fail`); ещё 2 теста вне
-  `tests2.pass` дают `ERR compile` (`90_struct-init`, `119_random_stuff`).
-
-Не проходят в node (5 гейтов из `run.sh`):
-
-| гейт | причина |
-|---|---|
-| `posix` | `wasm host: import mmap is not supported in node`; в `tools/wasmhost.js` нет `mmap/munmap` и части POSIX-вызовов |
-| `signals` | `signal/sigaction/sigprocmask/kill` — заглушки в `tools/wasmhost.js`, настоящих сигналов нет |
-| `scanf`, `scanf: a missing pointer` | в `wasm_libc.c` нет `scanf/sscanf/vscanf/vsscanf` |
-| `regex` | в `wasm_libc.c` нет `regcomp/regexec/regerror/regfree` |
-
-`tests2` в node: 117/121, из них 4 известных непроходящих:
-`42_function_pointer` (вывод отличается: `fprintf` через указатель на функцию ничего не
-печатает), `124_atomic_counter` и `144_tls` (`pthread_create` не поддержан в node без
-потоков/`SharedArrayBuffer`), `151_atomic_header` (вызов `atomic_signal_fence` через
-указатель не поддержан в wasm).
+- selfhost: `selfhost wasm: hello.o, tcc.o (721970 bytes), foldub.o, target PY tcc.o`;
+- `tests2`: gate 119/121 PASS, 2 известных FAIL в `tests2.wasm.fail`:
+  `124_atomic_counter` и `144_tls` (оба — `pthread_create` не поддержан в node без
+  потоков/`SharedArrayBuffer`). Ещё 2 теста вне `tests2.pass` дают `ERR compile`
+  (`90_struct-init`, `119_random_stuff`).
 
 Запуск в node без Python (все гейты с библиотекой C идут так):
 ```
@@ -525,7 +575,10 @@ python3 tools/wasmmat.py prog.elf -o prog.wasm
 ../tools/node tools/wasmhost.js prog.wasm [аргументы]
 ```
 `wasmhost.js` требует только стандартный модуль node; Python нужен лишь для `wasmmat.py`
-(как и раньше, сам материализатор остаётся на Python).
+(как и раньше, сам материализатор остаётся на Python). `wasmmat.py` проверен на Python 3.12
+(3.12.3) и не требует `wasmtime`: `build/tcc.elf` даёт байт в байт тот же wasm, что на 3.13,
+в том числе с `--copy-stack`; `build/ffmpeg.elf` тоже материализуется (13 204 633 байта).
+`wasmtime` нужен только `tools/wasmpy.py` для чистых гейтов.
 
 ### Замеры на настоящих программах (node + wasm_libc.o против pymat)
 
@@ -551,23 +604,36 @@ python3 tools/wasmmat.py prog.elf -o prog.wasm
 показал бы выигрыш от настоящих блоков/циклов, нет. Если он понадобится, менять следует
 только после профилирования.
 
+### busybox и ffmpeg в node без Python
+
+`busybox.elf` и `ffmpeg.elf` в `build/` уже слинкованы с LibPy, поэтому для wasm они
+перелинкованы по рецептам `vos/programs/busybox` и `vos/programs/ffmpeg` (исходники из
+`build/src`, без сети) с `wasm_libc.o` перед `libpy.a` и материализованы `tools/wasmmat.py`.
+Проверки — `tests/pygen/busybox_wasm_check.py` и `tests/pygen/ffmpeg_wasm_check.py`:
+
+- busybox (`busybox.wasm`, 3 065 995 байт): **`busybox applets: 82/82 match native (stdout
+  and exit code)`** против `build/busybox.native`; среди команд `ls`, `cat`, `sed`, `awk`,
+  `grep`, `sort`, `uniq`, `md5sum/sha*`, `wc`, `head/tail/cut/tr`, `find`, `diff`, `tar`,
+  `gzip`, `cp/mv/rm`, `bc` и другие, которым не нужен `fork`;
+- ffmpeg (`ffmpeg.wasm`, 13 742 501 байт): **`ffmpeg ppm->bmp: 2/2 byte-identical to
+  build/ffmpeg.py`** — масштабированный 8×8 BMP (246 байт) и исходный 16×12 BMP (630 байт).
+
 Python-ветка остаётся зелёной: `sh tests/pygen/run.sh` — 106 строк `PASS`, 0 `FAIL`
 (включая `tcc-in-Python tests2: 155/155` и selfhost), `python3 vos/src/test.py build/dist` —
 `PASS`.
 
 ## 5. Что дальше
 
-1. Поднять оставшиеся гейты `tests/pygen/run.sh`: `scanf/sscanf` в `wasm_libc.c`;
-   `mmap`/часть POSIX-вызовов и настоящие сигналы в `wasmhost.js`; регулярные выражения
-   `regcomp/regexec/regerror/regfree` (сообщения glibc, образец — `lib/py/libpy/regex.py`).
-2. Расширить `tools/wasmhost.js` под busybox/sqlite/ffmpeg: `opendir/readdir/closedir`,
-   `popen/pclose`, `strftime/mktime/localtime_r/gmtime_r`, `strcasecmp/strncasecmp`,
-   `mkstemp`, `utimes`, `fcntl/ioctl`, `fchmod/fchown`, `ftruncate`, `pipe`,
-   `dup/dup2`, `fork/exec*/waitpid` (см. 2.11).
-3. Для будущей vos.js: выбрать и проверить способ приостановки wasm-стека для блокирующего
-   чтения/`waitpid`/сигналов (JSPI `WebAssembly.Suspending`/`WebAssembly.promising` или
-   Asyncify-подобный трансформ wasm), описанный в 2.11.
-4. Настоящие программы: `build/tcc.elf` (уже собирает `hello.c` и `tcc.c` побайтово как
-   родной tcc; см. selfhost-гейт), `build/sqlite3.elf`, `build/busybox.elf`,
-   `build/ffmpeg.elf`. Для busybox/ffmpeg пока не хватает перечисленных POSIX-вызовов
-   хозяина; VLA для busybox уже готов (VLA-гейт зелёный).
+1. Для vos.js: внедрить копируемый стек (2.12) в трансформ wasm как основной путь для
+   приостановки и написать планировщик процессов с `fork`/`execve`/`waitpid`/`pipe`.
+   `fork` требует именно копируемого стека, поэтому JSPI — только запасной вариант без
+   `fork`.
+2. Расширить `tools/wasmhost.js` оставшимися вызовами: `fork`, `execve/execvp`,
+   `wait/waitpid`, `pipe`, `mktime`, `clock`, `fchown` (см. 2.11). Это нужно, в частности,
+   для shell-частей busybox, которым нужен `fork`.
+3. Убрать Python из пути сборки в браузере (Pyodide 0.27.2, Python 3.12): `wasmmat.py`
+   уже работает на 3.12 и без `wasmtime`, `tcc.pyz` и `wasmmat` в Pyodide дают тот же wasm
+   байт в байт.
+4. `tools/wasmpy.py` (второй судья) пока не поддерживает `__fidx_call` — вызов
+   хозяйской функции через указатель; на чистых гейтах это не встречается, а программы с
+   libc гоняются в node.

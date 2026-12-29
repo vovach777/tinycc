@@ -444,9 +444,9 @@ if [ $rc = 0 ]; then ok "tests2"; else no "tests2"; fi
 
 echo
 echo "wasm gates passed: $passed"
-# Gates of tests/pygen/run.sh that wasmmat/node does not reach yet, or not in node:
+# Gates of tests/pygen/run.sh that wasmmat/node does not cover yet (not failures):
 cat <<'EOF'
-not reached / not passing in node:
+gates of tests/pygen/run.sh not covered by run_wasm.sh:
     tasks, -fstacks, scanf_tasks: LibPy tasks need threads/generators across the
         host boundary; node runs one synchronous wasm stack, and Atomics.wait is
         not available without SharedArrayBuffer on a foreign page
@@ -459,6 +459,10 @@ not reached / not passing in node:
     align_escape, align_refuted, align_trap, alloc_align, pyinsights:
         about the alignment analysis / -fsanitize=alignment; wasm needs none
     f2i_check: float -> integer trap/saturate harness, depends on the same
+    tests2: 124_atomic_counter and 144_tls fail with "pthread_create is not
+        supported in node" (no threads without SharedArrayBuffer);
+        90_struct-init and 119_random_stuff are outside tests2.pass and give
+        ERR compile
 EOF
 if [ -n "$failed" ]; then
     echo "wasm gates failed:$failed"
