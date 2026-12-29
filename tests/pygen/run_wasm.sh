@@ -449,8 +449,6 @@ cat <<'EOF'
 not reached / not passing in node:
     posix: mmap/munmap and several POSIX calls are not in tools/wasmhost.js yet
     signals: signal/sigaction/sigprocmask/kill are stubs in tools/wasmhost.js
-    scanf, scanf: a missing pointer: wasm_libc.c has no scanf/sscanf yet
-    regex: wasm_libc.c has no regcomp/regexec/regerror/regfree yet
     tasks, -fstacks, scanf_tasks: LibPy tasks need threads/generators across the
         host boundary; node runs one synchronous wasm stack, and Atomics.wait is
         not available without SharedArrayBuffer on a foreign page

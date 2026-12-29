@@ -627,7 +627,11 @@ class FuncGen:
         return out
 
     def scan_varargs(self):
-        """Va blocks of vararg calls: call index -> (size, {arg k: (off, size)})."""
+        """Va blocks of vararg calls: call index -> (size, {arg k: (off, size)}, sentinel off).
+
+        The word after the last vararg is zeroed by the caller and acts as a
+        sentinel for the varargs readers (scanf) that have no other way to
+        know how many arguments were actually passed."""
         blocks = {}
         for i, args in self.call_args_map.items():
             ins = self.f.body[i]
@@ -644,7 +648,9 @@ class FuncGen:
                     size = (int(ty[1:]) + 7) & -8 if ty.startswith("b") else 8
                     slots[k] = (off, size)
                     off += size
-                blocks[i] = (max(off, 8), slots)
+                sentinel = off
+                off += 8
+                blocks[i] = (off, slots, sentinel)
         return blocks
 
     def frame_ir(self):
@@ -936,9 +942,9 @@ class FuncGen:
         frame_ir = self.frame_ir()
         off = frame_ir
         for i in sorted(va):
-            size, slots = va[i]
+            size, slots, sentinel = va[i]
             off += size
-            self.va_blocks[i] = (-off, slots)     # below the IR frame
+            self.va_blocks[i] = (-off, slots, sentinel)     # below the IR frame
         self.total = align16(off)
         c = self.c
         K = len(self.blocks)
@@ -2106,7 +2112,7 @@ class FuncGen:
                     raise WasmError(f"{self.f.name}: call to {callee.name} without arg #{k}")
                 self.push_arg_local(callee.params[k][1], k)
             if callee.vararg:
-                neg_off, slots = self.va_blocks[self.insn_index]
+                neg_off, slots, sentinel = self.va_blocks[self.insn_index]
                 for k in keys:
                     if k < nfixed:
                         continue
@@ -2128,23 +2134,27 @@ class FuncGen:
                     else:
                         c.get(self.arg_i(k))
                         c.mem(I64_STORE, 3, 0)
+                # zero sentinel after the last vararg: scanf knows where the
+                # argument list ends
+                self.push_frame_addr(neg_off + sentinel)
+                c.i64c(0)
+                c.mem(I64_STORE, 3, 0)
                 self.push_frame_ptr(neg_off)
             c.op(CALL)
             c.u(callee_fi.idx)
             res_ir = callee_fi.result_ir
         else:
+            params = tuple(F64 if args[k].ty in FLOAT_TYPE_LIST else I64 for k in keys)
+            results = () if ty in ("void", "") else \
+                (F64 if ty in FLOAT_TYPE_LIST else I64,)
+            tidx = self.gen.thunk_map.get((params, results))
+            if tidx is None:
+                raise WasmError(f"{self.f.name}: no indirect call thunk for {params} -> {results}")
+            self.push_int(tgt)
             for k in keys:
                 self.push_arg_local(args[k].ty, k)
-            params = [F64 if args[k].ty in FLOAT_TYPE_LIST else I64 for k in keys]
-            results = [] if ty in ("void", "") else \
-                [F64 if ty in FLOAT_TYPE_LIST else I64]
-            tidx = self.gen.intern_type(params, results)
-            self.push_int(tgt)
             c.op(CALL)
-            c.u(self.gen.fidx_index)
-            c.op(CALL_INDIRECT)
             c.u(tidx)
-            c.u(0)
             res_ir = ty
         if ty in ("void", ""):
             if res_ir not in (None, "void"):
@@ -2236,6 +2246,7 @@ class WasmGen:
         self.fidx_index = None
         self.has_indirect = any(ins.op == "call" and not ins.args[1].startswith("$")
                                  for f in self.funcs for ins in f.body)
+        self.thunk_map = {}
         self.entry = self.by_addr.get(self.elf["entry"])
         self.meta = {}
         # setjmp / longjmp: the sites and the two imports the mechanism needs
@@ -2420,6 +2431,96 @@ class WasmGen:
             self.die_idx = imp.idx
         self.imports, self.import_of = imports, import_of
 
+    def indirect_signatures(self):
+        """Distinct wasm signatures of indirect calls (target is the wasm pointer)."""
+        sigs, seen = [], set()
+        for f in self.funcs:
+            cur = {}
+            for ins in f.body:
+                if ins.op == "arg":
+                    cur[int(ins.args[0][1:])] = ins
+                elif ins.op == "call":
+                    if not ins.args[1].startswith("$"):
+                        keys = sorted(cur)
+                        params = tuple(F64 if cur[k].ty in FLOAT_TYPES else I64 for k in keys)
+                        results = () if ins.ty in ("void", "") else (
+                            F64 if ins.ty in FLOAT_TYPES else I64,)
+                        sig = (params, results)
+                        if sig not in seen:
+                            seen.add(sig)
+                            sigs.append(sig)
+                    cur = {}
+        return sigs
+
+    def build_thunk(self, sig):
+        """One dispatcher per indirect call signature: the first parameter is the
+        target address, the rest are the call's arguments.  It calls the matching
+        wasm function directly; a variadic one gets its va block in the stack."""
+        params, results = sig
+        c = Code()
+        for fi in self.fis:
+            callee_results = () if fi.res_vt is None else (fi.res_vt,)
+            if callee_results != results:
+                continue
+            c.get(0)
+            c.i64c(fi.f.addr)
+            c.op(I64_EQ)
+            c.op(IF, VOID)
+            if not fi.f.vararg:
+                if tuple(fi.wparams) == params:
+                    for k in range(len(params)):
+                        c.get(k + 1)
+                    c.op(CALL)
+                    c.u(fi.idx)
+                    c.op(RETURN)
+            else:
+                nfixed = len(fi.f.params)
+                if len(params) >= nfixed and tuple(fi.wparams[:nfixed]) == params[:nfixed]:
+                    extras = params[nfixed:]
+                    size = (max(len(extras), 1) * 8 + 15) & -16
+                    c.gget(G_SP)
+                    c.i64c(size)
+                    c.op(I64_SUB)
+                    c.gset(G_SP)
+                    for k, vt in enumerate(extras):
+                        c.gget(G_SP)
+                        c.i64c(k * 8)
+                        c.op(I64_ADD)
+                        c.op(I32_WRAP_I64)
+                        c.get(1 + nfixed + k)
+                        c.mem(F64_STORE if vt == F64 else I64_STORE, 3, 0)
+                    for k in range(nfixed):
+                        c.get(1 + k)
+                    c.gget(G_SP)
+                    c.op(CALL)
+                    c.u(fi.idx)
+                    c.gget(G_SP)
+                    c.i64c(size)
+                    c.op(I64_ADD)
+                    c.gset(G_SP)
+                    c.op(RETURN)
+            c.op(END)
+        if self.fidx_unknown_idx is not None:
+            c.get(0)
+            c.op(CALL)
+            c.u(self.fidx_unknown_idx)
+            if not results:
+                c.op(DROP)
+                c.op(RETURN)
+            elif results == (I64,):
+                c.op(RETURN)
+            else:
+                c.op(DROP)
+                if results == (F64,):
+                    c.f64c(0.0)
+                    c.op(RETURN)
+                else:
+                    c.op(UNREACHABLE)
+        else:
+            c.op(UNREACHABLE)
+        c.op(END)
+        return c
+
     def build(self):
         # imports of LibPy C functions first: they take the first function indices
         self.collect_imports()
@@ -2505,6 +2606,15 @@ class WasmGen:
             else:
                 fidx_code.op(UNREACHABLE)
             fidx_code.op(END)
+        # indirect call dispatchers, one per call signature
+        thunk_entries = []
+        for i, sig in enumerate(self.indirect_signatures()):
+            params, results = sig
+            tidx = self.intern_type([I64] + list(params), list(results))
+            idx = start_idx + i
+            self.thunk_map[sig] = idx
+            thunk_entries.append((idx, tidx, self.build_thunk(sig)))
+        start_idx += len(thunk_entries)
         # compile all IR functions
         compiled = []
         for fi in self.fis:
@@ -2589,6 +2699,7 @@ class WasmGen:
         ftypes = [fi.tidx for fi in self.fis]
         if self.has_indirect:
             ftypes.append(fidx_tidx)
+        ftypes.extend(tidx for _, tidx, _ in thunk_entries)
         ftypes.append(start_tidx)
         p = bytearray(uleb(len(ftypes)))
         for t in ftypes:
@@ -2649,6 +2760,8 @@ class WasmGen:
         bodies = [(code, decls) for _, code, decls in compiled]
         if self.has_indirect:
             bodies.append((bytes(fidx_code), bytes(uleb(0))))
+        for _, _, thunk_code in thunk_entries:
+            bodies.append((bytes(thunk_code), bytes(uleb(0))))
         bodies.append((bytes(start_code), bytes(uleb(0))))
         p = bytearray(uleb(len(bodies)))
         for code, decls in bodies:

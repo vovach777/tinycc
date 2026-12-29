@@ -1360,6 +1360,513 @@ int printf(const char *fmt, ...)
     return r;
 }
 
+/* ------------------------------------------------------------ scanf family */
+void exit(int);
+
+typedef struct {
+    int kind;          /* 0: FILE, 1: string */
+    void *f;
+    const char *s;
+    long pos;
+} ScanSrc;
+
+typedef struct {
+    ScanSrc *src;
+    long consumed;
+    int peek;          /* -2: none */
+} ScanState;
+
+static int scan_getc(ScanSrc *sc)
+{
+    if (sc->kind) {
+        int c = (unsigned char)sc->s[sc->pos];
+        if (!c) return -1;
+        sc->pos++;
+        return c;
+    }
+    return fgetc(sc->f);
+}
+
+static void scan_ungetc(ScanSrc *sc, int c)
+{
+    if (c < 0) return;
+    if (sc->kind) { if (sc->pos > 0) sc->pos--; }
+    else ungetc(c, sc->f);
+}
+
+static int scan_isspace(int c)
+{
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v';
+}
+
+static int scan_isdigit(int c)
+{
+    return c >= '0' && c <= '9';
+}
+
+static int scan_digit_val(int c)
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return 99;
+}
+
+static int scan_get(ScanState *st)
+{
+    int c;
+    if (st->peek != -2) { c = st->peek; st->peek = -2; }
+    else c = scan_getc(st->src);
+    if (c >= 0) st->consumed++;
+    return c;
+}
+
+static void scan_unget(ScanState *st, int c)
+{
+    if (c >= 0) { st->peek = c; st->consumed--; }
+}
+
+static int scan_skip_ws(ScanState *st)
+{
+    int c = scan_get(st);
+    while (c >= 0 && scan_isspace(c)) c = scan_get(st);
+    scan_unget(st, c);
+    return c;
+}
+
+static int scan_done(ScanState *st, int failed_input, int convs, int assigned)
+{
+    if (st->peek != -2) {
+        int c = st->peek;
+        st->peek = -2;
+        scan_ungetc(st->src, c);
+    }
+    if (failed_input && convs == 0) return -1;
+    return assigned;
+}
+
+static void *scan_dst(va_list *app)
+{
+    void *p = va_arg(*app, void *);
+    if (!p) {
+        fprintf((void *)3, "scanf: the format wants more pointers than there are (UB, C11 7.21.6.2p2)\n");
+        exit(1);
+    }
+    return p;
+}
+
+static void scan_store_int(void *p, u64 v, int lkind)
+{
+    int size = 4;
+    if (lkind == 1) size = 1;
+    else if (lkind == 2) size = 2;
+    else if (lkind >= 3) size = 8;
+    if (size == 1) *(unsigned char *)p = (unsigned char)v;
+    else if (size == 2) *(unsigned short *)p = (unsigned short)v;
+    else if (size == 4) *(unsigned int *)p = (unsigned int)v;
+    else *(u64 *)p = v;
+}
+
+static void scan_store_double(void *p, double v, int lkind)
+{
+    if (lkind >= 3) *(double *)p = v;
+    else *(float *)p = (float)v;
+}
+
+static double scan_make_inf(int neg)
+{
+    u64 b = neg ? 0xfff0000000000000ULL : 0x7ff0000000000000ULL;
+    double d;
+    memcpy(&d, &b, 8);
+    return d;
+}
+
+static double scan_make_nan(int neg)
+{
+    u64 b = neg ? 0xfff8000000000000ULL : 0x7ff8000000000000ULL;
+    double d;
+    memcpy(&d, &b, 8);
+    return d;
+}
+
+static double scan_parse_double(const char *s, int *ok)
+{
+    int i = 0, neg = 0, any = 0;
+    long exp10 = 0;
+    double v = 0.0;
+    *ok = 0;
+    if (s[i] == '+' || s[i] == '-') { neg = (s[i] == '-'); i++; }
+    if ((s[i] == 'i' || s[i] == 'I') &&
+        (s[i+1] == 'n' || s[i+1] == 'N') &&
+        (s[i+2] == 'f' || s[i+2] == 'F')) {
+        *ok = 1;
+        return scan_make_inf(neg);
+    }
+    if ((s[i] == 'n' || s[i] == 'N') &&
+        (s[i+1] == 'a' || s[i+1] == 'A') &&
+        (s[i+2] == 'n' || s[i+2] == 'N')) {
+        *ok = 1;
+        return scan_make_nan(neg);
+    }
+    while (scan_isdigit((unsigned char)s[i])) {
+        any = 1;
+        v = v * 10.0 + (double)(s[i] - '0');
+        i++;
+    }
+    if (s[i] == '.') {
+        i++;
+        while (scan_isdigit((unsigned char)s[i])) {
+            any = 1;
+            v = v * 10.0 + (double)(s[i] - '0');
+            exp10--;
+            i++;
+        }
+    }
+    if (!any) return 0.0;
+    if (s[i] == 'e' || s[i] == 'E') {
+        int esign = 1, e = 0, ed = 0;
+        i++;
+        if (s[i] == '+' || s[i] == '-') { esign = (s[i] == '-') ? -1 : 1; i++; }
+        while (scan_isdigit((unsigned char)s[i])) {
+            ed = 1;
+            if (e < 100000) e = e * 10 + (s[i] - '0');
+            i++;
+        }
+        if (ed) exp10 += (long)esign * (long)e;
+    }
+    while (exp10 > 0) {
+        if (exp10 >= 22) { v *= 1e22; exp10 -= 22; }
+        else { v *= 10.0; exp10--; }
+    }
+    while (exp10 < 0) {
+        if (exp10 <= -22) { v /= 1e22; exp10 += 22; }
+        else { v /= 10.0; exp10++; }
+    }
+    *ok = 1;
+    return neg ? -v : v;
+}
+
+static int scan_core(ScanSrc *src, const char *fmt, va_list ap)
+{
+    ScanState st;
+    int fi = 0, nf = (int)strlen(fmt);
+    int assigned = 0, convs = 0;
+    st.src = src;
+    st.consumed = 0;
+    st.peek = -2;
+    while (fi < nf) {
+        int ch = (unsigned char)fmt[fi];
+        int suppress = 0, width = 0, lkind = 0;
+        int c, conv;
+        long lim;
+        if (scan_isspace(ch)) {
+            while (fi < nf && scan_isspace((unsigned char)fmt[fi])) fi++;
+            scan_skip_ws(&st);
+            continue;
+        }
+        if (ch != '%') {
+            c = scan_get(&st);
+            if (c < 0) return scan_done(&st, 1, convs, assigned);
+            if (c != ch) {
+                scan_unget(&st, c);
+                return scan_done(&st, 0, convs, assigned);
+            }
+            fi++;
+            continue;
+        }
+        fi++;
+        if (fi < nf && fmt[fi] == '%') {
+            c = scan_skip_ws(&st);
+            c = scan_get(&st);
+            if (c != '%') {
+                scan_unget(&st, c);
+                return scan_done(&st, c < 0, convs, assigned);
+            }
+            fi++;
+            continue;
+        }
+        if (fi < nf && fmt[fi] == '*') { suppress = 1; fi++; }
+        while (fi < nf && scan_isdigit((unsigned char)fmt[fi])) {
+            width = width * 10 + (fmt[fi] - '0');
+            fi++;
+        }
+        if (fi < nf && fmt[fi] == 'h') {
+            fi++;
+            if (fi < nf && fmt[fi] == 'h') { fi++; lkind = 1; }
+            else lkind = 2;
+        } else if (fi < nf && fmt[fi] == 'l') {
+            fi++;
+            if (fi < nf && fmt[fi] == 'l') { fi++; lkind = 4; }
+            else lkind = 3;
+        } else if (fi < nf && fmt[fi] == 'L') {
+            fi++; lkind = 5;
+        } else if (fi < nf && (fmt[fi] == 'z' || fmt[fi] == 't' || fmt[fi] == 'j')) {
+            fi++; lkind = 6;
+        }
+        if (fi >= nf) return scan_done(&st, 0, convs, assigned);
+        conv = (unsigned char)fmt[fi++];
+        lim = width ? (long)width : 0x3fffffffL;
+
+        if (conv == 'n') {
+            if (!suppress)
+                scan_store_int(scan_dst(&ap), (u64)st.consumed, lkind);
+            continue;
+        }
+        if (conv == 'd' || conv == 'i' || conv == 'u' || conv == 'o' ||
+            conv == 'x' || conv == 'X' || conv == 'p') {
+            char tok[160];
+            int tn = 0, base, valid, hasdig = 0;
+            c = scan_skip_ws(&st);
+            if (c < 0) return scan_done(&st, 1, convs, assigned);
+            if (conv == 'd' || conv == 'u') base = 10;
+            else if (conv == 'o') base = 8;
+            else if (conv == 'i') base = 0;
+            else base = 16;
+            c = scan_get(&st);
+            if ((c == '+' || c == '-') && tn < lim) {
+                if (tn < 159) tok[tn++] = (char)c;
+                c = scan_get(&st);
+            }
+            if ((base == 0 || base == 16) && c == '0' && tn < lim) {
+                if (tn < 159) tok[tn++] = (char)c;
+                c = scan_get(&st);
+                if ((c == 'x' || c == 'X') && tn < lim) {
+                    if (tn < 159) tok[tn++] = (char)c;
+                    c = scan_get(&st);
+                    base = 16;
+                } else if (base == 0) {
+                    base = 8;
+                }
+            }
+            if (base == 0) base = 10;
+            while (c >= 0 && scan_digit_val(c) < base && tn < lim) {
+                if (tn < 159) tok[tn++] = (char)c;
+                hasdig = 1;
+                c = scan_get(&st);
+            }
+            scan_unget(&st, c);
+            tok[tn] = 0;
+            {
+                char *bp = tok;
+                if (*bp == '+' || *bp == '-') bp++;
+                valid = hasdig || (*bp == '0' && bp[1] != 'x' && bp[1] != 'X');
+                if (!valid) return scan_done(&st, 0, convs, assigned);
+                convs++;
+                if (!suppress) {
+                    u64 v = strtoull(tok, 0, base);
+                    void *p = scan_dst(&ap);
+                    if (conv == 'p') scan_store_int(p, v, 4);
+                    else scan_store_int(p, v, lkind);
+                    assigned++;
+                }
+            }
+            continue;
+        }
+        if (conv == 'e' || conv == 'E' || conv == 'f' || conv == 'F' ||
+            conv == 'g' || conv == 'G' || conv == 'a' || conv == 'A') {
+            char tok[160];
+            int tn = 0, wn = 0, seen = 0, ok = 0;
+            char word[10];
+            double v;
+            c = scan_skip_ws(&st);
+            if (c < 0) return scan_done(&st, 1, convs, assigned);
+            c = scan_get(&st);
+            if (c == '+' || c == '-') {
+                if (tn < 159) tok[tn++] = (char)c;
+                c = scan_get(&st);
+            }
+            while (c >= 0 && ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) &&
+                   wn < 8) {
+                if (wn == 0 && (c == 'e' || c == 'E')) break;
+                word[wn++] = (char)c;
+                c = scan_get(&st);
+            }
+            if (wn > 0) {
+                int lc0 = word[0] | 32;
+                int lc1 = wn > 1 ? (word[1] | 32) : 0;
+                int lc2 = wn > 2 ? (word[2] | 32) : 0;
+                if ((lc0 == 'i' && lc1 == 'n' && lc2 == 'f') ||
+                    (lc0 == 'n' && lc1 == 'a' && lc2 == 'n')) {
+                    scan_unget(&st, c);
+                    if (tn < 159) tok[tn++] = (char)lc0;
+                    if (tn < 159) tok[tn++] = (char)lc1;
+                    if (tn < 159) tok[tn++] = (char)lc2;
+                    tok[tn] = 0;
+                    v = scan_parse_double(tok, &ok);
+                } else {
+                    scan_unget(&st, c);
+                    return scan_done(&st, 0, convs, assigned);
+                }
+            } else {
+                while (c >= 0 && scan_isdigit(c) && tn < lim) {
+                    if (tn < 159) tok[tn++] = (char)c;
+                    seen = 1;
+                    c = scan_get(&st);
+                }
+                if (c == '.' && tn < lim) {
+                    if (tn < 159) tok[tn++] = (char)c;
+                    c = scan_get(&st);
+                    while (c >= 0 && scan_isdigit(c) && tn < lim) {
+                        if (tn < 159) tok[tn++] = (char)c;
+                        seen = 1;
+                        c = scan_get(&st);
+                    }
+                }
+                if (seen && (c == 'e' || c == 'E') && tn < lim) {
+                    if (tn < 159) tok[tn++] = (char)c;
+                    c = scan_get(&st);
+                    if (c == '+' || c == '-') {
+                        if (tn < 159) tok[tn++] = (char)c;
+                        c = scan_get(&st);
+                    }
+                    while (c >= 0 && scan_isdigit(c) && tn < lim) {
+                        if (tn < 159) tok[tn++] = (char)c;
+                        c = scan_get(&st);
+                    }
+                }
+                scan_unget(&st, c);
+                if (!seen) return scan_done(&st, 0, convs, assigned);
+                while (tn > 1 && (tok[tn-1] == 'e' || tok[tn-1] == 'E' ||
+                                   tok[tn-1] == '+' || tok[tn-1] == '-')) tn--;
+                tok[tn] = 0;
+                v = scan_parse_double(tok, &ok);
+            }
+            if (!ok) return scan_done(&st, 0, convs, assigned);
+            convs++;
+            if (!suppress) {
+                scan_store_double(scan_dst(&ap), v, lkind);
+                assigned++;
+            }
+            continue;
+        }
+        if (conv == 's') {
+            char *dst = 0;
+            int n = 0;
+            c = scan_skip_ws(&st);
+            if (c < 0) return scan_done(&st, 1, convs, assigned);
+            if (!suppress) dst = (char *)scan_dst(&ap);
+            c = scan_get(&st);
+            while (c >= 0 && !scan_isspace(c) && n < lim) {
+                if (dst) dst[n] = (char)c;
+                n++;
+                c = scan_get(&st);
+            }
+            scan_unget(&st, c);
+            if (dst) dst[n] = 0;
+            convs++;
+            if (!suppress) assigned++;
+            continue;
+        }
+        if (conv == 'c') {
+            char *dst = 0;
+            int n = width ? width : 1, k = 0;
+            if (!suppress) dst = (char *)scan_dst(&ap);
+            while (k < n) {
+                c = scan_get(&st);
+                if (c < 0) break;
+                if (dst) dst[k] = (char)c;
+                k++;
+            }
+            if (k == 0) return scan_done(&st, 1, convs, assigned);
+            convs++;
+            if (!suppress) assigned++;
+            continue;
+        }
+        if (conv == '[') {
+            unsigned char tbl[256];
+            int neg = 0, first = 1, i2;
+            char *dst = 0;
+            int n = 0;
+            for (i2 = 0; i2 < 256; i2++) tbl[i2] = 0;
+            if (fi < nf && fmt[fi] == '^') { neg = 1; fi++; }
+            while (fi < nf && (first || fmt[fi] != ']')) {
+                int a = (unsigned char)fmt[fi];
+                if (fi + 2 < nf && fmt[fi+1] == '-' && fmt[fi+2] != ']') {
+                    int b = (unsigned char)fmt[fi+2];
+                    int x;
+                    for (x = a; x <= b; x++) tbl[x & 255] = 1;
+                    fi += 3;
+                } else {
+                    tbl[a] = 1;
+                    fi++;
+                }
+                first = 0;
+            }
+            if (fi < nf && fmt[fi] == ']') fi++;
+            if (!suppress) dst = (char *)scan_dst(&ap);
+            c = scan_get(&st);
+            while (c >= 0 && n < lim && ((tbl[c] != 0) != neg)) {
+                if (dst) dst[n] = (char)c;
+                n++;
+                c = scan_get(&st);
+            }
+            scan_unget(&st, c);
+            if (n == 0) return scan_done(&st, c < 0, convs, assigned);
+            if (dst) dst[n] = 0;
+            convs++;
+            if (!suppress) assigned++;
+            continue;
+        }
+        return scan_done(&st, 0, convs, assigned);
+    }
+    return scan_done(&st, 0, convs, assigned);
+}
+
+int vsscanf(const char *s, const char *fmt, va_list ap)
+{
+    ScanSrc sc;
+    sc.kind = 1;
+    sc.f = 0;
+    sc.s = s;
+    sc.pos = 0;
+    return scan_core(&sc, fmt, ap);
+}
+
+int vfscanf(void *f, const char *fmt, va_list ap)
+{
+    ScanSrc sc;
+    sc.kind = 0;
+    sc.f = f;
+    sc.s = 0;
+    sc.pos = 0;
+    return scan_core(&sc, fmt, ap);
+}
+
+int vscanf(const char *fmt, va_list ap)
+{
+    return vfscanf((void *)1, fmt, ap);
+}
+
+int sscanf(const char *s, const char *fmt, ...)
+{
+    int r;
+    va_list ap;
+    va_start(ap, fmt);
+    r = vsscanf(s, fmt, ap);
+    va_end(ap);
+    return r;
+}
+
+int fscanf(void *f, const char *fmt, ...)
+{
+    int r;
+    va_list ap;
+    va_start(ap, fmt);
+    r = vfscanf(f, fmt, ap);
+    va_end(ap);
+    return r;
+}
+
+int scanf(const char *fmt, ...)
+{
+    int r;
+    va_list ap;
+    va_start(ap, fmt);
+    r = vscanf(fmt, ap);
+    va_end(ap);
+    return r;
+}
+
 int dprintf(int fd, const char *fmt, ...)
 {
     char sbuf[2048];
@@ -1655,4 +2162,1205 @@ void exit(int status)
 {
     __wasmgen_atexit();
     _exit(status);
+}
+
+/* ---------------------------------------------------------------- <regex.h> */
+/* POSIX regular expressions, ported from lib/py/libpy/regex.py. */
+
+#define RX_EXTENDED 1
+#define RX_ICASE 2
+#define RX_NEWLINE 4
+#define RX_NOSUB 8
+#define RX_NOTBOL 1
+#define RX_NOTEOL 2
+#define RX_STARTEND 4
+
+#define RX_NOMATCH 1
+#define RX_BADPAT 2
+#define RX_ECOLLATE 3
+#define RX_ECTYPE 4
+#define RX_EESCAPE 5
+#define RX_ESUBREG 6
+#define RX_EBRACK 7
+#define RX_EPAREN 8
+#define RX_EBRACE 9
+#define RX_BADBR 10
+#define RX_ERANGE 11
+#define RX_ESPACE 12
+#define RX_BADRPT 13
+#define RX_EEND 14
+#define RX_ESIZE 15
+#define RX_ERPAREN 16
+
+#define RX_DUP_MAX 0x7FFF
+#define RX_STATES_MAX 200000
+
+#define RX_N_SET 0
+#define RX_N_SPLIT 1
+#define RX_N_AT 2
+#define RX_N_MARK 3
+#define RX_N_BACK 4
+#define RX_N_TURN 5
+#define RX_N_END 6
+#define RX_N_FIRST 7
+
+#define RX_T_SET 0
+#define RX_T_AT 1
+#define RX_T_BACK 2
+#define RX_T_CAT 3
+#define RX_T_ALT 4
+#define RX_T_GROUP 5
+#define RX_T_REP 6
+
+#define RX_TK_END 0
+#define RX_TK_CHR 1
+#define RX_TK_SET 2
+#define RX_TK_AT 3
+#define RX_TK_BACK 4
+#define RX_TK_LBRACK 5
+#define RX_TK_LPAREN 6
+#define RX_TK_RPAREN 7
+#define RX_TK_PIPE 8
+#define RX_TK_STAR 9
+#define RX_TK_PLUS 10
+#define RX_TK_QMARK 11
+#define RX_TK_LBRACE 12
+
+typedef struct {
+    int kind;
+    int a, b, c;
+    unsigned char bits[32];
+} RxNode;
+
+typedef struct {
+    int kind, arg, high, child, nkids;
+    int *kids;
+    unsigned char bits[32];
+} RxTree;
+
+typedef struct {
+    int flags, groups, back, context, slots, first, last, err;
+    RxNode *nodes;
+    int nnodes, cnodes;
+} RxProg;
+
+typedef struct {
+    const unsigned char *src;
+    int len, at, flags, ere, groups, back, head, err;
+    unsigned int done;
+    RxTree *tree;
+    int ntree, ctree;
+} RxParser;
+
+typedef struct {
+    int kind, value, size;
+    unsigned char bits[32];
+} RxTok;
+
+typedef struct {
+    int is_set, ch;
+    unsigned char bits[32];
+} RxElem;
+
+typedef struct RxEntry {
+    unsigned long id;
+    RxProg *prog;
+    struct RxEntry *next;
+} RxEntry;
+
+typedef struct {
+    int n, i;
+    int *slots;
+} RxTask;
+
+static const char *const rx_messages[] = {
+    "Success", "No match", "Invalid regular expression", "Invalid collation character",
+    "Invalid character class name", "Trailing backslash", "Invalid back reference",
+    "Unmatched [, [^, [:, [., or [=", "Unmatched ( or \\(", "Unmatched \\{",
+    "Invalid content of \\{\\}", "Invalid range end", "Memory exhausted",
+    "Invalid preceding regular expression", "Premature end of regular expression",
+    "Regular expression too big", "Unmatched ) or \\)"
+};
+
+static int rx_has(const unsigned char *b, int c)
+{
+    return (b[c >> 3] >> (c & 7)) & 1;
+}
+
+static void rx_set_bit(unsigned char *b, int c)
+{
+    b[c >> 3] |= (unsigned char)(1 << (c & 7));
+}
+
+static void rx_clear_bit(unsigned char *b, int c)
+{
+    b[c >> 3] &= (unsigned char)~(1 << (c & 7));
+}
+
+static int rx_isword(int c)
+{
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+}
+
+static int rx_upper(int c)
+{
+    return (c >= 'a' && c <= 'z') ? c - 32 : c;
+}
+
+static void rx_fill_all(unsigned char *bits)
+{
+    memset(bits, 0xff, 32);
+}
+
+static void rx_fill_word(unsigned char *bits)
+{
+    int c;
+    memset(bits, 0, 32);
+    for (c = 0; c < 256; c++) if (rx_isword(c)) rx_set_bit(bits, c);
+}
+
+static void rx_fill_space(unsigned char *bits)
+{
+    int c;
+    memset(bits, 0, 32);
+    for (c = 0; c < 256; c++)
+        if (c == 32 || (c >= 9 && c <= 13)) rx_set_bit(bits, c);
+}
+
+static int rx_name_eq(const char *s, int n, const char *lit)
+{
+    int k = 0;
+    while (lit[k]) k++;
+    return k == n && memcmp(s, lit, (size_t)n) == 0;
+}
+
+static int rx_class_code(const char *s, int n)
+{
+    if (rx_name_eq(s, n, "alpha")) return 0;
+    if (rx_name_eq(s, n, "digit")) return 1;
+    if (rx_name_eq(s, n, "alnum")) return 2;
+    if (rx_name_eq(s, n, "upper")) return 3;
+    if (rx_name_eq(s, n, "lower")) return 4;
+    if (rx_name_eq(s, n, "space")) return 5;
+    if (rx_name_eq(s, n, "blank")) return 6;
+    if (rx_name_eq(s, n, "punct")) return 7;
+    if (rx_name_eq(s, n, "print")) return 8;
+    if (rx_name_eq(s, n, "graph")) return 9;
+    if (rx_name_eq(s, n, "cntrl")) return 10;
+    if (rx_name_eq(s, n, "xdigit")) return 11;
+    return -1;
+}
+
+static int rx_class_has(int code, int c)
+{
+    switch (code) {
+    case 0: return (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+    case 1: return c >= 48 && c <= 57;
+    case 2: return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57);
+    case 3: return c >= 65 && c <= 90;
+    case 4: return c >= 97 && c <= 122;
+    case 5: return c == 32 || (c >= 9 && c <= 13);
+    case 6: return c == 32 || c == 9;
+    case 7: return (c >= 33 && c <= 47) || (c >= 58 && c <= 64) ||
+                   (c >= 91 && c <= 96) || (c >= 123 && c <= 126);
+    case 8: return c >= 32 && c <= 126;
+    case 9: return c >= 33 && c <= 126;
+    case 10: return c < 32 || c == 127;
+    default: return (c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102);
+    }
+}
+
+/* ---- parser ---- */
+
+static int rx_tree_new(RxParser *p)
+{
+    if (p->ntree >= p->ctree) {
+        int cap = p->ctree ? p->ctree * 2 : 64;
+        p->tree = (RxTree *)realloc(p->tree, (size_t)cap * sizeof(RxTree));
+        p->ctree = cap;
+    }
+    memset(&p->tree[p->ntree], 0, sizeof(RxTree));
+    return p->ntree++;
+}
+
+static int rx_tree_single(RxParser *p, int kind, int arg, int child)
+{
+    int id = rx_tree_new(p);
+    p->tree[id].kind = kind;
+    p->tree[id].arg = arg;
+    p->tree[id].child = child;
+    return id;
+}
+
+static int rx_tree_list(RxParser *p, int kind, int *kids, int n)
+{
+    int id = rx_tree_new(p), i;
+    RxTree *t = &p->tree[id];
+    t->kind = kind;
+    t->nkids = n;
+    if (n) {
+        t->kids = (int *)malloc((size_t)n * sizeof(int));
+        for (i = 0; i < n; i++) t->kids[i] = kids[i];
+    }
+    return id;
+}
+
+static int rx_char_kind(int c)
+{
+    if (c == '(') return RX_TK_LPAREN;
+    if (c == ')') return RX_TK_RPAREN;
+    if (c == '|') return RX_TK_PIPE;
+    if (c == '+') return RX_TK_PLUS;
+    if (c == '?') return RX_TK_QMARK;
+    return RX_TK_LBRACE;
+}
+
+static int rx_token(RxParser *p, RxTok *t)
+{
+    const unsigned char *s = p->src;
+    int i = p->at, n = p->len, ere = p->ere, c;
+    memset(t, 0, sizeof(*t));
+    if (i >= n) { t->kind = RX_TK_END; return 1; }
+    c = s[i];
+    if (c == '\\') {
+        if (i + 1 >= n) { p->err = RX_EESCAPE; return 0; }
+        c = s[i + 1];
+        if (c == 'w' || c == 'W' || c == 's' || c == 'S') {
+            memset(t->bits, 0, 32);
+            if (c == 'w' || c == 'W') {
+                int x;
+                for (x = 0; x < 256; x++)
+                    if (rx_isword(x) == (c == 'w')) rx_set_bit(t->bits, x);
+            } else {
+                int x;
+                for (x = 0; x < 256; x++)
+                    if ((x == 32 || (x >= 9 && x <= 13)) == (c == 's')) rx_set_bit(t->bits, x);
+            }
+            t->kind = RX_TK_SET;
+            t->size = 2;
+            return 1;
+        }
+        if (c == '<' || c == '>' || c == 'b' || c == 'B' || c == '`' || c == '\'') {
+            t->kind = RX_TK_AT;
+            t->value = c;
+            t->size = 2;
+            return 1;
+        }
+        if (c >= '1' && c <= '9') {
+            t->kind = RX_TK_BACK;
+            t->value = c - '0';
+            t->size = 2;
+            return 1;
+        }
+        if (!ere && (c == '(' || c == ')' || c == '{' || c == '|' || c == '+' || c == '?')) {
+            t->kind = rx_char_kind(c);
+            t->value = c;
+            t->size = 2;
+            return 1;
+        }
+        t->kind = RX_TK_CHR;
+        t->value = c;
+        t->size = 2;
+        return 1;
+    }
+    if (c == '[') {
+        t->kind = RX_TK_LBRACK;
+        t->size = 1;
+        return 1;
+    }
+    if (c == '.') {
+        rx_fill_all(t->bits);
+        if (p->flags & RX_NEWLINE) rx_clear_bit(t->bits, 10);
+        t->kind = RX_TK_SET;
+        t->size = 1;
+        return 1;
+    }
+    if (c == '*' || (ere && (c == '(' || c == ')' || c == '{' || c == '|' || c == '+' || c == '?'))) {
+        t->kind = c == '*' ? RX_TK_STAR : rx_char_kind(c);
+        t->value = c;
+        t->size = 1;
+        return 1;
+    }
+    if (c == '^' && (ere || i == 0 || p->head)) {
+        t->kind = RX_TK_AT;
+        t->value = '^';
+        t->size = 1;
+        return 1;
+    }
+    if (c == '$' && (ere || i + 1 == n ||
+                     (i + 3 <= n && s[i + 1] == '\\' && (s[i + 2] == ')' || s[i + 2] == '|')))) {
+        t->kind = RX_TK_AT;
+        t->value = '$';
+        t->size = 1;
+        return 1;
+    }
+    t->kind = RX_TK_CHR;
+    t->value = c;
+    t->size = 1;
+    return 1;
+}
+
+static void rx_fold(RxParser *p, unsigned char *bits)
+{
+    unsigned char mark[256], tmp[32];
+    int c;
+    if (!(p->flags & RX_ICASE)) return;
+    memset(mark, 0, sizeof mark);
+    memset(tmp, 0, 32);
+    for (c = 0; c < 256; c++) if (rx_has(bits, c)) mark[rx_upper(c)] = 1;
+    for (c = 0; c < 256; c++) if (mark[rx_upper(c)]) rx_set_bit(tmp, c);
+    memcpy(bits, tmp, 32);
+}
+
+static int rx_element(RxParser *p, RxElem *e)
+{
+    int c, kind;
+    if (p->at >= p->len) { p->err = RX_EBRACK; return 0; }
+    c = p->src[p->at];
+    kind = (p->at + 1 < p->len) ? p->src[p->at + 1] : 0;
+    if (c == '[' && kind && (kind == ':' || kind == '.' || kind == '=')) {
+        int j, end = -1, start = p->at + 2, nlen;
+        for (j = start; j + 1 < p->len; j++)
+            if (p->src[j] == kind && p->src[j + 1] == ']') { end = j; break; }
+        if (end < 0) { p->err = RX_EBRACK; return 0; }
+        nlen = end - start;
+        p->at = end + 2;
+        if (kind == ':') {
+            const char *name = (const char *)(p->src + start);
+            int code, x;
+            if (p->flags & RX_ICASE &&
+                (rx_name_eq(name, nlen, "upper") || rx_name_eq(name, nlen, "lower"))) {
+                name = "alpha";
+                nlen = 5;
+            }
+            code = rx_class_code(name, nlen);
+            if (code < 0) { p->err = RX_ECTYPE; return 0; }
+            e->is_set = 1;
+            memset(e->bits, 0, 32);
+            for (x = 0; x < 256; x++)
+                if (rx_class_has(code, x)) rx_set_bit(e->bits, x);
+            return 1;
+        }
+        if (nlen != 1) { p->err = RX_ECOLLATE; return 0; }
+        if (kind == '.') {
+            e->is_set = 0;
+            e->ch = p->src[start];
+        } else {
+            e->is_set = 1;
+            memset(e->bits, 0, 32);
+            rx_set_bit(e->bits, p->src[start]);
+        }
+        return 1;
+    }
+    e->is_set = 0;
+    e->ch = c;
+    p->at++;
+    return 1;
+}
+
+static int rx_bracket(RxParser *p, unsigned char *out)
+{
+    int first = 1, inverse, c;
+    RxElem a, b;
+    memset(out, 0, 32);
+    inverse = (p->at < p->len && p->src[p->at] == '^');
+    p->at += inverse;
+    if (p->at >= p->len) { p->err = RX_BADPAT; return 0; }
+    while (first || p->at >= p->len || p->src[p->at] != ']') {
+        first = 0;
+        if (!rx_element(p, &a)) return 0;
+        if (p->at < p->len && p->src[p->at] == '-' &&
+            (p->at + 1 >= p->len || p->src[p->at + 1] != ']')) {
+            p->at++;
+            if (!rx_element(p, &b)) return 0;
+            if (a.is_set || b.is_set) { p->err = RX_ERANGE; return 0; }
+            if (p->flags & RX_ICASE) {
+                a.ch = rx_upper(a.ch);
+                b.ch = rx_upper(b.ch);
+            }
+            if (a.ch > b.ch) { p->err = RX_ERANGE; return 0; }
+            for (c = a.ch; c <= b.ch; c++) rx_set_bit(out, c);
+        } else if (a.is_set) {
+            for (c = 0; c < 32; c++) out[c] |= a.bits[c];
+        } else {
+            rx_set_bit(out, a.ch);
+        }
+    }
+    p->at++;
+    rx_fold(p, out);
+    if (inverse) {
+        for (c = 0; c < 32; c++) out[c] = (unsigned char)~out[c];
+        if (p->flags & RX_NEWLINE) rx_clear_bit(out, 10);
+    }
+    return 1;
+}
+
+static int rx_startswith(RxParser *p, const char *s)
+{
+    int n = (int)strlen(s);
+    return p->at + n <= p->len && memcmp(p->src + p->at, s, (size_t)n) == 0;
+}
+
+static void rx_number(RxParser *p, const char *close, int *out)
+{
+    int start = p->at, len, i, val = 0;
+    while (p->at < p->len && p->src[p->at] != ',' && !rx_startswith(p, close)) p->at++;
+    len = p->at - start;
+    if (len == 0) {
+        *out = (p->at < p->len) ? -1 : -2;
+        return;
+    }
+    if (p->at >= p->len) { *out = -2; return; }
+    for (i = 0; i < len; i++) {
+        int c = p->src[start + i];
+        if (c < '0' || c > '9') { *out = -2; return; }
+        if (val < 1000000000) val = val * 10 + (c - '0');
+    }
+    *out = val;
+}
+
+static int rx_interval(RxParser *p, int *lowp, int *highp)
+{
+    const char *close = p->ere ? "}" : "\\}";
+    int low, high;
+    rx_number(p, close, &low);
+    high = low;
+    if (p->at < p->len && p->src[p->at] == ',' && low != -2) {
+        p->at++;
+        if (low < 0) low = 0;
+        rx_number(p, close, &high);
+    } else if (low == -1) {
+        low = -2;
+    }
+    if (low == -2 || high == -2) {
+        p->err = (p->at >= p->len) ? RX_EBRACE : RX_BADBR;
+        return 0;
+    }
+    if (!rx_startswith(p, close) || (high >= 0 && high < low)) {
+        p->err = RX_BADBR;
+        return 0;
+    }
+    p->at += (int)strlen(close);
+    {
+        int mx = low > high ? low : high;
+        if (mx > RX_DUP_MAX) { p->err = RX_ESIZE; return 0; }
+    }
+    *lowp = low;
+    *highp = high;
+    return 1;
+}
+
+static int rx_piece(RxParser *p, RxTok *t, int depth);
+static int rx_branch(RxParser *p, int depth);
+
+static int rx_alternatives(RxParser *p, int depth)
+{
+    int *out = 0, nout = 0, cap = 0;
+    unsigned int before = p->done, done = 0;
+    for (;;) {
+        RxTok t;
+        int br;
+        p->head = 1;
+        p->done = before;
+        br = rx_branch(p, depth);
+        if (p->err) { if (out) free(out); return -1; }
+        if (nout >= cap) {
+            cap = cap ? cap * 2 : 4;
+            out = (int *)realloc(out, (size_t)cap * sizeof(int));
+        }
+        out[nout++] = br;
+        done |= p->done;
+        if (!rx_token(p, &t)) { if (out) free(out); return -1; }
+        if (t.kind != RX_TK_PIPE) {
+            int res;
+            p->done = done;
+            res = (nout == 1) ? out[0] : rx_tree_list(p, RX_T_ALT, out, nout);
+            free(out);
+            return res;
+        }
+        p->at += t.size;
+    }
+}
+
+static int rx_branch(RxParser *p, int depth)
+{
+    int *out = 0, nout = 0, cap = 0;
+    for (;;) {
+        RxTok t;
+        int piece;
+        if (!rx_token(p, &t)) { if (out) free(out); return -1; }
+        if (t.kind == RX_TK_END || t.kind == RX_TK_PIPE ||
+            (t.kind == RX_TK_RPAREN && depth)) break;
+        piece = rx_piece(p, &t, depth);
+        if (p->err) { if (out) free(out); return -1; }
+        if (nout >= cap) {
+            cap = cap ? cap * 2 : 4;
+            out = (int *)realloc(out, (size_t)cap * sizeof(int));
+        }
+        out[nout++] = piece;
+        p->head = 0;
+    }
+    {
+        int res;
+        if (nout == 1) res = out[0];
+        else res = rx_tree_list(p, RX_T_CAT, out, nout);
+        if (out) free(out);
+        return res;
+    }
+}
+
+static int rx_piece(RxParser *p, RxTok *t, int depth)
+{
+    int kind = t->kind, value = t->value, tree;
+    if (kind == RX_TK_STAR || kind == RX_TK_PLUS || kind == RX_TK_QMARK || kind == RX_TK_LBRACE) {
+        if (p->ere || kind == RX_TK_LBRACE) { p->err = RX_BADRPT; return -1; }
+        kind = RX_TK_CHR;
+    }
+    if (kind == RX_TK_RPAREN) {
+        if (!p->ere) { p->err = RX_EPAREN; return -1; }
+        kind = RX_TK_CHR;
+    }
+    p->at += t->size;
+    if (kind == RX_TK_AT) {
+        return rx_tree_single(p, RX_T_AT, value, -1);
+    } else if (kind == RX_TK_LPAREN) {
+        RxTok t2;
+        int n = ++p->groups;
+        int inner = rx_alternatives(p, depth + 1);
+        if (p->err) return -1;
+        if (!rx_token(p, &t2)) return -1;
+        if (t2.kind != RX_TK_RPAREN) { p->err = RX_EPAREN; return -1; }
+        p->at += t2.size;
+        if (n < 32) p->done |= (1u << n);
+        tree = rx_tree_single(p, RX_T_GROUP, n, inner);
+    } else if (kind == RX_TK_BACK) {
+        if (value >= 32 || !(p->done & (1u << value))) { p->err = RX_ESUBREG; return -1; }
+        p->back = 1;
+        tree = rx_tree_single(p, RX_T_BACK, value, -1);
+    } else if (kind == RX_TK_LBRACK) {
+        unsigned char bits[32];
+        if (!rx_bracket(p, bits)) return -1;
+        tree = rx_tree_single(p, RX_T_SET, 0, -1);
+        memcpy(p->tree[tree].bits, bits, 32);
+    } else if (kind == RX_TK_SET) {
+        tree = rx_tree_single(p, RX_T_SET, 0, -1);
+        memcpy(p->tree[tree].bits, t->bits, 32);
+    } else {
+        unsigned char bits[32];
+        memset(bits, 0, 32);
+        rx_set_bit(bits, value);
+        rx_fold(p, bits);
+        tree = rx_tree_single(p, RX_T_SET, 0, -1);
+        memcpy(p->tree[tree].bits, bits, 32);
+    }
+    p->head = 0;
+    for (;;) {
+        RxTok t3;
+        int low = 0, high = -1;
+        if (!rx_token(p, &t3)) return -1;
+        if (!(t3.kind == RX_TK_STAR || t3.kind == RX_TK_PLUS ||
+              t3.kind == RX_TK_QMARK || t3.kind == RX_TK_LBRACE)) break;
+        p->at += t3.size;
+        if (t3.kind == RX_TK_STAR) { low = 0; high = -1; }
+        else if (t3.kind == RX_TK_PLUS) { low = 1; high = -1; }
+        else if (t3.kind == RX_TK_QMARK) { low = 0; high = 1; }
+        else if (!rx_interval(p, &low, &high)) return -1;
+        tree = rx_tree_single(p, RX_T_REP, low, tree);
+        p->tree[tree].high = high;
+        if (!p->ere) {
+            RxTok t4;
+            if (!rx_token(p, &t4)) return -1;
+            if (t4.kind == RX_TK_STAR || t4.kind == RX_TK_LBRACE) {
+                p->err = RX_BADRPT;
+                return -1;
+            }
+        }
+    }
+    return tree;
+}
+
+/* ---- automaton ---- */
+
+static int rx_add_node(RxProg *prog, int kind, int a, int b, int c, const unsigned char *bits)
+{
+    RxNode *n;
+    if (prog->nnodes >= RX_STATES_MAX) { prog->err = RX_ESPACE; return -1; }
+    if (prog->nnodes >= prog->cnodes) {
+        int cap = prog->cnodes ? prog->cnodes * 2 : 64;
+        prog->nodes = (RxNode *)realloc(prog->nodes, (size_t)cap * sizeof(RxNode));
+        prog->cnodes = cap;
+    }
+    n = &prog->nodes[prog->nnodes];
+    memset(n, 0, sizeof(RxNode));
+    n->kind = kind;
+    n->a = a;
+    n->b = b;
+    n->c = c;
+    if (bits) memcpy(n->bits, bits, 32);
+    return prog->nnodes++;
+}
+
+static int rx_build_node(RxProg *prog, RxParser *p, int ti, int after, int back)
+{
+    RxTree *t = &p->tree[ti];
+    int kind = t->kind;
+    if (kind == RX_T_SET) {
+        return rx_add_node(prog, RX_N_SET, after, 0, 0, t->bits);
+    }
+    if (kind == RX_T_AT) {
+        prog->context = 1;
+        return rx_add_node(prog, RX_N_AT, t->arg, after, 0, 0);
+    }
+    if (kind == RX_T_BACK) {
+        return rx_add_node(prog, RX_N_BACK, t->arg, after, 0, 0);
+    }
+    if (kind == RX_T_CAT) {
+        int k;
+        if (back) {
+            for (k = 0; k < t->nkids; k++) {
+                after = rx_build_node(prog, p, t->kids[k], after, back);
+                if (prog->err) return -1;
+            }
+        } else {
+            for (k = t->nkids - 1; k >= 0; k--) {
+                after = rx_build_node(prog, p, t->kids[k], after, back);
+                if (prog->err) return -1;
+            }
+        }
+        return after;
+    }
+    if (kind == RX_T_ALT) {
+        int *ways, k, n;
+        ways = (int *)malloc((size_t)t->nkids * sizeof(int));
+        for (k = 0; k < t->nkids; k++) {
+            ways[k] = rx_build_node(prog, p, t->kids[k], after, back);
+            if (prog->err) { free(ways); return -1; }
+        }
+        n = ways[t->nkids - 1];
+        for (k = t->nkids - 2; k >= 0; k--) {
+            n = rx_add_node(prog, RX_N_SPLIT, ways[k], n, 0, 0);
+            if (prog->err) { free(ways); return -1; }
+        }
+        free(ways);
+        return n;
+    }
+    if (kind == RX_T_GROUP) {
+        int mark_end = rx_add_node(prog, RX_N_MARK, 2 * t->arg + 1, after, 0, 0);
+        int inner;
+        if (prog->err) return -1;
+        inner = rx_build_node(prog, p, t->child, mark_end, back);
+        if (prog->err) return -1;
+        return rx_add_node(prog, RX_N_MARK, 2 * t->arg, inner, 0, 0);
+    }
+    {
+        int slot = prog->slots;
+        int low = t->arg, high = t->high, k;
+        prog->slots += 2;
+        if (high < 0) {
+            int again = rx_add_node(prog, RX_N_SPLIT, 0, after, 0, 0);
+            int turn, inner, body;
+            if (prog->err) return -1;
+            turn = rx_add_node(prog, RX_N_TURN, slot, again, after, 0);
+            if (prog->err) return -1;
+            inner = rx_build_node(prog, p, t->child, turn, back);
+            if (prog->err) return -1;
+            body = rx_add_node(prog, RX_N_MARK, slot, inner, 0, 0);
+            if (prog->err) return -1;
+            prog->nodes[again].a = body;
+            after = again;
+        } else {
+            int end = after;
+            for (k = 0; k < high - low; k++) {
+                int turn = rx_add_node(prog, RX_N_TURN, slot, after, end, 0);
+                int inner, body;
+                if (prog->err) return -1;
+                inner = rx_build_node(prog, p, t->child, turn, back);
+                if (prog->err) return -1;
+                body = rx_add_node(prog, RX_N_MARK, slot, inner, 0, 0);
+                if (prog->err) return -1;
+                after = rx_add_node(prog, RX_N_SPLIT, body, end, 0, 0);
+                if (prog->err) return -1;
+            }
+        }
+        for (k = 0; k < low; k++) {
+            int tail = after;
+            if (k == 0) {
+                tail = rx_add_node(prog, RX_N_FIRST, slot, 0, after, 0);
+                if (prog->err) return -1;
+            }
+            after = rx_build_node(prog, p, t->child, tail, back);
+            if (prog->err) return -1;
+        }
+        if (low == 0) {
+            after = rx_add_node(prog, RX_N_FIRST, slot, -1, after, 0);
+            if (prog->err) return -1;
+        }
+        return after;
+    }
+}
+
+static void rx_free_parser(RxParser *p)
+{
+    int i;
+    if (p->tree) {
+        for (i = 0; i < p->ntree; i++)
+            if (p->tree[i].kids) free(p->tree[i].kids);
+        free(p->tree);
+    }
+    p->tree = 0;
+    p->ntree = 0;
+    p->ctree = 0;
+}
+
+static int rx_parse(const unsigned char *src, int len, int flags, RxProg *prog)
+{
+    RxParser p;
+    int root, err;
+    memset(&p, 0, sizeof p);
+    p.src = src;
+    p.len = len;
+    p.flags = flags;
+    p.ere = (flags & RX_EXTENDED) != 0;
+    root = rx_alternatives(&p, 0);
+    if (p.err) { err = p.err; rx_free_parser(&p); return err; }
+    prog->flags = flags;
+    prog->groups = p.groups;
+    prog->back = p.back;
+    prog->context = 0;
+    prog->slots = 2 * p.groups + 2;
+    prog->first = -1;
+    prog->last = -1;
+    prog->err = 0;
+    if (rx_add_node(prog, RX_N_END, 0, 0, 0, 0) < 0) { rx_free_parser(&p); return prog->err; }
+    prog->first = rx_build_node(prog, &p, root, 0, 0);
+    err = prog->err;
+    rx_free_parser(&p);
+    return err;
+}
+
+/* ---- matching ---- */
+
+static int rx_holds(RxProg *prog, int kind, int before, int after, int eflags)
+{
+    if (kind == '^') {
+        if (before < 0) return !(eflags & RX_NOTBOL);
+        return before == 10 && (prog->flags & RX_NEWLINE) != 0;
+    }
+    if (kind == '$') {
+        if (after < 0) return !(eflags & RX_NOTEOL);
+        return after == 10 && (prog->flags & RX_NEWLINE) != 0;
+    }
+    if (kind == '`') return before < 0;
+    if (kind == '\'') return after < 0;
+    {
+        int a = before >= 0 && rx_isword(before);
+        int b = after >= 0 && rx_isword(after);
+        if (kind == '<') return b && !a;
+        if (kind == '>') return a && !b;
+        if (kind == 'b') return a != b;
+        return a == b;
+    }
+}
+
+static void rx_push(unsigned char *seen, int *todo, int *top, int x)
+{
+    if (!seen[x]) {
+        seen[x] = 1;
+        todo[(*top)++] = x;
+    }
+}
+
+static void rx_step(RxProg *prog, const unsigned char *cur, int c, int side, int eflags,
+                     unsigned char *out, int *ends, int back)
+{
+    int before, after, top = 0, k;
+    unsigned char *seen = (unsigned char *)calloc((size_t)prog->nnodes, 1);
+    int *todo = (int *)malloc((size_t)prog->nnodes * sizeof(int));
+    memset(out, 0, (size_t)prog->nnodes);
+    *ends = 0;
+    if (prog->context) {
+        if (side < 0) {
+        } else if (rx_isword(side)) {
+            side = 95;
+        } else if (side == 10) {
+            side = 10;
+        } else {
+            side = 32;
+        }
+    } else {
+        side = 0;
+        eflags = 0;
+    }
+    if (back) {
+        before = c < 0 ? -1 : c;
+        after = side;
+    } else {
+        before = side;
+        after = c < 0 ? -1 : c;
+    }
+    for (k = 0; k < prog->nnodes; k++)
+        if (cur[k]) rx_push(seen, todo, &top, k);
+    while (top > 0) {
+        RxNode *node = &prog->nodes[todo[--top]];
+        switch (node->kind) {
+        case RX_N_SET:
+            if (c >= 0 && c < 256 && rx_has(node->bits, c))
+                out[node->a] = 1;
+            break;
+        case RX_N_END:
+            *ends = 1;
+            break;
+        case RX_N_AT:
+            if (rx_holds(prog, node->a, before, after, eflags))
+                rx_push(seen, todo, &top, node->b);
+            break;
+        case RX_N_SPLIT:
+            rx_push(seen, todo, &top, node->a);
+            rx_push(seen, todo, &top, node->b);
+            break;
+        case RX_N_TURN:
+            rx_push(seen, todo, &top, node->b);
+            rx_push(seen, todo, &top, node->c);
+            break;
+        case RX_N_FIRST:
+            rx_push(seen, todo, &top, node->c);
+            break;
+        default:
+            rx_push(seen, todo, &top, node->b);
+            break;
+        }
+    }
+    if (back) out[prog->last] = 1;
+    free(seen);
+    free(todo);
+}
+
+static int rx_longest(RxProg *prog, const unsigned char *text, int start, int stop,
+                       int eflags, int *out_i)
+{
+    unsigned char *cur = (unsigned char *)calloc((size_t)prog->nnodes, 1);
+    unsigned char *nxt = (unsigned char *)calloc((size_t)prog->nnodes, 1);
+    int side = start > 0 ? text[start - 1] : -1;
+    int i = start, end = -1, active = 1, ends, c, any, k;
+    cur[prog->first] = 1;
+    while (active) {
+        c = i < stop ? text[i] : -1;
+        rx_step(prog, cur, c, side, eflags, nxt, &ends, 0);
+        if (ends) end = i;
+        i++;
+        any = 0;
+        for (k = 0; k < prog->nnodes; k++) if (nxt[k]) { any = 1; break; }
+        {
+            unsigned char *tmp = cur;
+            cur = nxt;
+            nxt = tmp;
+        }
+        active = any;
+        side = c < 0 ? -1 : c;
+    }
+    free(cur);
+    free(nxt);
+    *out_i = i;
+    return end;
+}
+
+static int *rx_copy_slots(const int *src, int n)
+{
+    int *d = (int *)malloc((size_t)n * sizeof(int));
+    if (n) memcpy(d, src, (size_t)n * sizeof(int));
+    return d;
+}
+
+static int *rx_walk(RxProg *prog, const unsigned char *text, int stop,
+                     int eflags, int start, int want)
+{
+    RxTask *stack;
+    int cap = 16, top = 0;
+    unsigned char *seen = 0;
+    int *slots, *best = 0;
+    int n, i;
+    slots = (int *)malloc((size_t)prog->slots * sizeof(int));
+    memset(slots, 0xff, (size_t)prog->slots * sizeof(int));
+    stack = (RxTask *)malloc((size_t)cap * sizeof(RxTask));
+    stack[top].n = prog->first;
+    stack[top].i = start;
+    stack[top].slots = slots;
+    top++;
+    if (!prog->back)
+        seen = (unsigned char *)calloc((size_t)prog->nnodes * (size_t)(stop + 1), 1);
+    while (top > 0) {
+        RxTask task = stack[--top];
+        n = task.n;
+        i = task.i;
+        slots = task.slots;
+        for (;;) {
+            RxNode *node = &prog->nodes[n];
+            int kind = node->kind;
+            if (kind == RX_N_SET) {
+                if (i >= stop || !rx_has(node->bits, text[i])) break;
+                n = node->a;
+                i++;
+                continue;
+            }
+            if (kind == RX_N_END) {
+                if (want < 0) {
+                    if (!best || i > best[1]) {
+                        if (!best) best = (int *)malloc((size_t)prog->slots * sizeof(int));
+                        memcpy(best, slots, (size_t)prog->slots * sizeof(int));
+                        best[1] = i;
+                        if (i == stop) {
+                            int k;
+                            free(slots);
+                            for (k = 0; k < top; k++) free(stack[k].slots);
+                            free(stack);
+                            if (seen) free(seen);
+                            return best;
+                        }
+                    }
+                } else if (i == want) {
+                    int k;
+                    for (k = 0; k < top; k++) free(stack[k].slots);
+                    free(stack);
+                    if (seen) free(seen);
+                    return slots;
+                }
+                break;
+            }
+            if (seen && kind == RX_N_SPLIT) {
+                size_t idx = (size_t)n * (size_t)(stop + 1) + (size_t)i;
+                if (seen[idx]) break;
+                seen[idx] = 1;
+            }
+            if (kind == RX_N_SPLIT) {
+                int *copy = rx_copy_slots(slots, prog->slots);
+                if (top >= cap) {
+                    cap *= 2;
+                    stack = (RxTask *)realloc(stack, (size_t)cap * sizeof(RxTask));
+                }
+                stack[top].n = node->b;
+                stack[top].i = i;
+                stack[top].slots = copy;
+                top++;
+                n = node->a;
+                continue;
+            }
+            if (kind == RX_N_MARK) {
+                slots[node->a] = i;
+                n = node->b;
+                continue;
+            }
+            if (kind == RX_N_FIRST) {
+                slots[node->a + 1] = node->b;
+                n = node->c;
+                continue;
+            }
+            if (kind == RX_N_TURN) {
+                int s = node->a;
+                if (slots[s] != i) {
+                    slots[s + 1] = 0;
+                    n = node->b;
+                    continue;
+                }
+                if (slots[s + 1] < 0) {
+                    n = node->c;
+                    continue;
+                }
+                break;
+            }
+            if (kind == RX_N_AT) {
+                int before = i > 0 ? text[i - 1] : -1;
+                int after = i < stop ? text[i] : -1;
+                if (!rx_holds(prog, node->a, before, after, eflags)) break;
+                n = node->b;
+                continue;
+            }
+            {
+                int g = node->a;
+                int a = slots[2 * g], b = slots[2 * g + 1];
+                if (a < 0 || b < 0 || i + (b - a) > stop) break;
+                if (memcmp(text + i, text + a, (size_t)(b - a)) != 0) break;
+                i += b - a;
+                n = node->b;
+                continue;
+            }
+        }
+        free(slots);
+    }
+    free(stack);
+    if (seen) free(seen);
+    if (best) return best;
+    return 0;
+}
+
+static int rx_search(RxProg *prog, const unsigned char *text, int stop, int begin,
+                      int eflags, int want_groups, int *pairs, int *npairs)
+{
+    int start, end, i, g;
+    if (begin < 0) begin = 0;
+    if (begin > stop) return RX_NOMATCH;
+    for (start = begin; start <= stop; start++) {
+        if (prog->back) {
+            int *slots = rx_walk(prog, text, stop, eflags, start, -1);
+            if (!slots) continue;
+            end = slots[1];
+            if (!want_groups || prog->groups == 0) {
+                pairs[0] = start;
+                pairs[1] = end;
+                *npairs = 1;
+                free(slots);
+                return 0;
+            }
+            pairs[0] = start;
+            pairs[1] = end;
+            for (g = 1; g <= prog->groups; g++) {
+                pairs[2 * g] = slots[2 * g];
+                pairs[2 * g + 1] = slots[2 * g + 1];
+            }
+            *npairs = prog->groups + 1;
+            free(slots);
+            return 0;
+        } else {
+            int *slots;
+            end = rx_longest(prog, text, start, stop, eflags, &i);
+            if (end < 0) continue;
+            if (!want_groups || prog->groups == 0) {
+                pairs[0] = start;
+                pairs[1] = end;
+                *npairs = 1;
+                return 0;
+            }
+            slots = rx_walk(prog, text, stop, eflags, start, end);
+            if (!slots) continue;
+            pairs[0] = start;
+            pairs[1] = end;
+            for (g = 1; g <= prog->groups; g++) {
+                pairs[2 * g] = slots[2 * g];
+                pairs[2 * g + 1] = slots[2 * g + 1];
+            }
+            *npairs = prog->groups + 1;
+            free(slots);
+            return 0;
+        }
+    }
+    return RX_NOMATCH;
+}
+
+/* ---- the C interface ---- */
+
+static RxEntry *rx_entries = 0;
+static unsigned long rx_last_id = 0;
+
+static RxProg *rx_find(unsigned long id)
+{
+    RxEntry *e;
+    for (e = rx_entries; e; e = e->next)
+        if (e->id == id) return e->prog;
+    return 0;
+}
+
+int regcomp(void *preg, const char *pattern, int cflags)
+{
+    RxProg *prog;
+    RxEntry *e;
+    int err;
+    unsigned long id, groups;
+    prog = (RxProg *)calloc(1, sizeof(RxProg));
+    err = rx_parse((const unsigned char *)pattern, (int)strlen(pattern), cflags, prog);
+    if (err) {
+        if (prog->nodes) free(prog->nodes);
+        free(prog);
+        return err;
+    }
+    id = ++rx_last_id;
+    e = (RxEntry *)malloc(sizeof(RxEntry));
+    e->id = id;
+    e->prog = prog;
+    e->next = rx_entries;
+    rx_entries = e;
+    memcpy(preg, &id, 8);
+    groups = (unsigned long)prog->groups;
+    memcpy((char *)preg + 48, &groups, 8);
+    return 0;
+}
+
+void regfree(void *preg)
+{
+    unsigned long id;
+    RxEntry **pp = &rx_entries;
+    memcpy(&id, preg, 8);
+    while (*pp) {
+        if ((*pp)->id == id) {
+            RxEntry *e = *pp;
+            *pp = e->next;
+            if (e->prog->nodes) free(e->prog->nodes);
+            free(e->prog);
+            free(e);
+            break;
+        }
+        pp = &(*pp)->next;
+    }
+    id = 0;
+    memcpy(preg, &id, 8);
+}
+
+typedef struct { int rm_so, rm_eo; } RxMatch;
+
+int regexec(const void *preg, const char *str, unsigned long nmatch, void *pmatch, int eflags)
+{
+    RxProg *prog;
+    RxMatch *pm = (RxMatch *)pmatch;
+    unsigned long id;
+    int stop, begin = 0, nfound = 0, rc;
+    int *pairs;
+    memcpy(&id, preg, 8);
+    prog = rx_find(id);
+    if (!prog) {
+        fprintf((void *)3, "regexec: this regex_t has no expression: not compiled, or freed (UB)\n");
+        exit(1);
+    }
+    if (prog->flags & RX_NOSUB) nmatch = 0;
+    if (eflags & RX_STARTEND) {
+        if (pmatch) {
+            begin = pm[0].rm_so;
+            stop = pm[0].rm_eo;
+        } else {
+            begin = 0;
+            stop = (int)strlen(str);
+        }
+    } else {
+        begin = 0;
+        stop = (int)strlen(str);
+    }
+    pairs = (int *)malloc((size_t)(2 * (prog->groups + 1)) * sizeof(int));
+    rc = rx_search(prog, (const unsigned char *)str, stop, begin, eflags,
+                    nmatch > 1, pairs, &nfound);
+    if (rc == 0 && nmatch) {
+        unsigned long k;
+        for (k = 0; k < nmatch; k++) {
+            if (k < (unsigned long)nfound) {
+                pm[k].rm_so = pairs[2 * k];
+                pm[k].rm_eo = pairs[2 * k + 1];
+            } else {
+                pm[k].rm_so = -1;
+                pm[k].rm_eo = -1;
+            }
+        }
+    }
+    free(pairs);
+    return rc;
+}
+
+unsigned long regerror(int code, const void *preg, char *buf, unsigned long size)
+{
+    const char *msg = (code >= 0 && code <= 16) ? rx_messages[code] : "Unknown error";
+    unsigned long n = (unsigned long)strlen(msg) + 1;
+    (void)preg;
+    if (size) {
+        if (n <= size) memcpy(buf, msg, n);
+        else {
+            memcpy(buf, msg, size - 1);
+            buf[size - 1] = 0;
+        }
+    }
+    return n;
 }
