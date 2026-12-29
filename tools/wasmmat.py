@@ -184,6 +184,12 @@ G_SL = 1
 G_LJ = 2                     # pending longjmp: address of the jmp_buf, or 0
 G_LJV = 3                    # the value passed to longjmp
 G_VLA_SEQ = 4               # monotonically increasing VLA record id
+# optional copyable-stack instrumentation (--copy-stack): the address of the
+# next shadow frame, the resume cursor, the saved top and the pending-unwind flag
+G_CS_TOP = 5
+G_CS_CUR = 6
+G_CS_SAVED_TOP = 7
+G_CS_SUSP = 8
 
 # setjmp / longjmp (LibPy C ABI names)
 SETJMP_NAMES = ("setjmp", "_setjmp", "sigsetjmp", "__sigsetjmp")
@@ -194,6 +200,7 @@ CMP_OPS = {"eq", "ne", "lt", "le", "gt", "ge"}
 
 MASK64 = (1 << 64) - 1
 STACK_SIZE = 1 << 20        # 1 MiB of frames (pymat: 16 KiB and a heap fallback)
+CS_SIZE = 1 << 20           # --copy-stack: shadow frames above the C stack
 STACK_RESERVE = 1 << 16     # kept for malloc/free below a large frame
 FRAME_LIMIT = 256           # pymat's small stack array limit
 PAGE = 65536
@@ -464,6 +471,14 @@ class FuncGen:
         # arrays alive across setjmp must be tracked even when they fit on the stack
         self.track_vla = (bool(self.sj_site_list)
                            and any(ins.op == "vla" for ins in self.f.body))
+        # optional copyable-stack instrumentation: every call site gets a
+        # spill of the wasm locals into a shadow frame in linear memory
+        self.cs_mode = bool(gen.opts.get("copy_stack")) and resume is None
+        self.cs_active = self.cs_mode and any(ins.op == "call" for ins in self.f.body)
+        self.cs_fp = self.new_local(I64) if self.cs_active else None
+        self.cs_resumed = self.new_local(I32) if self.cs_active else None
+        self.cs_sites = []
+        self.cs_local_list = []
 
     # ---- locals
     def new_local(self, vt):
@@ -533,6 +548,8 @@ class FuncGen:
                 leaders.add(i)
             if i in self.sj_map and i + 1 < len(body):
                 leaders.add(i + 1)    # a longjmp resumes right after the call
+            if self.cs_mode and ins.op == "call":
+                leaders.add(i)        # a copyable-stack resume re-executes the call
         starts = sorted(x for x in leaders if x < len(body))
         blocks = []
         for k, st in enumerate(starts):
@@ -908,6 +925,9 @@ class FuncGen:
             else:
                 c.get(self.fb)
             c.gset(G_SP)
+        if self.cs_active:
+            c.get(self.cs_fp)
+            c.gset(G_CS_TOP)
 
     def emit_return_default(self):
         self.emit_epilogue()
@@ -923,6 +943,117 @@ class FuncGen:
         else:
             c.i64c(0)
             c.op(RETURN)
+
+    # ---- optional copyable-stack instrumentation (--copy-stack)
+    def cs_frame_locals(self):
+        """Wasm locals spilled into the shadow frame, in a stable order."""
+        out = [(k, self.fi.wparams[k]) for k in range(self.nparams)]
+        for j, vt in enumerate(self.local_types):
+            idx = self.nparams + j
+            if idx in (self.cs_fp, self.cs_resumed):
+                continue
+            out.append((idx, vt))
+        return out
+
+    def cs_frame_size(self):
+        return 16 + 8 * len(self.cs_frame_locals())
+
+    def _emit_cs_store_locals(self):
+        c = self.c
+        c.get(self.cs_fp)
+        c.op(I32_WRAP_I64)
+        c.gget(G_SP)
+        c.mem(I64_STORE, 3, 8)
+        for k, (idx, ty) in enumerate(self.cs_frame_locals()):
+            c.get(self.cs_fp)
+            c.op(I32_WRAP_I64)
+            c.get(idx)
+            if ty == F64:
+                c.op(I64_REINTERPRET_F64)
+            elif ty == F32:
+                c.op(I64_EXTEND_I32_U)
+            elif ty == I32:
+                c.op(I64_EXTEND_I32_U)
+            c.mem(I64_STORE, 3, 16 + 8 * k)
+
+    def emit_cs_entry(self):
+        """Restore a saved frame when resuming, otherwise run the normal
+        prologue and reserve this call's shadow frame."""
+        c = self.c
+        fsize = self.cs_frame_size()
+        fid = self.fi.idx
+        # G_CS_CUR != 0 and the frame at it belongs to this function
+        c.gget(G_CS_CUR)
+        c.op(I64_EQZ)
+        c.op(I32_EQZ)
+        c.op(IF, VOID)
+        c.gget(G_CS_CUR)
+        c.set(self.cs_fp)
+        c.get(self.cs_fp)
+        c.op(I32_WRAP_I64)
+        c.mem(I64_LOAD, 3, 0)
+        c.i64c(fid)
+        c.op(I64_EQ)
+        c.op(IF, VOID)
+        # restore G_SP and every local from the shadow frame
+        c.get(self.cs_fp)
+        c.op(I32_WRAP_I64)
+        c.mem(I64_LOAD, 3, 8)
+        c.gset(G_SP)
+        for k, (idx, ty) in enumerate(self.cs_frame_locals()):
+            c.get(self.cs_fp)
+            c.op(I32_WRAP_I64)
+            c.mem(I64_LOAD, 3, 16 + 8 * k)
+            if ty == F64:
+                c.op(F64_REINTERPRET_I64)
+            elif ty == I32:
+                c.op(I32_WRAP_I64)
+            c.set(idx)
+        c.get(self.cs_fp)
+        c.i64c(fsize)
+        c.op(I64_ADD)
+        c.gset(G_CS_CUR)
+        c.gget(G_CS_CUR)
+        c.gget(G_CS_TOP)
+        c.op(I64_EQ)
+        c.op(IF, VOID)
+        c.i64c(0)
+        c.gset(G_CS_CUR)
+        c.op(END)
+        c.i32c(1)
+        c.set(self.cs_resumed)
+        c.op(END)
+        c.op(END)
+        # normal entry: build the C frame, then reserve a shadow frame
+        c.get(self.cs_resumed)
+        c.op(I32_EQZ)
+        c.op(IF, VOID)
+        self.prologue()
+        c.gget(G_CS_TOP)
+        c.set(self.cs_fp)
+        c.get(self.cs_fp)
+        c.op(I32_WRAP_I64)
+        c.i64c(fid)
+        c.mem(I64_STORE, 3, 0)
+        c.gget(G_CS_TOP)
+        c.i64c(fsize)
+        c.op(I64_ADD)
+        c.gset(G_CS_TOP)
+        c.op(END)
+
+    def emit_cs_check(self, block_idx):
+        """If suspension was requested, spill this frame and return a default
+        value; the resumed execution re-enters this call instruction."""
+        c = self.c
+        c.gget(G_CS_SUSP)
+        c.op(I64_EQZ)
+        c.op(I32_EQZ)
+        c.op(IF, VOID)
+        c.i32c(block_idx)
+        c.set(self.pc)
+        self._emit_cs_store_locals()
+        self.emit_default_value()
+        c.op(END)
 
     # ---- compiling
     def compile(self):
@@ -955,6 +1086,16 @@ class FuncGen:
                 self.emit_default_value()
             else:
                 self.emit_machine()
+            c.op(END)
+            return
+        if self.cs_active:
+            # emit the body first, then prepend the restore/normal entry code
+            self.c = Code()
+            self.emit_machine()
+            body = bytes(self.c.b)
+            self.c = c
+            self.emit_cs_entry()
+            self.c.b += body
             c.op(END)
             return
         self.prologue()
@@ -1022,7 +1163,11 @@ class FuncGen:
         c = self.c
         for j in range(blk[0], blk[1]):
             self.insn_index = j
+            if self.cs_active and body[j].op == "call":
+                self.emit_cs_check(i)
             self.emit_insn(body[j])
+            if self.cs_active and body[j].op == "call":
+                self.emit_cs_check(i)
             if self.gen.has_sj and body[j].op == "call":
                 # a longjmp may have been delivered by this call
                 self.emit_lj_check(i)
@@ -2654,6 +2799,10 @@ class WasmGen:
         stack_top = base + stack_size
         stack_limit = base
         pages = (stack_top + PAGE - 1) // PAGE
+        cs_base = None
+        if self.opts.get("copy_stack"):
+            cs_base = (stack_top + 15) & -16
+            pages = (cs_base + CS_SIZE + PAGE - 1) // PAGE
         # ---- metadata
         meta = {
             "generator": "wasmmat",
@@ -2678,6 +2827,17 @@ class WasmGen:
                 } for fi in self.fis
             },
         }
+        if cs_base is not None:
+            meta["copy_stack"] = {
+                "base": cs_base,
+                "size": CS_SIZE,
+                "exports": {
+                    "top": "__cs_top",
+                    "cur": "__cs_cur",
+                    "saved_top": "__cs_saved_top",
+                    "suspend": "__cs_suspend",
+                },
+            }
         if self.has_sj:
             meta["setjmp"] = {
                 "env": "__lj_env",
@@ -2747,6 +2907,13 @@ class WasmGen:
         if self.needs_vla:
             while len(g_inits) <= G_VLA_SEQ:
                 g_inits.append(0)      # unused G_LJ/G_LJV when there is no setjmp
+        if cs_base is not None:
+            while len(g_inits) <= G_CS_SUSP:
+                g_inits.append(0)
+            g_inits[G_CS_TOP] = cs_base
+            g_inits[G_CS_CUR] = 0
+            g_inits[G_CS_SAVED_TOP] = cs_base
+            g_inits[G_CS_SUSP] = 0
         p = bytearray(uleb(len(g_inits)))
         for init in g_inits:
             p.append(I64)
@@ -2762,6 +2929,11 @@ class WasmGen:
         if self.has_sj:
             exps.append(("__lj_env", 0x03, G_LJ))
             exps.append(("__lj_val", 0x03, G_LJV))
+        if cs_base is not None:
+            exps.append(("__cs_top", 0x03, G_CS_TOP))
+            exps.append(("__cs_cur", 0x03, G_CS_CUR))
+            exps.append(("__cs_saved_top", 0x03, G_CS_SAVED_TOP))
+            exps.append(("__cs_suspend", 0x03, G_CS_SUSP))
         p = bytearray(uleb(len(exps)))
         for nm, kind, idx in exps:
             p += wstr(nm)
@@ -2842,10 +3014,13 @@ def main(argv):
     ap.add_argument("elf")
     ap.add_argument("-o", dest="out", required=True)
     ap.add_argument("--stack", type=int, default=STACK_SIZE)
+    ap.add_argument("--copy-stack", action="store_true",
+                    help="experimental: spill frames into a shadow stack on suspend")
     ns = ap.parse_args(argv)
     data = open(ns.elf, "rb").read()
     try:
-        wasm, meta = materialize(data, {"stack_size": ns.stack})
+        wasm, meta = materialize(data, {"stack_size": ns.stack,
+                                         "copy_stack": ns.copy_stack})
     except WasmError as e:
         sys.exit(f"wasmmat: {ns.elf}: {e}")
     if ns.out.endswith(".wasm"):
