@@ -1,6 +1,4 @@
 # tests2.pass entries that tests2.py --materializer tools/wasmmat.py --node ... does not PASS yet
 # (run_wasm.sh reports them every run; the gate fails if anything else fails)
-42_function_pointer: output differs (fprintf through a function pointer prints nothing)
 124_atomic_counter: pthread_create is not supported in node (no threads without SharedArrayBuffer)
 144_tls: pthread_create is not supported in node (no threads without SharedArrayBuffer)
-151_atomic_header: call to atomic_signal_fence through a pointer is not supported in wasm
