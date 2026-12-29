@@ -289,7 +289,7 @@ function main() {
     argv: [path.basename(wasmPath)].concat(progArgs),
     env: process.env,
     cwd: process.cwd(),
-    interactive: !!process.stdin.isTTY || process.env.WASMGEN_INTERACTIVE === '1',
+    interactive: tty.isatty(0) || process.env.WASMGEN_INTERACTIVE === '1',
     virtualTime: process.env.WASMGEN_VIRTUAL_TIME === '1',
     pid: process.pid,
     ppid: process.ppid || 1,
@@ -297,7 +297,7 @@ function main() {
   };
   const core = globalThis.WasmGenCore.create(host, options);
   let ttyStarted = false;
-  if (process.stdin.isTTY) {
+  if (tty.isatty(0)) {
     try { process.stdin.setRawMode(true); } catch (e) {}
     process.stdin.resume();
     process.stdin.on('data', (buf) => {

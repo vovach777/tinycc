@@ -149,7 +149,10 @@ def run_ctrlc(native, node, host, wasm, name, cmd):
     rn, on, en, tn, timedn = one([native, "sh", "-i"], {})
     rw, ow, ew, tw, timedw = one([node, host, wasm, "sh", "-i"],
                                   {"WASMGEN_INTERACTIVE": "1"})
-    ok = (rn == rw and on == ow and on == b"alive\n" and
+    # -i prints the prompt (which includes the working directory), so compare
+    # the whole output between native and wasm and require that the shell
+    # survived and read the next command.
+    ok = (rn == rw == 7 and on == ow and b"alive\n" in on and
           not timedn and not timedw and tn < 3.0 and tw < 3.0)
     print(("PASS" if ok else "FAIL"), name,
           f"native_rc={rn} wasm_rc={rw} native_t={tn:.2f}s wasm_t={tw:.2f}s")
@@ -190,8 +193,53 @@ def run_ctrlc_bg(native, node, host, wasm, name):
     rn, on, en, timedn = one([native, "sh", "-i"], {})
     rw, ow, ew, timedw = one([node, host, wasm, "sh", "-i"],
                               {"WASMGEN_INTERACTIVE": "1"})
-    ok = (rn == rw == 7 and on == ow == b"started\nalive\ndone\n" and
+    # Native interactive ash echoes ^C when it gets SIGINT at the prompt; the
+    # wasm shell has no terminal echo on a pipe.  Compare the command output
+    # itself, in order.
+    import re as _re
+    words = lambda b: _re.findall(rb'started|alive|done', b)
+    ok = (rn == rw == 7 and words(on) == words(ow) == [b"started", b"alive", b"done"] and
           not timedn and not timedw)
+    print(("PASS" if ok else "FAIL"), name,
+          f"native_rc={rn} wasm_rc={rw} native_out={on!r} wasm_out={ow!r}")
+    if not ok:
+        print("  native err:", en[-300:])
+        print("  wasm   err:", ew[-300:])
+    return ok
+
+
+# SIGINT to a non-interactive shell: the shell itself is in the foreground
+# group and must die (unless it catches the signal with trap).
+CTRL_C_ARGV_CASES = [
+    ("ctrl-c: sh -c dies", "sleep 5; echo нет", b""),
+    ("ctrl-c: trap in sh -c", "trap 'echo caught' INT; sleep 5; echo after",
+     b"caught\nafter\n"),
+]
+
+
+def run_ctrlc_argv(native, node, host, wasm, name, cmd, expected):
+    def one(argv, extra_env):
+        env = os.environ.copy()
+        env.pop("PWD", None)
+        env.update(extra_env)
+        p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, env=env, start_new_session=True)
+        time.sleep(0.4)
+        os.killpg(p.pid, signal.SIGINT)
+        try:
+            out, err = p.communicate(timeout=5)
+            timed = False
+        except subprocess.TimeoutExpired:
+            p.kill()
+            out, err = p.communicate()
+            timed = True
+        rc = 128 - p.returncode if p.returncode < 0 else p.returncode
+        return rc, out, err, timed
+
+    rn, on, en, tn = one([native, "sh", "-c", cmd], {})
+    rw, ow, ew, tw = one([node, host, wasm, "sh", "-c", cmd],
+                          {"WASMGEN_INTERACTIVE": "1"})
+    ok = (rn == rw and on == ow == expected and not tn and not tw)
     print(("PASS" if ok else "FAIL"), name,
           f"native_rc={rn} wasm_rc={rw} native_out={on!r} wasm_out={ow!r}")
     if not ok:
@@ -278,6 +326,10 @@ def main():
         ctrlc_res = list(ex.map(lambda x: run_ctrlc(a.native, a.node, a.host, a.wasm, *x), ctrlc))
         ctrlc_bg_ok = run_ctrlc_bg(a.native, a.node, a.host, a.wasm,
                                     "ctrl-c: background job survives")
+    ctrlc_argv = [(n, c, e) for n, c, e in CTRL_C_ARGV_CASES
+                   if not a.only or n in a.only]
+    ctrlc_argv_res = [run_ctrlc_argv(a.native, a.node, a.host, a.wasm, *x)
+                       for x in ctrlc_argv]
     bad = 0
     for res in base_res:
         if not show(res):
@@ -296,10 +348,13 @@ def main():
     print(f"ctrl-c: {ctrlc_ok}/{len(ctrlc_res)} interrupted the foreground job")
     if not ctrlc_bg_ok:
         bad += 1
+    if not all(ctrlc_argv_res):
+        bad += sum(1 for x in ctrlc_argv_res if not x)
     total = len(base_res) + len(mysh_res)
     good = sum(1 for r in base_res + mysh_res if r[0])
     print(f"busybox sh: {good}/{total} match native (stdout and exit code)")
-    return 1 if good != total or ctrlc_ok != len(ctrlc_res) or not ctrlc_bg_ok else 0
+    return 1 if (good != total or ctrlc_ok != len(ctrlc_res) or
+                  not ctrlc_bg_ok or not all(ctrlc_argv_res)) else 0
 
 
 if __name__ == "__main__":

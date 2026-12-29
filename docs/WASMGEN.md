@@ -241,7 +241,8 @@ python3 tools/pycabi.py -o libpy.a
   указателей, что у LibPy;
 - `regcomp/regexec/regerror/regfree` — собственный разборчик POSIX-выражений с кодами и
   сообщениями ошибок glibc;
-- `perror`, `strerror` (через хозяина), `popen/pclose` — обёртки над хозяином
+- `perror`, `strerror` (таблица сообщений glibc для errno в самой `wasm_libc.c`, без
+  хозяина), `strsignal` (имена сигналов там же), `popen/pclose` — обёртки над хозяином
   `__wasmgen_popen`/`__wasmgen_pclose`;
 - `getopt/getopt_long/getopt_long_only` с глобалами `optarg`, `optind`, `opterr`, `optopt`
   (поведение и сообщения как у glibc).
@@ -273,6 +274,13 @@ python3 tools/pycabi.py -o libpy.a
 `waitpid`/`pipe`/`dup2` и планировщик процессов на копируемом стеке реализованы в
 `tools/wasmcore.js` и `tools/wasmproc.js`; `tools/wasmhost.js` даёт ядру файлы, время,
 консоль и сигналы node (см. 2.11 и 2.12).
+
+**Терминал.** Дисциплина строки (termios, `ICANON`/`ECHO`/`ISIG`, сырой режим, эхо,
+`VEOF`, `VINTR` и т.п.) живёт в `tools/wasmterm.js` — чистом JavaScript без node и без
+`require`. Хозяин (node или браузерный воркер) только подаёт байты (`feedTerminal`) и
+принимает байты вывода (`H.writeTerminal`), а размер окна сообщает через `H.ttySize` и
+`resizeTerminal`. Программа видит обычные `tcgetattr`/`tcsetattr`/`tcflush`/`TIOCGWINSZ`;
+подробности и номера `fcntl` — в 2.11.
 
 **always_inline, -finline-functions, -fno-whole-program.** Модуль всегда содержит все
 функции и экспортирует их; инлайна нет (это оптимизация, на семантику не влияет).
@@ -333,17 +341,19 @@ wasm `i64`, числа с плавающей точкой — как `f64`/`f32`
 Ошибки POSIX возвращаются как `-1`, а код ошибки хозяин пишет в ячейку, адрес которой даёт
 `__errno_location()`.
 
-Реализация разделена на две части:
-- `tools/wasmcore.js` и `tools/wasmproc.js` — ядро на чистом JavaScript. Оно не требует
-  `require`, `process`, `Buffer`, `fs`, `os`, `child_process`, `setTimeout`,
-  `SharedArrayBuffer` и не использует `Atomics.wait`. В ядре таблица дескрипторов,
-  процессы, сигналы, время, пути, все C-вызовы ниже и планировщик; наружу (в хозяина) ядро
-  выходит только методами одного объекта `H`. Гейт `tests/pygen/wasmcore_vm_check.js`
-  запускает ядро в `vm` без node-глобалов, удаляя оттуда и `SharedArrayBuffer`/`Atomics`,
-  с файловой системой в памяти.
-- `tools/wasmhost.js` — тонкий слой node: создаёт `H` и вызывает
-  `WasmGenCore.create(H, options).run()`. Для браузерного воркера (`vos.js`) пишется такой же
-  слой; ядро менять не нужно.
+Реализация разделена на три чистых модуля ядра и тонкий слой хозяина:
+- `tools/wasmcore.js`, `tools/wasmproc.js` и `tools/wasmterm.js` — ядро на чистом
+  JavaScript. Оно не требует `require`, `process`, `Buffer`, `fs`, `os`, `child_process`,
+  `setTimeout`, `SharedArrayBuffer` и не использует `Atomics.wait`. В ядре таблица
+  дескрипторов, процессы, сигналы, время, пути, все C-вызовы ниже и планировщик; `wasmterm.js`
+  держит дисциплину терминальной строки. Наружу (в хозяина) ядро выходит только методами
+  одного объекта `H`. Гейт `tests/pygen/wasmcore_vm_check.js` запускает ядро в `vm` без
+  node-глобалов, удаляя оттуда и `SharedArrayBuffer`/`Atomics`, с файловой системой в
+  памяти.
+- `tools/wasmhost.js` — тонкий слой node: создаёт `H`, подаёт в ядро байты терминала
+  (`core.feedTerminal`/`endTerminal`/`resizeTerminal`, см. ниже) и вызывает
+  `WasmGenCore.create(H, options).run()`. Для браузерного воркера (`vos.js`) пишется такой
+  же слой; ядро менять не нужно.
 
 Любой метод `H` может вернуть обычное значение или `Promise`. Если вернулся `Promise`, `hcall`
 в ядре останавливает текущий процесс так же, как чтение из пустого канала, и после settle
@@ -367,12 +377,14 @@ OPFS, File System Access) без потоков wasm и `SharedArrayBuffer`. О�
   `isatty(fd:int) -> 0|1`, `dup(fd) -> fd|-1`, `dup2(old, new) -> fd|-1`,
   `fcntl(fd, cmd, arg) -> int`, `ioctl(fd, req, arg) -> int`, `mkstemp(template:ptr) -> fd|-1`,
   `utimes(path, times) -> 0|-1`, `utime(path, times) -> 0|-1`, `symlink(target, link) -> 0|-1`,
-  `fchown(fd, uid, gid) -> 0|-1`, `link(old, new) -> 0|-1`. Четыре расширения `fcntl`,
-  которых ждёт порт busybox из `vos`: `fcntl(fd, 1778, mask)` меняет и возвращает старый
-  `umask` процесса (наследуется при `fork` и `exec`), `fcntl(fd, 1777, ms)` опрашивает
-  дескриптор и при необходимости останавливает процесс в планировщике до готовности или
-  таймаута, `fcntl(fd, 1779, 0)` — `getpgrp()`, `fcntl(fd, 1780, ptr)` — `setpgid()`.
-  Полная таблица особых номеров и строк — ниже.
+  `fchown(fd, uid, gid) -> 0|-1`, `link(old, new) -> 0|-1`. Расширения `fcntl`, которых
+  ждёт порт busybox из `vos`: `fcntl(fd, 1778, mask)` меняет и возвращает старый `umask`
+  процесса (наследуется при `fork` и `exec`), `fcntl(fd, 1777, ms)` опрашивает дескриптор и
+  при необходимости останавливает процесс в планировщике до готовности или таймаута,
+  `fcntl(fd, 1779, 0)` — `getpgrp()`, `fcntl(fd, 1780, ptr)` — `setpgid()`,
+  `fcntl(fd, 1781, ptr)`/`1782` — `tcgetattr`/`tcsetattr`, `fcntl(fd, 1783, ptr)` —
+  `TIOCGWINSZ`, `fcntl(fd, 1784, queue)` — `tcflush`. Полная таблица особых номеров и
+  строк — ниже.
 - `getcwd(buf:ptr, size:int) -> ptr|0`, `chdir(path) -> 0|-1`.
 - `realpath(path, resolved:ptr) -> ptr|0`, `readlink(path, buf:ptr, size:int) -> n:int|-1`.
 - `opendir(path:ptr) -> ptr|0`, `readdir(dir:ptr) -> ptr|0`, `closedir(dir) -> 0|-1`.
@@ -381,8 +393,9 @@ OPFS, File System Access) без потоков wasm и `SharedArrayBuffer`. О�
   читается в память), из статической области хозяина в линейной памяти (отдельно от
   `malloc` из `wasm_libc.c`); `MAP_SHARED` и `MAP_FIXED` дают `EINVAL`.
 - `getenv(name) -> ptr|0` — указатель на строку в арене хозяина (освобождать не нужно).
-  Арена хозяина переиспользуется: цикл из миллиона `getenv`/`strerror`/`strsignal`
-  не увеличивает память (гейт `tests/pygen/scratch_loop_check.py`).
+  Арена хозяина переиспользуется: цикл из миллиона `getenv` не увеличивает память
+  (гейт `tests/pygen/scratch_loop_check.py`); `strerror`/`strsignal` теперь берутся из
+  таблиц в `wasm_libc.c` и в хозяина вообще не выходят.
 
 **Процесс, окружение, время.**
 - `getpid() -> int`, `getppid() -> int`, `getuid() -> int`, `geteuid() -> int`,
@@ -426,7 +439,9 @@ OPFS, File System Access) без потоков wasm и `SharedArrayBuffer`. О�
 - `isatty(fd:int) -> 0|1`.
 - `setvbuf(stream, buf, mode, size) -> 0`, `setbuf(stream, buf) -> 0`,
   `setlinebuf(stream) -> 0` — заглушки: буферизация целиком в `wasm_libc.c`.
-- `strerror(code:int) -> ptr` — строка ошибки в арене хозяина.
+- `strerror(code:int) -> ptr` — остаётся в интерфейсе ядра для модулей без `wasm_libc.c`;
+  в собранных программах `strerror`/`strsignal` берутся из таблиц в `wasm_libc.c` и хозяина
+  не вызывают.
 - `strtod(s, endp:ptr) -> f64`, `strtold(s, endp) -> f64`, `strtof(s, endp) -> f64`,
   `atof(s) -> f64`.
 
@@ -443,16 +458,21 @@ OPFS, File System Access) без потоков wasm и `SharedArrayBuffer`. О�
 - **Ctrl-C (SIGINT) и группы процессов.** У каждого процесса ядра есть `pgid` (по умолчанию
   pid). `port.c` спрашивает `getpgrp()` через `fcntl(0, 1779, 0)` и ставит группу
   `setpgid(p, g)` через `fcntl(0, 1780, &int[2]{p,g})`; патч `vos/programs/busybox/busybox.diff`
-  кладёт фоновые задания (`&`) в отдельную группу. `wasmhost.js` слушает `SIGINT` node и в
-  интерактивном режиме (`stdin.isTTY` или `WASMGEN_INTERACTIVE=1`) уступает цикл событий
-  node, когда все процессы спят (ожидание канала, `waitpid`, `poll`, `sleep`), а затем шлёт
-  SIGINT только живым потомкам корневой оболочки с тем же `pgid`, что у корня (то есть
-  переднему плану); фоновые задания в своей группе не трогаются. Процессам с обработчиком
-  кладётся ожидающий сигнал. Проверено в `busybox_sh_check.py`: `sleep 5`, конвейер и
-  вложенная `sh` (3/3, код возврата и вывод как у родной оболочки), а `sleep 2 &` переживает
-  Ctrl-C и оболочка потом дочитывает `wait` (код 7 и `started/alive/done`).
-  Ограничение: полноценного управления заданиями и терминальных `TIOCSPGRP`/`TIOCGPGRP`
-  (`ioctl`) нет; асинхронно прервать непрерывный счёт wasm (без вызова хозяина) нельзя.
+  кладёт фоновые задания (`&`) в отдельную группу. В терминальном режиме Ctrl-C приходит
+  байтом `\x03` в `wasmterm.js`, который вызывает доставку SIGINT; без терминала
+  (`WASMGEN_INTERACTIVE=1`) `wasmhost.js` слушает `SIGINT` node. Когда все процессы спят
+  (ожидание канала, `waitpid`, `poll`, `sleep`, чтение терминала), ядро уступает цикл
+  событий node и шлёт SIGINT всей группе переднего плана, включая саму оболочку; что делать
+  с сигналом, решает каждый процесс (обработчик/trap или действие по умолчанию), поэтому
+  `sh -c 'sleep 5; echo нет'` умирает, а `trap 'echo caught' INT; ...` ловит сигнал.
+  Фоновые задания в своей группе не трогаются. Проверено в `busybox_sh_check.py`:
+  интерактивные `sleep 5`, конвейер и вложенная `sh` — 3/3; `sh -c` без trap умирает, с
+  trap печатает `caught` и `after`; `sleep 2 &` переживает Ctrl-C и оболочка потом
+  дочитывает `wait` (код 7 и `started/alive/done`). В vm-гейте проверены Ctrl-C на
+  приглашении, прерывание `cat`, смерть `sh -c`, trap и сохранность фонового задания.
+  Ограничение: полноценного управления заданиями и терминальных
+  `TIOCSPGRP`/`TIOCGPGRP`/`TIOCSWINSZ` нет; асинхронно прервать непрерывный счёт wasm (без
+  вызова хозяина) нельзя.
 
 **setjmp/longjmp.**
 - `sj_enter()` / `__sj_enter() -> активация:int` — выдать номер живой активации.
@@ -504,7 +524,11 @@ OPFS, File System Access) без потоков wasm и `SharedArrayBuffer`. О�
 | `setpgid(p, g)` | `fcntl(0, 1780, ptr)` | читает два `int32` `[pid, pgid]`; `pid == 0` — текущий процесс, `pgid == 0` — его pid; возвращает `0` или `-1` с `ESRCH` |
 | `sigsuspend()` | `waitpid(-1, &st, 0x1000000)` | особый флаг `SIGSUSPEND`: ждёт изменения состояния любого ребёнка, не забирая его статус, и возвращает `-1` с `EINTR`, чтобы оболочка вызвала обработчик SIGCHLD; при отсутствии детей или ожидаемых событий сразу `EINTR`, без `--copy-stack` — `EAGAIN` |
 | `link(a, b)` | `symlink("\x01hard:" + a, b)` | строковый префикс `\x01hard:` превращается в настоящую жёсткую ссылку: ядро зовёт `H.link(a, b)` (в файловой машине — `linkSync`, в тестовой памяти — тот же объект inode) |
-| `ioctl(TIOCGWINSZ)` | `ioctl(fd, 0x5413, arg)` | если `H.isatty(fd)`, пишет `struct winsize` (`rows`, `cols` как `uint16`); иначе `ENOTTY` (общий `ioctl` в `port.c` всегда возвращает `ENOTTY`) |
+| `tcgetattr(fd, t)` | `fcntl(fd, 1781, ptr)` | если `H.isatty(fd)`, пишет 60 байт `struct termios` из `wasmterm.js`; иначе `ENOTTY` |
+| `tcsetattr(fd, opt, t)` | `fcntl(fd, 1782, ptr)` | если `H.isatty(fd)`, применяет `struct termios` (режимы, скорости, спецсимволы) к терминалу; иначе `ENOTTY` |
+| `ioctl(TIOCGWINSZ)` | `ioctl(fd, 0x5413, arg)` | если `H.isatty(fd)`, пишет `struct winsize` (`rows`, `cols` как `uint16`); иначе `ENOTTY` |
+| `ioctl(TIOCGWINSZ)` | `fcntl(fd, 1783, ptr)` | `TIOCGWINSZ` через `fcntl` (реализация `port.c`): `H.ttySize(fd)` → `{rows, cols}`; не терминал — `ENOTTY` |
+| `tcflush(fd, q)` | `fcntl(fd, 1784, queue)` | сбрасывает очередь ввода (`TCIFLUSH`/`TCIOFLUSH`) и/или вывода терминала; не терминал — `ENOTTY` |
 
 #### Методы объекта `H` (весь интерфейс с хозяином)
 
@@ -528,7 +552,14 @@ isDirectory(), isSymbolicLink(), isCharacterDevice()}`; `readdir` — масси
   `userInfo(uid?) -> {username, uid, gid, homedir, shell}`, `umask() -> int`,
   `randomBytes(n) -> bytes`, `memoryUsageRss() -> bytes`,
   `writeStderr(bytes)`, `strerror(code) -> string`, `exit(code)`;
-- терминал: `isatty(fd) -> bool`, `ttySize(fd) -> {rows, cols} | null`;
+- терминал: `isatty(fd) -> bool`, `ttySize(fd) -> {rows, cols} | null`,
+  `writeTerminal(fd, bytes) -> n|-1`;
+- API ядра для браузерного слоя: `core.feedTerminal(bytes)` (байты ввода в дисциплину
+  строки; `Uint8Array`/`Array`/строка), `core.endTerminal()` (EOF от хозяина),
+  `core.resizeTerminal(cols, rows)` (от `TIOCGWINSZ`) и `core.terminal()` (снимок состояния
+  для отладки/теста). Дисциплина строки — в `tools/wasmterm.js`: `ICANON`/`ECHO`/`ISIG`/
+  `IEXTEN`, `ECHOCTL`/`ECHOE`, `VINTR`/`VEOF`/`VERASE`, очереди ввода/вывода; хозяин только
+  подаёт байты и забирает вывод.
 - время: `now() -> ms`, `hrtimeNs() -> bigint`, `sleep(ms) -> Promise|любое`,
   `sleepSync(ms)`;
 - сигналы: `watchSignal(num, cb) -> bool`, `unwatchSignal(num, cb)`,
@@ -682,7 +713,7 @@ program, goto, setjmp, fuzz и UB, selfhost и tests2 — в node через `to
 - `busybox applets vs native`, `busybox sh: pipes, fork, wait, trap, 200 processes vs
   native`, `ffmpeg ppm->bmp vs build/ffmpeg.py`,
   `busybox sh: sqlite3, tcc, ffmpeg by PATH`,
-  `wasm core in vm (no node globals, in-memory fs)`,
+  `wasm core in vm (no node globals, in-memory fs)` (22/22 проверок, включая терминал),
   `procs (fork/exec/pipe/dup2/waitpid)`;
 - `fuzz, whole program`, `goto 0..3`, `setjmp (exit 3)`,
   `setjmp_ub: 3 compile errors, 3 traps`;
@@ -755,9 +786,21 @@ Python нужен лишь для `wasmmat.py`
 74/74 match native (stdout and exit code)`** — 32 базовых сценария (каналы, fork, wait,
 trap, here-doc, xargs, find -exec, 200 процессов, сортировки, `sh` и `sh -i` из stdin-канала,
 `sh script.sh`, umask, read), 42 сценария `mysh.py` (включая 300 процессов, 2 МБ через
-канал, gzip/tar/awk) и **`ctrl-c: 3/3`** (SIGINT переднему плану при `sleep`, конвейере и
-вложенной `sh`; код возврата и вывод как у родной оболочки), плюс
-**`ctrl-c: background job survives`** (`sleep 2 &` в своей группе переживает SIGINT).
+канал, gzip/tar/awk), **`ctrl-c: 3/3`** (SIGINT переднему плану при `sleep`, конвейере и
+вложенной `sh`; код возврата и вывод как у родной оболочки), **`ctrl-c: background job
+survives`** (`sleep 2 &` в своей группе переживает SIGINT), а также `ctrl-c: sh -c dies`
+(`sh -c 'sleep 5; echo нет'` умирает с кодом 130 и не печатает `нет`) и `ctrl-c: trap in
+sh -c` (`trap 'echo caught' INT; sleep 5; echo after` печатает `caught` и `after`).
+
+Терминал через настоящий pty проверяет `tests/pygen/wasmterm_pty_check.py` (приглашение,
+стрелки/история, Tab, Backspace, Ctrl-C на приглашении и во время команды, Ctrl-D, `stty`
+и размер окна, `less`, `vi` с `:wq`). В этом окружении `/dev/ptmx` и `/dev/pts`
+отсутствуют, поэтому гейт печатает
+`SKIP pty: no pseudo-terminal available in this environment: out of pty devices` и не
+засчитывается как прохождение. Та же дисциплина терминала проверена без pty в vm-гейте
+`wasmcore_vm_check.js` (12 терминальных проверок: приглашение, эхо, backspace, история, Tab,
+Ctrl-C на приглашении, Ctrl-C во время `cat`, Ctrl-D, `stty size`, `stty -a`, `less`, `vi
+:wq`, Ctrl-C для `sh -c` без trap и с trap, сохранность фонового задания).
 Программы по PATH
 (`tests/pygen/busybox_programs_check.py`): **`7/7`** — `sqlite3` через канал
 (`echo 'select 1;' | sqlite3`), база между запусками, `ffmpeg` ppm→bmp, `tcc -c hello.c`
