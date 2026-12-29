@@ -3594,6 +3594,26 @@ __attribute__((weak)) unsigned long regerror(int code, const void *preg, char *b
 
 char *strerror(int errnum);
 
+/* Same names as glibc for the classic signals; the pointer is to static data
+   and must not be freed, as in POSIX. */
+__attribute__((weak)) char *strsignal(int sig)
+{
+    static const char *const names[] = {
+        "Unknown signal 0", "Hangup", "Interrupt", "Quit", "Illegal instruction",
+        "Trace/breakpoint trap", "Aborted", "Bus error", "Floating point exception",
+        "Killed", "User defined signal 1", "Segmentation fault",
+        "User defined signal 2", "Broken pipe", "Alarm clock", "Terminated",
+        "Stack fault", "Child exited", "Continued", "Stopped (signal)", "Stopped",
+        "Stopped (tty input)", "Stopped (tty output)", "Urgent I/O condition",
+        "CPU time limit exceeded", "File size limit exceeded", "Virtual timer expired",
+        "Profiling timer expired", "Window changed", "I/O possible", "Power failure",
+        "Bad system call"
+    };
+    if (sig >= 0 && sig < (int)(sizeof(names) / sizeof(names[0])))
+        return (char *)names[sig];
+    return (char *)"Unknown signal";
+}
+
 __attribute__((weak)) void perror(const char *s)
 {
     int e = *__errno_location();

@@ -250,6 +250,18 @@ else
     no "malloc debug (compile/materialize)"
 fi
 
+# a million getenv/strerror/strsignal calls: no growth of the host scratch arena
+if $CC -w -O0 "$here/scratch_loop.c" -o "$t/scratch_ref" &&
+   $LCC "$here/scratch_loop.c" "$t/wasm_libc.o" "$t/libpy.a" -o "$t/scratch.elf" &&
+   $WASMMAT "$t/scratch.elf" -o "$t/scratch.wasm" &&
+   $PY "$here/scratch_loop_check.py" --node "$NODE" --host "$WASMHOST" \
+        --wasm "$t/scratch.wasm" --ref "$t/scratch_ref" > "$t/scratch.txt" 2>&1; then
+    cat "$t/scratch.txt"
+    ok "million getenv/strerror/strsignal: no scratch growth"
+else
+    cat "$t/scratch.txt" 2>/dev/null; no "million getenv/strerror/strsignal"
+fi
+
 # the same grid and control-flow fuzz as a whole program that prints the table itself
 if $PYTCC -w -nostdlib -nostdinc -I"$LIBPY/libpy/include" -I"$top/include" -I"$t" "$t/fuzz_ref.c" \
         "$t/wasm_libc.o" "$t/libpy.a" -o "$t/fuzz_w.elf" &&
