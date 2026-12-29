@@ -116,6 +116,7 @@ build_ffmpeg() {
             --enable-filter=scale,crop,format --extra-libs="$B/dead_x86.o" > configure.log 2>&1) \
             || { tail -n 5 "$B/build/configure.log"; exit 1; }
     fi
+    rm -f "$B/build/ffmpeg" "$B/build/ffmpeg_g"
     (cd "$B/build" && WASM_LIBC_O=$WASM_LIBC_O LIBPY_A=$LIBPY_A PYCC=$PYCC \
         make -j"$JOBS" ffmpeg > make.log 2>&1) \
         || { tail -n 15 "$B/build/make.log"; exit 1; }

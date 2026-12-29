@@ -208,6 +208,39 @@ function main() {
     return o ? o.nodeFd : fd;
   }
 
+  function withZeroUmask(fn) {
+    let old = 0, changed = false;
+    try { old = process.umask(0); changed = true; } catch (e) {}
+    try { return fn(); } finally {
+      if (changed) { try { process.umask(old); } catch (e) {} }
+    }
+  }
+  function pollFd(proc, f, ms) {
+    const obj = f < 0 ? null : fdTable.get(f);
+    if (!obj) { setErrno(9); return -1; }
+    const isReady = (o) => {
+      if (o.kind !== 'pipe') return true;
+      const pipe = o.pipe;
+      return o.readable ? (pipe.len > 0 || pipe.writers <= 0)
+                         : (pipe.readers <= 0 || pipe.len < pipe.capacity);
+    };
+    const prev = proc.pending && proc.pending.kind === 'poll' ? proc.pending : null;
+    if (prev) proc.pending = null;
+    if (isReady(obj)) return 1;
+    if (ms === 0) return 0;
+    let deadline = prev ? prev.deadline : null;
+    if (deadline === null) deadline = ms > 0 ? sched.clockMs + ms : undefined;
+    if (deadline !== undefined && sched.clockMs >= deadline) return 0;
+    proc.pending = {
+      kind: 'poll',
+      canRun: () => isReady(obj) ||
+        (deadline !== undefined && sched.clockMs >= deadline),
+      wakeAt: deadline,
+      deadline
+    };
+    proc.suspend('blocked');
+    return 0;
+  }
   function jsOpen(p, flags, mode) {
     try {
       const pstr = typeof p === 'string' ? p : (Buffer.isBuffer(p) ? p.toString('utf8') : readCStr(p));
@@ -219,7 +252,8 @@ function main() {
         if (Number(flags) & 0o2000000) fdFlags.set(fd, 1);  // O_CLOEXEC
         return fd;
       }
-      const nf = fs.openSync(resolvePath(pstr), flags, mode || 0o666);
+      const m = (Number(mode) || 0o666) & ~procUmask;
+      const nf = withZeroUmask(() => fs.openSync(resolvePath(pstr), flags, m));
       const obj = { kind: 'file', nodeFd: nf, pos: 0, flags: Number(flags) || 0, refs: 0 };
       const fd = installFdObj(allocFd(), obj);
       if (Number(flags) & 0o2000000) fdFlags.set(fd, 1);  // O_CLOEXEC
@@ -307,16 +341,35 @@ function main() {
     return 0;
   }
 
+  // A string the program owns (getcwd(NULL), realpath(NULL), getenv, strerror)
+  // must live in the program's own heap: the program may free() it.  putBytes
+  // writes into the host scratch arena, which only ever grows and is not
+  // malloc's memory (ash does free(getpwd()), and free() then corrupted it).
+  function heapBytes(b) {
+    try {
+      if (exp && typeof exp.malloc === 'function') {
+        const p = exp.malloc(BigInt(b.length));
+        if (p) {
+          writeBytes(Number(p), b);
+          return Number(p);
+        }
+      }
+    } catch (e) {}
+    return putBytes(b);
+  }
   function cEnvPointer(name) {
+    if (envPtrs.has(name)) return envPtrs.get(name);
     const v = env.get(name);
-    return v === undefined ? 0n : BigInt(putCStr(v));
+    const ptr = v === undefined ? 0n : BigInt(heapBytes(Buffer.from(v + '\0', 'utf8')));
+    envPtrs.set(name, ptr);
+    return ptr;
   }
 
   function realpathCopy(p, resolved) {
     try {
       const rp = fs.realpathSync(resolvePathBuf(p));
       const b = Buffer.from(rp + '\0', 'utf8');
-      const dst = Number(resolved) ? Number(resolved) : alloc(b.length);
+      const dst = Number(resolved) ? Number(resolved) : heapBytes(b);
       writeBytes(dst, b);
       return BigInt(dst);
     } catch (e) { setErrno(e); return 0n; }
@@ -327,6 +380,8 @@ function main() {
   let sjLast = 0;
   let atexitFns = [];
   let strerrorCache = new Map();
+  let envPtrs = new Map();
+  let procUmask = 0o022;
   function cStrerror(code) {
     if (!strerrorCache.has(code)) {
       let msg;
@@ -335,7 +390,7 @@ function main() {
         if (msg) msg = msg.charAt(0).toUpperCase() + msg.slice(1);
       } catch (e) { msg = null; }
       if (!msg) msg = 'Unknown error ' + code;
-      strerrorCache.set(code, putCStr(msg));
+      strerrorCache.set(code, heapBytes(Buffer.from(msg + '\0', 'utf8')));
     }
     return BigInt(strerrorCache.get(code));
   }
@@ -800,7 +855,11 @@ function main() {
         try { fs.renameSync(resolvePathBuf(a), resolvePathBuf(b)); return 0; } catch (e) { return setErrno(e); }
       };
       case 'mkdir': return (p, mode) => {
-        try { fs.mkdirSync(resolvePathBuf(p), { mode: Number(mode) || 0o777 }); return 0; } catch (e) { return setErrno(e); }
+        try {
+          const m = (Number(mode) || 0o777) & ~procUmask;
+          withZeroUmask(() => fs.mkdirSync(resolvePathBuf(p), { mode: m }));
+          return 0;
+        } catch (e) { return setErrno(e); }
       };
       case 'rmdir': return (p) => {
         try { fs.rmdirSync(resolvePathBuf(p)); return 0; } catch (e) { return setErrno(e); }
@@ -818,7 +877,7 @@ function main() {
           const b = Buffer.from((cwd || '/') + '\0', 'utf8');
           if (Number(size) && b.length > Number(size)) { setErrno(34); return 0n; }
           if (buf) { writeBytes(buf, b); return BigInt(buf); }
-          return BigInt(putBytes(b));
+          return BigInt(heapBytes(b));
         } catch (e) { setErrno(e); return 0n; }
       };
       case 'chdir': return (p) => {
@@ -840,7 +899,7 @@ function main() {
         let u;
         try { u = os.userInfo(); } catch (e) { u = { username: 'user', uid: 1000, gid: 1000, homedir: '/', shell: '/bin/sh' }; }
         if (Number(uid) !== (typeof process.getuid === 'function' ? process.getuid() : u.uid)) return 0n;
-        const p = alloc(48);
+        const p = heapBytes(Buffer.alloc(48));
         const ptrs = [
           putCStr(u.username || 'user'), putCStr('x'), putCStr(''),
           putCStr(u.homedir || '/'), putCStr(u.shell || '/bin/sh')
@@ -858,7 +917,7 @@ function main() {
       case 'localtime': case 'gmtime': return (tp) => {
         const sec = Number(new DataView(memory.buffer).getBigInt64(Number(tp), true));
         const d = new Date(sec * 1000);
-        const p = alloc(64);
+        const p = heapBytes(Buffer.alloc(64));
         writeTm(p, d, c === 'localtime');
         return BigInt(p);
       };
@@ -873,14 +932,14 @@ function main() {
         const tm = readTm(Number(tp));
         const s = `${DAY_S[tm.wday] || '?'} ${MON_S[tm.mon] || '?'} ${pad(tm.mday, 2, ' ')} ` +
           `${pad(tm.hour, 2)}:${pad(tm.min, 2)}:${pad(tm.sec, 2)} ${pad(tm.year + 1900, 4)}\n`;
-        return BigInt(putCStr(s));
+        return BigInt(heapBytes(Buffer.from(s + '\0', 'utf8')));
       };
       case 'ctime': return (tp) => {
         const sec = Number(new DataView(memory.buffer).getBigInt64(Number(tp), true));
         const d = new Date(sec * 1000);
         const s = `${DAY_S[d.getDay()]} ${MON_S[d.getMonth()]} ${pad(d.getDate(), 2, ' ')} ` +
           `${pad(d.getHours(), 2)}:${pad(d.getMinutes(), 2)}:${pad(d.getSeconds(), 2)} ${pad(d.getFullYear(), 4)}\n`;
-        if (!ctimePtr) ctimePtr = alloc(Buffer.byteLength(s) + 1);
+        if (!ctimePtr) ctimePtr = heapBytes(Buffer.alloc(Buffer.byteLength(s) + 1));
         writeBytes(ctimePtr, Buffer.from(s + '\0', 'utf8'));
         return BigInt(ctimePtr);
       };
@@ -1415,6 +1474,14 @@ function main() {
       };
       case 'fcntl': return (fd, cmd, arg) => {
         const f = Number(fd), c = Number(cmd);
+        if (c === 1778) {            // vos port.c: umask via fcntl(0, 1778, m)
+          const old = procUmask;
+          procUmask = Number(arg) & 0o777;
+          return old;
+        }
+        if (c === 1777) {            // vos port.c: poll(fd, ms) via fcntl(fd, 1777, ms)
+          return pollFd(proc, f, Number(arg));
+        }
         if (f < 0 || !fdTable.has(f)) { setErrno(9); return -1; }
         if (c === 5 || c === 6 || c === 7) {   // F_GETLK/F_SETLK/F_SETLKW
           if (c === 5 && Number(arg)) {
@@ -1567,7 +1634,7 @@ function main() {
       meta, memory, exp, scratchBase, scratchOff, errnoAddr, lastErrno, ctimePtr,
       fdFlags, mmapMaps, dirState, fdTable, popenFds, nextPopenFd,
       sigActions, nodeSigHandlers, sigMask, sigPending, sjLive, sjLast,
-      atexitFns, strerrorCache, cwd, env, addrToName
+      atexitFns, strerrorCache, envPtrs, procUmask, cwd, env, addrToName
     };
   }
   function loadRuntime(p) {
@@ -1580,7 +1647,8 @@ function main() {
     sigActions = rt.sigActions; nodeSigHandlers = rt.nodeSigHandlers;
     sigMask = rt.sigMask; sigPending = rt.sigPending;
     sjLive = rt.sjLive; sjLast = rt.sjLast; atexitFns = rt.atexitFns;
-    strerrorCache = rt.strerrorCache; cwd = rt.cwd; env = rt.env;
+    strerrorCache = rt.strerrorCache; envPtrs = rt.envPtrs;
+    procUmask = rt.procUmask; cwd = rt.cwd; env = rt.env;
     addrToName = rt.addrToName;
   }
   function buildEntryArgs(p, argvNames, envMap) {
@@ -1589,15 +1657,15 @@ function main() {
     if (!einfo || !einfo.params.length) return [];
     let all = (argvNames || []).slice();
     if (all.length === 0) all = [path.basename(p.moduleRec.name || 'prog')];
-    const ptrs = all.map((s) => putBytes(Buffer.from(s + '\0', 'utf8')));
+    const ptrs = all.map((s) => heapBytes(Buffer.from(s + '\0', 'utf8')));
     ptrs.push(0);
-    const vec = alloc(ptrs.length * 8);
+    const vec = heapBytes(Buffer.alloc(ptrs.length * 8));
     const dv = new DataView(memory.buffer);
     for (let i = 0; i < ptrs.length; i++) dv.setBigUint64(vec + i * 8, BigInt(ptrs[i]), true);
     const envs = [...envMap.entries()].map(([k, v]) => k + '=' + v);
-    const eptrs = envs.map((s) => putBytes(Buffer.from(s + '\0', 'utf8')));
+    const eptrs = envs.map((s) => heapBytes(Buffer.from(s + '\0', 'utf8')));
     eptrs.push(0);
-    const evec = alloc(eptrs.length * 8);
+    const evec = heapBytes(Buffer.alloc(eptrs.length * 8));
     const edv = new DataView(memory.buffer);
     for (let i = 0; i < eptrs.length; i++) edv.setBigUint64(evec + i * 8, BigInt(eptrs[i]), true);
     p.argv = all.slice();
@@ -1615,7 +1683,7 @@ function main() {
     if (!memory) throw new Error('the wasm module does not export memory');
     scratchBase = meta.memory_pages * 65536;
     scratchOff = 0;
-    errnoAddr = alloc(8);
+    errnoAddr = heapBytes(Buffer.alloc(8));
     lastErrno = 0;
     ctimePtr = 0;
     fdFlags = opts.fdFlags ? new Map(opts.fdFlags) : new Map();
@@ -1642,6 +1710,9 @@ function main() {
     sjLast = 0;
     atexitFns = [];
     strerrorCache = new Map();
+    envPtrs = new Map();
+    procUmask = opts.umask !== undefined ? (Number(opts.umask) & 0o777)
+      : (typeof process.umask === 'function' ? process.umask() : 0o022);
     p.cwd = cwd;
     p.entryArgs = buildEntryArgs(p, argvNames, envMap);
     saveRuntime(p);
@@ -1743,6 +1814,69 @@ function main() {
     p.suspend('blocked');
     return 0;
   }
+  // Copy the parent's memory to the child, but only the pages that can
+  // differ from the freshly instantiated module: static data, the touched
+  // pages of the malloc arena (its page mask is kept by wasm_libc), the
+  // live C stack, the live shadow stack and the host scratch arena.
+  function copyForkMemory(parProc, srcMem, dstMem, nbytes) {
+    const m = (parProc.moduleRec && parProc.moduleRec.meta) || meta;
+    const pexp = parProc.exp || exp;
+    const PAGE = 65536;
+    const ranges = [];
+    let heapBase = -1;
+    try {
+      if (pexp.wasmgen_heap_base && pexp.wasmgen_heap_size &&
+          pexp.wasmgen_heap_mask && pexp.wasmgen_heap_mask_len) {
+        heapBase = Number(pexp.wasmgen_heap_base());
+        const heapSize = Number(pexp.wasmgen_heap_size());
+        const maskPtr = Number(pexp.wasmgen_heap_mask());
+        const maskLen = Number(pexp.wasmgen_heap_mask_len());
+        const mask = new Uint8Array(srcMem.buffer, maskPtr, maskLen);
+        const dataEnd = Number(m.data_end || (heapBase + heapSize));
+        if (heapBase > 0) ranges.push([0, Math.min(heapBase, nbytes)]);
+        let i = 0;
+        while (i < maskLen) {
+          if (!mask[i]) { i++; continue; }
+          let j = i;
+          while (j + 1 < maskLen && mask[j + 1]) j++;
+          const a = heapBase + i * PAGE;
+          const b = Math.min(heapBase + (j + 1) * PAGE, heapBase + heapSize, nbytes);
+          if (b > a) ranges.push([a, b]);
+          i = j + 1;
+        }
+        if (dataEnd > heapBase + heapSize)
+          ranges.push([heapBase + heapSize, Math.min(dataEnd, nbytes)]);
+      }
+    } catch (e) { heapBase = -1; }
+    if (heapBase < 0) { copyChangedPages(srcMem, dstMem, nbytes); return; }
+    let sp = Number(m.stack_limit || 0);
+    try { if (pexp.__cs_sp) sp = Math.max(sp, Number(pexp.__cs_sp.value)); } catch (e) {}
+    const stackTop = Number(m.stack_top || 0);
+    if (stackTop > sp) ranges.push([sp, Math.min(stackTop, nbytes)]);
+    if (m.copy_stack) {
+      const csBase = Number(m.copy_stack.base);
+      let csTop = csBase;
+      try { if (pexp.__cs_top) csTop = Number(pexp.__cs_top.value); } catch (e) {}
+      if (csTop > csBase) ranges.push([csBase, Math.min(csTop, nbytes)]);
+    }
+    const sb = parProc.rt ? parProc.rt.scratchBase : scratchBase;
+    const so = parProc.rt ? parProc.rt.scratchOff : scratchOff;
+    if (so > 0) ranges.push([sb, Math.min(sb + so, nbytes)]);
+    const pageSet = new Set();
+    for (const [a0, b0] of ranges) {
+      if (b0 <= a0) continue;
+      const a = Math.max(0, Math.floor(a0 / PAGE) * PAGE);
+      const b = Math.min(nbytes, Math.ceil(b0 / PAGE) * PAGE);
+      for (let off = a; off < b; off += PAGE) pageSet.add(off);
+    }
+    const src = Buffer.from(srcMem.buffer, 0, nbytes);
+    const dst = Buffer.from(dstMem.buffer, 0, nbytes);
+    for (const off of pageSet) {
+      const end = Math.min(off + PAGE, nbytes);
+      const a = src.subarray(off, end), b = dst.subarray(off, end);
+      if (!a.equals(b)) a.copy(b);
+    }
+  }
   function completeFork(p) {
     saveRuntime(p);
     const par = p.rt;
@@ -1761,7 +1895,7 @@ function main() {
     const needBytes = pmem.buffer.byteLength;
     if (cmem.buffer.byteLength < needBytes)
       cmem.grow(Math.ceil((needBytes - cmem.buffer.byteLength) / 65536));
-    copyChangedPages(pmem, cmem, needBytes);
+    copyForkMemory(p, pmem, cmem, needBytes);
     for (const name of Object.keys(par.exp)) {
       const pg = par.exp[name], cg = cexp[name];
       if (pg instanceof WebAssembly.Global && cg instanceof WebAssembly.Global) {
@@ -1781,6 +1915,7 @@ function main() {
       sigMask: par.sigMask, sigPending: par.sigPending,
       sjLive: new Set(par.sjLive), sjLast: par.sjLast,
       atexitFns: par.atexitFns.slice(), strerrorCache: new Map(par.strerrorCache),
+      envPtrs: new Map(), procUmask: par.procUmask,
       cwd: par.cwd, env: new Map(par.env), addrToName: par.addrToName
     };
     child.fresh = false;

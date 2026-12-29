@@ -222,7 +222,9 @@ __attribute__((weak)) long long llabs(long long x) { return x < 0 ? -x : x; }
 
 /* ---------------------------------------------------------------- malloc */
 #define HEAP_SIZE (64UL * 1024UL * 1024UL)
-static unsigned char wasm_heap[HEAP_SIZE];
+/* malloc must return pointers aligned for any type; wasm's default alignment
+   of a byte array is 1, and Hdr is 48 bytes, so align the arena itself. */
+static unsigned char wasm_heap[HEAP_SIZE] __attribute__((aligned(16)));
 
 typedef struct Hdr {
     size_t size;          /* payload bytes */
@@ -237,6 +239,49 @@ typedef struct Hdr {
 static Hdr *heap_head;
 static Hdr *free_head;
 static int heap_ready;
+/* One bit per 64 KiB page of wasm_heap that the allocator ever wrote to.
+   A forked child copies only these pages (plus the stack and static data),
+   not the whole 64 MiB arena. */
+#define HEAP_PAGES (HEAP_SIZE / 65536UL)
+static unsigned char heap_page_mask[HEAP_PAGES];
+static void heap_mark(void *q, size_t n)
+{
+    unsigned char *a = (unsigned char *)q;
+    size_t off, end, i, last;
+    if (a < wasm_heap || a >= wasm_heap + HEAP_SIZE) return;
+    off = (size_t)(a - wasm_heap);
+    end = off + n;
+    if (end > HEAP_SIZE) end = HEAP_SIZE;
+    if (end <= off) return;
+    last = (end - 1) >> 16;
+    for (i = off >> 16; i <= last; i++) heap_page_mask[i] = 1;
+}
+
+#ifdef WASM_LIBC_DEBUG
+/* Debug build: report a bad free immediately instead of corrupting the heap. */
+extern ssize_t write(int fd, void *buf, size_t n);
+static void heap_debug(const char *msg)
+{
+    size_t n = 0;
+    while (msg[n]) n++;
+    write(2, (void *)msg, n);
+    __builtin_trap();
+}
+static void heap_check_ptr(void *p)
+{
+    Hdr *q;
+    if ((unsigned char *)p < wasm_heap + sizeof(Hdr) ||
+        (unsigned char *)p >= wasm_heap + HEAP_SIZE)
+        heap_debug("free: pointer is not in the malloc heap\n");
+    for (q = heap_head; q; q = q->next) {
+        if ((void *)(q + 1) == p) {
+            if (q->free) heap_debug("free: double free\n");
+            return;
+        }
+    }
+    heap_debug("free: pointer is not a malloc block\n");
+}
+#endif
 
 static void free_insert(Hdr *h)
 {
@@ -266,6 +311,7 @@ static void heap_init(void)
     heap_head->pad = 0;
     free_head = heap_head;
     heap_ready = 1;
+    heap_mark(wasm_heap, sizeof(Hdr));
 }
 
 static void trim_tail(Hdr *h, size_t rn)
@@ -321,6 +367,7 @@ static void *malloc_impl(size_t n, int high)
         best->size = rem;
         best->next = nh;
         free_insert(best);
+        heap_mark(nh + 1, n);
         return (void *)(nh + 1);
     }
     if (best->size >= n + sizeof(Hdr) + 16) {
@@ -335,10 +382,20 @@ static void *malloc_impl(size_t n, int high)
         best->next = nh;
         best->size = n;
         free_insert(nh);
+        heap_mark(best + 1, n + sizeof(Hdr));
+    } else {
+        heap_mark(best + 1, best->size);
     }
     best->free = 0;
     return (void *)(best + 1);
 }
+
+/* Used by the JS host when it forks: only touched pages of the arena need
+   to be copied. */
+__attribute__((weak)) unsigned long wasmgen_heap_base(void) { return (unsigned long)wasm_heap; }
+__attribute__((weak)) unsigned long wasmgen_heap_size(void) { return HEAP_SIZE; }
+__attribute__((weak)) unsigned long wasmgen_heap_mask(void) { return (unsigned long)heap_page_mask; }
+__attribute__((weak)) unsigned long wasmgen_heap_mask_len(void) { return HEAP_PAGES; }
 
 __attribute__((weak)) void *malloc(size_t n)
 {
@@ -349,6 +406,9 @@ __attribute__((weak)) void free(void *p)
 {
     Hdr *h;
     if (!p) return;
+#ifdef WASM_LIBC_DEBUG
+    heap_check_ptr(p);
+#endif
     h = ((Hdr *)p) - 1;
     if (h->free) return;
     if (h->next && h->next->free) {

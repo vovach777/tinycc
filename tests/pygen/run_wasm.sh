@@ -312,13 +312,42 @@ else
     no "posix (compile/materialize)"
 fi
 
+
+# real programs from vos/programs, built without the network by tools/build_wasm.sh:
+# busybox applets and shell scenarios against busybox.native, ffmpeg against build/ffmpeg.py
+if sh "$top/tools/build_wasm.sh" "$t/wbuild" busybox ffmpeg > "$t/wbuild.log" 2>&1; then
+    if $PY "$here/busybox_wasm_check.py" --native "$t/wbuild/busybox.native" \
+            --node "$NODE" --host "$WASMHOST" --wasm "$t/wbuild/busybox.wasm" > "$t/bb.txt" 2>&1; then
+        ok "busybox applets vs native"
+    else
+        cat "$t/bb.txt"; no "busybox applets vs native"
+    fi
+    if $PY "$here/busybox_sh_check.py" --native "$t/wbuild/busybox.native" \
+            --node "$NODE" --host "$WASMHOST" --wasm "$t/wbuild/busybox.wasm" > "$t/bsh.txt" 2>&1; then
+        ok "busybox sh: pipes, fork, wait, trap, 200 processes vs native"
+    else
+        cat "$t/bsh.txt"; no "busybox sh"
+    fi
+    if $PY "$here/ffmpeg_wasm_check.py" --node "$NODE" --host "$WASMHOST" \
+            --wasm "$t/wbuild/ffmpeg.wasm" --ffmpeg-py "$top/../build/ffmpeg.py" \
+            --libpy "$LIBPY" > "$t/ff.txt" 2>&1; then
+        ok "ffmpeg ppm->bmp vs build/ffmpeg.py"
+    else
+        cat "$t/ff.txt"; no "ffmpeg"
+    fi
+else
+    tail -20 "$t/wbuild.log"; no "build_wasm.sh busybox ffmpeg"
+fi
+
 # fork/exec/pipe/dup2/waitpid as a shell uses them; forks.c and pipes.c need
-# pthread_create and are listed at the end
+# pthread_create and are listed at the end.  The commands procs.c execs
+# (printf, sort, head, yes, sh, true) are busybox applets from $t/wbuild,
+# built by the real-programs block above.
 if $CC -w "$here/procs.c" -o "$t/procs_ref" &&
    "$t/procs_ref" > "$t/procs_ref.txt" &&
    $LCC "$here/procs.c" "$t/wasm_libc.o" "$t/libpy.a" -o "$t/procs.elf" &&
-   $WASMMAT "$t/procs.elf" -o "$t/procs.wasm"; then
-    rc2=0; run_wasm "$t/procs.wasm" > "$t/procs.txt" || rc2=$?
+   $WASMMAT "$t/procs.elf" -o "$t/procs.wasm" --copy-stack; then
+    rc2=0; WASMGEN_PROGDIR="$t/wbuild" run_wasm "$t/procs.wasm" > "$t/procs.txt" || rc2=$?
     if [ "$rc2" = 0 ] && cmp -s "$t/procs_ref.txt" "$t/procs.txt"; then
         ok "procs (fork/exec/pipe/dup2/waitpid)"
     else
@@ -456,32 +485,6 @@ if $CC -w "$here/link/main.c" "$here/link/add.c" "$here/link/mul.c" -o "$t/lk_re
     if [ $lk = 1 ]; then ok "link: objects, library, partial link"; else no "link"; fi
 else
     no "link (gcc reference)"
-fi
-
-# real programs from vos/programs, built without the network by tools/build_wasm.sh:
-# busybox applets and shell scenarios against busybox.native, ffmpeg against build/ffmpeg.py
-if sh "$top/tools/build_wasm.sh" "$t/wbuild" busybox ffmpeg > "$t/wbuild.log" 2>&1; then
-    if $PY "$here/busybox_wasm_check.py" --native "$t/wbuild/busybox.native" \
-            --node "$NODE" --host "$WASMHOST" --wasm "$t/wbuild/busybox.wasm" > "$t/bb.txt" 2>&1; then
-        ok "busybox applets vs native"
-    else
-        cat "$t/bb.txt"; no "busybox applets vs native"
-    fi
-    if $PY "$here/busybox_sh_check.py" --native "$t/wbuild/busybox.native" \
-            --node "$NODE" --host "$WASMHOST" --wasm "$t/wbuild/busybox.wasm" > "$t/bsh.txt" 2>&1; then
-        ok "busybox sh: pipes, fork, wait, trap, 200 processes vs native"
-    else
-        cat "$t/bsh.txt"; no "busybox sh"
-    fi
-    if $PY "$here/ffmpeg_wasm_check.py" --node "$NODE" --host "$WASMHOST" \
-            --wasm "$t/wbuild/ffmpeg.wasm" --ffmpeg-py "$top/../build/ffmpeg.py" \
-            --libpy "$LIBPY" > "$t/ff.txt" 2>&1; then
-        ok "ffmpeg ppm->bmp vs build/ffmpeg.py"
-    else
-        cat "$t/ff.txt"; no "ffmpeg"
-    fi
-else
-    tail -20 "$t/wbuild.log"; no "build_wasm.sh busybox ffmpeg"
 fi
 
 # tcc in wasm compiling hello.c, tcc.c and foldub.c byte by byte as its native twin

@@ -202,6 +202,11 @@ MASK64 = (1 << 64) - 1
 STACK_SIZE = 1 << 20        # 1 MiB of frames (pymat: 16 KiB and a heap fallback)
 CS_SIZE = 1 << 20           # --copy-stack: shadow frames above the C stack
 STACK_RESERVE = 1 << 16     # kept for malloc/free below a large frame
+# The allocator and its helpers are the fallback itself: their frames must
+# never be moved to the heap, or a nearly full stack makes malloc_impl call
+# malloc for its own frame forever.
+ALLOC_INTERNAL_FUNCS = ("malloc", "malloc_impl", "free", "heap_init",
+                          "free_insert", "free_remove", "trim_tail")
 FRAME_LIMIT = 256           # pymat's small stack array limit
 PAGE = 65536
 
@@ -427,6 +432,12 @@ class FuncGen:
         self.sj_act = None
         if self.sj_site_list:
             self.sj_act = self.new_local(I64)
+        # a local to hold a pending longjmp while cleanup calls free() with
+        # G_LJ cleared (otherwise free() itself sees the pending longjmp and
+        # unwinds after its first call to free_remove/free_insert)
+        self.lj_save = None
+        if gen.has_sj and (gen.needs_vla or gen.has_alloca):
+            self.lj_save = self.new_local(I64)
         # wasm VLA/alloca/heap-frame state (see docs/WASMGEN.md)
         self.vla_sites = [i for i, ins in enumerate(fi.f.body)
                            if ins.op in ("vla", "vlasize", "ld", "st")
@@ -775,7 +786,7 @@ class FuncGen:
             c.i64c(self.total)
             c.op(I64_SUB)
             c.set(self.sp0)
-            if self.f.name not in ("malloc", "free"):
+            if self.f.name not in ALLOC_INTERNAL_FUNCS:
                 # keep STACK_RESERVE bytes of stack above the data segment for
                 # libc helpers (malloc/free and friends) called from this frame
                 c.get(self.sp0)
@@ -845,6 +856,22 @@ class FuncGen:
             c.u(self.gen.sj_enter_idx)
             c.set(self.sj_act)
 
+    def _lj_save_clear(self):
+        if self.lj_save is None:
+            return
+        c = self.c
+        c.gget(G_LJ)
+        c.set(self.lj_save)
+        c.i64c(0)
+        c.gset(G_LJ)
+
+    def _lj_restore(self):
+        if self.lj_save is None:
+            return
+        c = self.c
+        c.get(self.lj_save)
+        c.gset(G_LJ)
+
     def _free_vla_list(self):
         if self.gen.free_idx is None:
             return
@@ -906,6 +933,9 @@ class FuncGen:
             c.get(self.sj_act)
             c.op(CALL)
             c.u(self.gen.sj_leave_idx)
+        if self.vla_hs is not None or self.alloc_head is not None or \
+                (self.total > 0 and self.gen.has_alloc):
+            self._lj_save_clear()
         if self.vla_hs is not None:
             self._free_vla_list()
         if self.alloc_head is not None:
@@ -919,6 +949,9 @@ class FuncGen:
             c.op(CALL)
             c.u(self.gen.free_idx)
             c.op(END)
+        if self.vla_hs is not None or self.alloc_head is not None or \
+                (self.total > 0 and self.gen.has_alloc):
+            self._lj_restore()
         if self.total > 0:
             if self.gen.has_alloc:
                 c.get(self.entry_sp)
@@ -1401,6 +1434,7 @@ class FuncGen:
         c.op(I32_WRAP_I64)
         c.mem(I64_LOAD, 3, 24)
         c.set(self.vla_level)        # the record id saved by setjmp (0: none)
+        self._lj_save_clear()
         c.get(self.vla_hs)
         c.set(self.vla_cur)
         c.i32c(0)
@@ -1462,6 +1496,14 @@ class FuncGen:
         c.op(END)
         c.get(self.vla_cur)
         c.set(self.vla_hs)
+        # restore the stack pointer saved at setjmp; newer stack VLAs were
+        # freed above, and without this the stack would leak on every longjmp
+        if self.lj_save is not None:
+            c.get(self.lj_save)
+            c.op(I32_WRAP_I64)
+            c.mem(I64_LOAD, 3, 32)
+            c.gset(G_SP)
+        self._lj_restore()
 
     def emit_setjmp(self, site):
         """setjmp(env): write (activation, site id, frame base) into the jmp_buf
@@ -1495,6 +1537,10 @@ class FuncGen:
             c.op(I32_WRAP_I64)
             c.get(self.vla_tmp)
             c.mem(I64_STORE, 3, 24)
+        c.get(self.arg_i(0))
+        c.op(I32_WRAP_I64)
+        c.gget(G_SP)
+        c.mem(I64_STORE, 3, 32)
         c.i64c(0)
         c.set(self.ilocal(site.dst))
 
