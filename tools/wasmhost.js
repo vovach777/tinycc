@@ -74,6 +74,9 @@ function main() {
   let memory = null;   // the module's own linear memory, once instantiated
   let sched = null;
   let currentProc = null;
+  let interactiveMode = false;
+  let hostSigintPending = false;
+  let idleWake = null;
 
   // scratch arena above the module's initial memory (its stack is below that)
   let scratchBase = meta.memory_pages * 65536;
@@ -496,6 +499,9 @@ function main() {
     return addrToName.get(Number(addr)) || null;
   }
   function syncNodeSignal(s) {
+    // SIGINT (2) is handled by the host's own listener so that Ctrl-C can
+    // interrupt the foreground wasm process, not just the node process.
+    if (s === 2) return;
     // OS signal listeners belong to the root process only; children are
     // delivered signals by the scheduler.
     if (sched && sched.root && currentProc && currentProc !== sched.root) return;
@@ -1762,10 +1768,51 @@ function main() {
       return p.moduleRec;
     return null;
   }
+  // A program compiled by tcc inside wasm is a pygen IR ELF in the working
+  // directory.  In node we can turn it into wasm on the fly with wasmmat.py
+  // when WASMGEN_WASMMAT names it (in the browser vos.js the materializer will
+  // be the JS/Pyodide one).  Files outside cwd (e.g. host /usr/bin/ls) are
+  // left to findExecModule: they are normally busybox applets.
+  const elfCache = new Map();
+  function materializeElfModule(resolvedPath) {
+    const mat = process.env.WASMGEN_WASMMAT;
+    if (!mat) return null;
+    try {
+      const st = fs.statSync(resolvedPath);
+      if (!st.isFile()) return null;
+      const cwd = path.resolve(currentProc && currentProc.cwd || process.cwd());
+      const abs = path.resolve(resolvedPath);
+      if (abs !== cwd && !abs.startsWith(cwd + path.sep)) return null;
+      const head = Buffer.alloc(4);
+      const fd = fs.openSync(abs, 'r');
+      let n = 0;
+      try { n = fs.readSync(fd, head, 0, 4, 0); } finally { fs.closeSync(fd); }
+      if (n < 4 || head.toString('latin1') !== '\x7fELF') return null;
+      const key = abs + ':' + st.mtimeMs + ':' + st.size;
+      if (elfCache.has(key)) return elfCache.get(key);
+      const out = path.join(os.tmpdir(),
+        'wasmgen-elf-' + process.pid + '-' + (elfCache.size + 1) + '.wasm');
+      const child = require('child_process');
+      const py = process.env.WASMGEN_PYTHON || 'python3';
+      const r = child.spawnSync(py, [mat, abs, '-o', out, '--copy-stack'],
+        { stdout: 'pipe', stderr: 'pipe', timeout: 180000 });
+      if (r.status !== 0) {
+        try { process.stderr.write(r.stderr || ''); } catch (e) {}
+        elfCache.set(key, null);
+        return null;
+      }
+      const rec = loadProgramModule(out);
+      elfCache.set(key, rec);
+      return rec;
+    } catch (e) {
+      return null;
+    }
+  }
   function startExec(p, file, argv, envMap) {
     const sp = searchPath(p, file, envMap);
     if (sp.error) { setErrno(sp.error); return -1; }
-    const mrec = findExecModule(p, sp.path);
+    const elfRec = materializeElfModule(sp.path);
+    const mrec = elfRec || findExecModule(p, sp.path);
     if (!mrec) { setErrno(8); return -1; }
     p.pending = {
       kind: 'exec', moduleRec: mrec, path: sp.path, envMap: new Map(envMap),
@@ -1773,6 +1820,43 @@ function main() {
     };
     p.suspend('execing');
     return 0;
+  }
+  // Send a signal to a wasm process from the host (Ctrl-C).  A handler gets a
+  // pending bit and runs when its runtime is loaded again; the default
+  // disposition terminates the process (the same rules as kill(2) above).
+  function signalProcessFromHost(sc, target, s) {
+    if (!target || target.status === 'exited') return;
+    const act = (target.rt && target.rt.sigActions)
+      ? (target.rt.sigActions.get(s) || { handler: 0n, mask: 0n, flags: 0 })
+      : { handler: 0n, mask: 0n, flags: 0 };
+    if (act.handler === 1n) return;
+    if (act.handler > 1n) {
+      target.rt.sigPending |= sigBit(s);
+      if (target.status === 'blocked' || target.status === 'ready') target.status = 'ready';
+      return;
+    }
+    if ([17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28].includes(s)) return;
+    sc.finish(target, 0, s);
+    // If the target was blocked in wait/read/poll, its parent or a relative
+    // may now be runnable; the scheduler's wakeAll does that on the next pass.
+  }
+  // Ctrl-C: signal the foreground job.  Without process groups in the wasm
+  // busybox shim, the foreground job is every live child of the root shell
+  // (all members of a pipeline); when there is no child, the root gets it.
+  function deliverHostSigint(sc) {
+    hostSigintPending = false;
+    if (!sc) { process.exit(130); return; }
+    const root = sc.root;
+    const targets = [];
+    for (const p of sc.procs.values()) {
+      if (p === root || p.status === 'exited') continue;
+      // only descendants of the root
+      let a = p, child = false;
+      while (a) { if (a.parent === root) { child = true; break; } a = a.parent; }
+      if (child) targets.push(p);
+    }
+    if (targets.length === 0 && root && root.status !== 'exited') targets.push(root);
+    for (const t of targets) signalProcessFromHost(sc, t, 2);
   }
   function doWaitProc(p, pid, statusPtr, opts) {
     // busybox's SIGCHLD/sigsuspend shim (vos port.c) calls
@@ -1999,6 +2083,40 @@ function main() {
 
   const host = {
     runProcess: (p) => runProcess(p),
+    // Called by the scheduler only when every process is blocked.  In an
+    // interactive run it waits in short real-time slices so node can deliver
+    // a terminal SIGINT; in batch runs it returns at once and virtual time
+    // (sleep/timers) advances as before.
+    onIdle: (sc) => {
+      if (hostSigintPending) {
+        deliverHostSigint(sc);
+        return Promise.resolve();
+      }
+      if (!interactiveMode) return null;
+      let next = null;
+      for (const p of sc.procs.values()) {
+        if (p.status !== 'blocked' || !p.pending) continue;
+        if (p.pending.wakeAt !== undefined && (next === null || p.pending.wakeAt < next))
+          next = p.pending.wakeAt;
+      }
+      if (next === null) return null;
+      const diff = next - sc.clockMs;
+      if (diff <= 0) return null;
+      return new Promise((resolve) => {
+        const t0 = Date.now();
+        const wake = () => {
+          clearTimeout(timer);
+          if (idleWake === wake) idleWake = null;
+          // Pace virtual time by real time while interactive, so sleep(n)
+          // really sleeps and Ctrl-C has time to arrive.
+          const elapsed = Date.now() - t0;
+          sc.clockMs += Math.min(elapsed, diff);
+          resolve();
+        };
+        const timer = setTimeout(wake, Math.min(diff, 20));
+        idleWake = wake;
+      });
+    },
     closeAllFds: (p) => {
       const rt = p.rt;
       if (!rt || !rt.fdTable) return;
@@ -2025,7 +2143,20 @@ function main() {
   const rootProc = new Process(sched, process.pid, process.ppid || 1, rootModule);
   sched.addRoot(rootProc);
   initRuntime(rootProc, rootModule, rootArgv, rootEnv, { cwd: process.cwd() });
-  process.exitCode = sched.run();
+  interactiveMode = !!(process.stdin.isTTY) || process.env.WASMGEN_INTERACTIVE === '1';
+  // Ctrl-C (SIGINT) at a terminal: node delivers it to this single process;
+  // the host turns it into SIGINT for the foreground wasm job when the
+  // scheduler yields between slices.  In a non-interactive run SIGINT keeps
+  // node's default action, so the process really dies with signal 2 (as a
+  // native program does, and as signals_check.py expects).
+  if (interactiveMode) {
+    process.on('SIGINT', () => {
+      hostSigintPending = true;
+      if (idleWake) idleWake();
+    });
+  }
+  sched.runAsync().then((code) => { process.exitCode = code; },
+    (e) => { console.error(e && e.stack || e); process.exit(1); });
 }
 
 main();

@@ -6,7 +6,7 @@ find -exec, a long pipeline with big data and 200 processes.
 
 Usage: busybox_sh_check.py --native build/busybox.native            --node tools/node --host tinycc/tools/wasmhost.js            --wasm /path/to/busybox.wasm
 """
-import argparse, os, shutil, subprocess, sys, tempfile
+import argparse, os, shutil, signal, subprocess, sys, tempfile, time
 
 
 def make_fixture(d, wasm):
@@ -109,6 +109,56 @@ MYSH_CASES = [
 ]
 
 
+# Ctrl-C: the terminal sends SIGINT to the foreground job, not to the shell
+# itself.  Without a tty we start the shell in its own process group and send
+# SIGINT to that group; native busybox puts the shell and its children there
+# too (no job control on a pipe), and wasmhost delivers it to the running
+# descendants.  The foreground sleep(5) must die quickly and the shell must
+# survive and keep reading commands.
+CTRL_C_CASES = [
+    ("ctrl-c: sleep", "sleep 5"),
+    ("ctrl-c: pipeline", "sleep 5 | cat"),
+    ("ctrl-c: nested sh", "sh -c 'sleep 5'"),
+]
+
+
+def run_ctrlc(native, node, host, wasm, name, cmd):
+    def one(argv, extra_env):
+        env = os.environ.copy()
+        env.pop("PWD", None)
+        env.update(extra_env)
+        p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, env=env, start_new_session=True)
+        try:
+            p.stdin.write((cmd + "\n").encode())
+            p.stdin.flush()
+            time.sleep(0.5)
+            t0 = time.time()
+            os.killpg(p.pid, signal.SIGINT)
+            time.sleep(0.3)
+            p.stdin.write(b"echo alive\nexit 7\n")
+            p.stdin.flush()
+            out, err = p.communicate(timeout=5)
+            elapsed = time.time() - t0
+            return p.returncode, out, err, elapsed, False
+        except subprocess.TimeoutExpired:
+            p.kill()
+            out, err = p.communicate()
+            return p.returncode, out, err, 5.0, True
+
+    rn, on, en, tn, timedn = one([native, "sh", "-i"], {})
+    rw, ow, ew, tw, timedw = one([node, host, wasm, "sh", "-i"],
+                                  {"WASMGEN_INTERACTIVE": "1"})
+    ok = (rn == rw and on == ow and on == b"alive\n" and
+          not timedn and not timedw and tn < 3.0 and tw < 3.0)
+    print(("PASS" if ok else "FAIL"), name,
+          f"native_rc={rn} wasm_rc={rw} native_t={tn:.2f}s wasm_t={tw:.2f}s")
+    if not ok:
+        print("  native out:", on[:300], "err:", en[:300])
+        print("  wasm   out:", ow[:300], "err:", ew[:300])
+    return ok
+
+
 def run_one(native, node, host, wasm, name, cmd, opts):
     env = os.environ.copy()
     env.pop("PWD", None)
@@ -179,9 +229,12 @@ def main():
     from concurrent.futures import ThreadPoolExecutor
     base = filtered(CASES)
     mysh = filtered(MYSH_CASES)
+    ctrlc = [(n, c) for n, c in CTRL_C_CASES
+              if not a.only or n in a.only]
     with ThreadPoolExecutor(max_workers=3) as ex:
         base_res = list(ex.map(lambda x: run_one(a.native, a.node, a.host, a.wasm, *x), base))
         mysh_res = list(ex.map(lambda x: run_one(a.native, a.node, a.host, a.wasm, *x), mysh))
+        ctrlc_res = list(ex.map(lambda x: run_ctrlc(a.native, a.node, a.host, a.wasm, *x), ctrlc))
     bad = 0
     for res in base_res:
         if not show(res):
@@ -192,10 +245,16 @@ def main():
         if show(res):
             myok += 1
     print(f"mysh: {myok}/{len(mysh)} match native")
+    print("--- Ctrl-C (SIGINT to the foreground process group) ---")
+    ctrlc_ok = sum(1 for ok in ctrlc_res if ok)
+    for ok in ctrlc_res:
+        if not ok:
+            bad += 1
+    print(f"ctrl-c: {ctrlc_ok}/{len(ctrlc_res)} interrupted the foreground job")
     total = len(base_res) + len(mysh_res)
     good = sum(1 for r in base_res + mysh_res if r[0])
     print(f"busybox sh: {good}/{total} match native (stdout and exit code)")
-    return 1 if good != total else 0
+    return 1 if good != total or ctrlc_ok != len(ctrlc_res) else 0
 
 
 if __name__ == "__main__":

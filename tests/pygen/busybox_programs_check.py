@@ -31,6 +31,8 @@ def main():
         env = os.environ.copy()
         env["PATH"] = bindir + ":" + env.get("PATH", "/usr/bin:/bin")
         env["WASMGEN_PROGDIR"] = a.progdir
+        # let wasmhost turn an ELF produced by tcc into wasm on exec
+        env["WASMGEN_WASMMAT"] = a.wasmmat
         env.pop("PWD", None)
 
         def sh(cmd, stdin=None, timeout=120):
@@ -54,6 +56,9 @@ def main():
         # sqlite3: expression from a pipe into an in-memory database
         r = sh("echo 'select 1+2, 6*7;' | sqlite3 :memory:")
         check("sqlite3 pipe: select 1+2, 6*7", r.returncode == 0 and r.stdout == b"3|42\n",
+              f"rc={r.returncode} out={r.stdout!r} err={r.stderr[-200:]!r}")
+        r = sh("echo 'select 1;' | sqlite3")
+        check("sqlite3 pipe: select 1;", r.returncode == 0 and r.stdout == b"1\n",
               f"rc={r.returncode} out={r.stdout!r} err={r.stderr[-200:]!r}")
 
         # sqlite3: create a database in one invocation, query it in the next
@@ -107,6 +112,16 @@ def main():
               and run is not None and run.returncode == 45,
               f"tcc={r.stdout!r} mat={None if mat is None else mat.returncode} "
               f"run={None if run is None else run.returncode}")
+
+        # tcc hello.c && ./a.out: the ELF is inside cwd, so wasmhost materializes
+        # it on exec (WASMGEN_WASMMAT) and runs it; the program has no libc
+        # calls because wasm tcc has no headers linked in.
+        with open(os.path.join(d, "m.c"), "w") as f:
+            f.write("int main(){return 42;}\n")
+        r = sh("tcc -nostdlib m.c -o a.out && ./a.out; echo rc=$?")
+        check("tcc via shell then ./a.out: exit 42",
+              r.returncode == 0 and r.stdout == b"rc=42\n",
+              f"rc={r.returncode} out={r.stdout!r} err={r.stderr[-200:]!r}")
     finally:
         shutil.rmtree(d, ignore_errors=True)
     print(f"busybox programs via PATH: {sum(results)}/{len(results)}")

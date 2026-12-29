@@ -188,13 +188,48 @@ class Scheduler {
         }
         break;
       }
-      this.current = proc;
-      proc.status = 'running';
-      this.host.runProcess(proc);
-      this.current = null;
-      if (proc.status === 'forking') this.host.completeFork(proc);
-      else if (proc.status === 'execing') this.host.completeExec(proc);
+      this.step(proc);
     }
+    return this.exitCode();
+  }
+  // Same loop, but when every process is blocked it can yield to the host's
+  // event loop (host.onIdle), which is how a terminal SIGINT reaches a
+  // foreground wasm process: the host is single-threaded and synchronous
+  // inside a wasm call, so a signal can only be handled between slices.
+  async runAsync() {
+    for (;;) {
+      this.wakeAll();
+      let proc = this.pickRunnable();
+      if (!proc) {
+        if (this.host.onIdle) {
+          const wait = this.host.onIdle(this);
+          if (wait) { await wait; continue; }
+        }
+        if (this.host.onIdle && this.host.hasPendingInterrupt && this.host.hasPendingInterrupt()) {
+          this.host.applyPendingInterrupt(this);
+          continue;
+        }
+        if (this.advanceClock()) continue;
+        let live = null;
+        for (const p of this.procs.values()) if (p.status !== 'exited') { live = p; break; }
+        if (live) {
+          throw new Error('wasm scheduler: deadlock: pid ' + live.pid + ' is blocked with no runnable process');
+        }
+        break;
+      }
+      this.step(proc);
+    }
+    return this.exitCode();
+  }
+  step(proc) {
+    this.current = proc;
+    proc.status = 'running';
+    this.host.runProcess(proc);
+    this.current = null;
+    if (proc.status === 'forking') this.host.completeFork(proc);
+    else if (proc.status === 'execing') this.host.completeExec(proc);
+  }
+  exitCode() {
     if (!this.root) return 0;
     if (this.root.exitSignal) return 128 + this.root.exitSignal;
     return this.root.exitCode & 0xff;
