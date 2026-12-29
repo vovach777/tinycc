@@ -24,6 +24,7 @@ function arg(name, def) {
 }
 
 const busyboxBytes = new Uint8Array(fs.readFileSync(arg('busybox')));
+const busyboxYieldBytes = new Uint8Array(fs.readFileSync(arg('busybox-yield', arg('busybox'))));
 const sqliteBytes = new Uint8Array(fs.readFileSync(arg('sqlite3')));
 const tccBytes = new Uint8Array(fs.readFileSync(arg('tcc')));
 const pytcc = arg('pytcc');
@@ -396,7 +397,7 @@ function makeHost(mem, programMap, io, extra) {
       name = path.basename(String(name || ''));
       if (name === 'sqlite3') return { name: 'sqlite3', moduleBytes: sqliteBytes };
       if (name === 'tcc') return { name: 'tcc', moduleBytes: tccBytes };
-      if (APPLETS.has(name)) return { name: 'busybox', moduleBytes: busyboxBytes };
+      if (APPLETS.has(name)) return { name: 'busybox', moduleBytes: extra.rootBytes || busyboxBytes };
       return null;
     },
     materializeElf() { return null; }
@@ -553,6 +554,31 @@ async function runProgram(mem, rootBytes, rootName, argv, env, stdin, extra) {
     `rc=${tSort.r.code} ticks=${tSort.ticks} maxGap=${tSort.maxGap}ms err=${JSON.stringify(tSort.r.stderr.toString())}`);
   console.log(`MEASURE vm host timer max gap: yes|cat=${tYes.maxGap}ms (ticks=${tYes.ticks}), ` +
     `seq|sort=${tSort.maxGap}ms (ticks=${tSort.ticks})`);
+
+  // --yield-loops: a pure wasm counting loop must return to the scheduler
+  // and to the host event loop, so another process (and a signal) can run.
+  if (process.argv.includes('--busybox-yield')) {
+    r = await runProgram(mem, busyboxYieldBytes, 'busybox.wasm',
+      ['busybox.wasm', 'sh', '-c',
+        '(while :; do :; done) & p=$!; sleep 0.5; kill $p; wait $p; echo rc=$?'], env);
+    check('--yield-loops: counting child does not starve the shell',
+      r.code === 0 && r.stdout.toString() === 'rc=143\n',
+      `rc=${r.code} out=${JSON.stringify(r.stdout.toString())} err=${JSON.stringify(r.stderr.toString())}`);
+    r = await runProgram(mem, busyboxYieldBytes, 'busybox.wasm',
+      ['busybox.wasm', 'sh', '-c',
+        '(while :; do :; done) & p=$!; sleep 0.2; timeout 0.3 sleep 5; echo rc=$?; kill $p; wait $p'], env);
+    check('--yield-loops: sleep/timeout runs beside a counting child',
+      r.code === 143 && r.stdout.toString() === 'rc=143\n',
+      `rc=${r.code} out=${JSON.stringify(r.stdout.toString())} err=${JSON.stringify(r.stderr.toString())}`);
+    r = await runProgram(mem, busyboxYieldBytes, 'busybox.wasm',
+      ['busybox.wasm', 'sh', '-c',
+        '(while :; do :; done) & a=$!; (while :; do :; done) & b=$!; ' +
+        'i=0; while [ $i -lt 3 ]; do echo tick; i=$((i+1)); sleep 0.2; done; ' +
+        'kill $a $b; wait $a $b 2>/dev/null'], env);
+    check('--yield-loops: two counters and a ticking third process',
+      r.code === 143 && r.stdout.toString() === 'tick\ntick\ntick\n',
+      `rc=${r.code} out=${JSON.stringify(r.stdout.toString())} err=${JSON.stringify(r.stderr.toString())}`);
+  }
 
   // tcc -c inside the in-memory filesystem, compared with native py-tcc
   const hello = 'int f(int a, int b){return a*b+3;}\n';

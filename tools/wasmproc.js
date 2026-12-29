@@ -95,6 +95,7 @@ class Scheduler {
     this.nextPid = 100000;
     this.clockMs = 0;
     this.sliceMs = 10;   // yield to the host event loop at least this often
+    this.lastPid = 0;    // round-robin cursor for pickRunnable()
   }
   allocatePid() {
     let p = this.nextPid++;

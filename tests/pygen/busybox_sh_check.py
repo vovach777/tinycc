@@ -122,8 +122,27 @@ CTRL_C_CASES = [
     ("ctrl-c: nested sh", "sh -c 'sleep 5'"),
 ]
 
+# Scheduler scenarios: a pure counting loop in a child process must not
+# starve the shell or other children.  They need busybox.wasm built with
+# --yield-loops (tools/build_wasm.sh busybox-yield).
+YIELD_CASES = [
+    ("yield: count and kill",
+     r"(while :; do :; done) & p=$!; sleep 0.3; kill $p; wait $p; echo rc=$?"),
+    ("yield: count and timeout",
+     r"(while :; do :; done) & p=$!; sleep 0.2; timeout 0.3 sleep 5; echo rc=$?; kill $p; wait $p"),
+    ("yield: two counters and ticker",
+     r"(while :; do :; done) & a=$!; (while :; do :; done) & b=$!; "
+     r"i=0; while [ $i -lt 3 ]; do echo tick; i=$((i+1)); sleep 0.2; done; "
+     r"kill $a $b; wait $a $b 2>/dev/null"),
+]
 
-def run_ctrlc(native, node, host, wasm, name, cmd):
+CTRL_C_YIELD_CASES = [
+    ("ctrl-c: counting loop", "while :; do :; done"),
+]
+
+
+def run_ctrlc(native, node, host, wasm, name, cmd, wasm_override=None):
+    wasm = wasm_override or wasm
     def one(argv, extra_env):
         env = os.environ.copy()
         env.pop("PWD", None)
@@ -252,7 +271,8 @@ def run_ctrlc_argv(native, node, host, wasm, name, cmd, expected):
     return ok
 
 
-def run_one(native, node, host, wasm, name, cmd, opts):
+def run_one(native, node, host, wasm, name, cmd, opts, wasm_override=None):
+    wasm = wasm_override or wasm
     env = os.environ.copy()
     env.pop("PWD", None)
     env.update(opts.get("env", {}))
@@ -302,12 +322,15 @@ def main():
     ap.add_argument("--node", required=True)
     ap.add_argument("--host", required=True)
     ap.add_argument("--wasm", required=True)
+    ap.add_argument("--wasm-yield", default=None,
+                    help="busybox.wasm built with --yield-loops")
     ap.add_argument("--only", nargs="*", default=None)
     a = ap.parse_args()
     a.native = os.path.abspath(a.native)
     a.node = os.path.abspath(a.node)
     a.host = os.path.abspath(a.host)
     a.wasm = os.path.abspath(a.wasm)
+    a.wasm_yield = os.path.abspath(a.wasm_yield) if a.wasm_yield else None
 
     def filtered(items):
         out = []
@@ -324,10 +347,17 @@ def main():
     mysh = filtered(MYSH_CASES)
     ctrlc = [(n, c) for n, c in CTRL_C_CASES
               if not a.only or n in a.only]
+    yield_cases = filtered(YIELD_CASES) if a.wasm_yield else []
+    ctrlc_yield = [(n, c) for n, c in CTRL_C_YIELD_CASES
+                    if a.wasm_yield and (not a.only or n in a.only)]
     with ThreadPoolExecutor(max_workers=3) as ex:
         base_res = list(ex.map(lambda x: run_one(a.native, a.node, a.host, a.wasm, *x), base))
         mysh_res = list(ex.map(lambda x: run_one(a.native, a.node, a.host, a.wasm, *x), mysh))
         ctrlc_res = list(ex.map(lambda x: run_ctrlc(a.native, a.node, a.host, a.wasm, *x), ctrlc))
+        yield_res = list(ex.map(lambda x: run_one(a.native, a.node, a.host, a.wasm, *x,
+                                                   wasm_override=a.wasm_yield), yield_cases))
+        ctrlc_yield_res = list(ex.map(lambda x: run_ctrlc(a.native, a.node, a.host, a.wasm, *x,
+                                                           wasm_override=a.wasm_yield), ctrlc_yield))
         ctrlc_bg_ok = run_ctrlc_bg(a.native, a.node, a.host, a.wasm,
                                     "ctrl-c: background job survives")
     ctrlc_argv = [(n, c, e) for n, c, e in CTRL_C_ARGV_CASES
@@ -354,11 +384,29 @@ def main():
         bad += 1
     if not all(ctrlc_argv_res):
         bad += sum(1 for x in ctrlc_argv_res if not x)
+    if a.wasm_yield:
+        print("--- scheduler (--yield-loops) ---")
+        yield_ok = 0
+        for res in yield_res:
+            if show(res):
+                yield_ok += 1
+            else:
+                bad += 1
+        print(f"yield scheduler: {yield_ok}/{len(yield_res)} match native")
+        ctrlc_yield_ok = sum(1 for ok in ctrlc_yield_res if ok)
+        print(f"ctrl-c counting loop: {ctrlc_yield_ok}/{len(ctrlc_yield_res)} interrupted")
+        if not all(ctrlc_yield_res):
+            bad += sum(1 for x in ctrlc_yield_res if not x)
+    else:
+        yield_ok = len(yield_res)
+        ctrlc_yield_ok = len(ctrlc_yield_res)
     total = len(base_res) + len(mysh_res)
     good = sum(1 for r in base_res + mysh_res if r[0])
     print(f"busybox sh: {good}/{total} match native (stdout and exit code)")
     return 1 if (good != total or ctrlc_ok != len(ctrlc_res) or
-                  not ctrlc_bg_ok or not all(ctrlc_argv_res)) else 0
+                  not ctrlc_bg_ok or not all(ctrlc_argv_res) or
+                  yield_ok != len(yield_res) or
+                  ctrlc_yield_ok != len(ctrlc_yield_res)) else 0
 
 
 if __name__ == "__main__":

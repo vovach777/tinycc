@@ -377,7 +377,7 @@ fi
 
 # real programs from vos/programs, built without the network by tools/build_wasm.sh:
 # busybox applets and shell scenarios against busybox.native, ffmpeg against build/ffmpeg.py
-if sh "$top/tools/build_wasm.sh" "$t/wbuild" busybox ffmpeg sqlite3 tinycc > "$t/wbuild.log" 2>&1; then
+if sh "$top/tools/build_wasm.sh" "$t/wbuild" busybox busybox-yield ffmpeg sqlite3 tinycc > "$t/wbuild.log" 2>&1; then
     if $PY "$here/busybox_wasm_check.py" --native "$t/wbuild/busybox.native" \
             --node "$NODE" --host "$WASMHOST" --wasm "$t/wbuild/busybox.wasm" > "$t/bb.txt" 2>&1; then
         ok "busybox applets vs native"
@@ -385,8 +385,9 @@ if sh "$top/tools/build_wasm.sh" "$t/wbuild" busybox ffmpeg sqlite3 tinycc > "$t
         cat "$t/bb.txt"; no "busybox applets vs native"
     fi
     if $PY "$here/busybox_sh_check.py" --native "$t/wbuild/busybox.native" \
-            --node "$NODE" --host "$WASMHOST" --wasm "$t/wbuild/busybox.wasm" > "$t/bsh.txt" 2>&1; then
-        ok "busybox sh: pipes, fork, wait, trap, 200 processes vs native"
+            --node "$NODE" --host "$WASMHOST" --wasm "$t/wbuild/busybox.wasm" \
+            --wasm-yield "$t/wbuild/busybox_yield.wasm" > "$t/bsh.txt" 2>&1; then
+        ok "busybox sh: pipes, fork, wait, trap, 200 processes, scheduler yielding vs native"
     else
         cat "$t/bsh.txt"; no "busybox sh"
     fi
@@ -420,6 +421,7 @@ if sh "$top/tools/build_wasm.sh" "$t/wbuild" busybox ffmpeg sqlite3 tinycc > "$t
         cat "$t/bp.txt"; no "busybox programs by PATH"
     fi
     if $NODE "$here/wasmcore_vm_check.js" --busybox "$t/wbuild/busybox.wasm" \
+            --busybox-yield "$t/wbuild/busybox_yield.wasm" \
             --sqlite3 "$t/wbuild/sqlite3.wasm" --tcc "$t/wbuild/tcc.wasm" \
             --pytcc "$PYTCC" > "$t/vm.txt" 2>&1; then
         grep '^MEASURE' "$t/vm.txt" || true

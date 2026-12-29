@@ -3,7 +3,11 @@
 # vos/programs, without the network and without the Python materializer for the
 # programs themselves (wasmmat.py only turns the ELF into wasm).
 #
-#   sh tools/build_wasm.sh OUT [busybox] [ffmpeg] [sqlite3] [tinycc]
+#   sh tools/build_wasm.sh OUT [busybox] [busybox-yield] [ffmpeg] [sqlite3] [tinycc]
+#
+# busybox-yield is busybox.wasm materialized with --copy-stack --yield-loops
+# (100000 back edges by default, WASM_YIELD_LOOPS overrides it) so a pure
+# wasm counting loop returns to the scheduler and to the host event loop.
 #
 # OUT receives busybox.wasm, ffmpeg.wasm, ... (and busybox.native for
 # comparison).  Source tarballs are taken from build/src (override BUILD_SRC).
@@ -96,6 +100,13 @@ build_busybox() {
     PYTHONHASHSEED=0 $PY "$top/tools/wasmmat.py" "$B/busybox.elf" -o "$OUT/busybox.wasm" --copy-stack
 }
 
+build_busybox_yield() {
+    say "busybox-yield"
+    [ -f "$OUT/busybox-build/busybox.elf" ] || build_busybox
+    PYTHONHASHSEED=0 $PY "$top/tools/wasmmat.py" "$OUT/busybox-build/busybox.elf" \
+        -o "$OUT/busybox_yield.wasm" --copy-stack --yield-loops "${WASM_YIELD_LOOPS:-100000}"
+}
+
 build_ffmpeg() {
     say "ffmpeg"
     need "$BUILD_SRC/ffmpeg-4.4.5.tar.xz"
@@ -152,5 +163,5 @@ build_tinycc() {
 }
 
 for p in "$@"; do
-    "build_$p"
+    "build_$(echo "$p" | tr '-' '_')"
 done
