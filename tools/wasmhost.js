@@ -109,6 +109,7 @@ function main() {
 
   let errnoAddr = 0;
   let lastErrno = 0;
+  let ctimePtr = 0;
   const fdFlags = new Map();
   const mmapMaps = new Map();
   const dirState = new Map();
@@ -125,35 +126,64 @@ function main() {
     return -1;
   }
 
-  const fds = new Map();   // fd -> { pos } for descriptors opened here
+  const fds = new Map();   // node fd -> { nodeFd, pos, refs } for opened descriptors
+  const fdAlias = new Map();   // logical fd -> shared state (dup/dup2)
+
+  function stateOf(fd) {
+    if (fdAlias.has(fd)) return fdAlias.get(fd);
+    if (fds.has(fd)) return fds.get(fd);
+    return null;
+  }
+
+  function resolveFd(fd) {
+    const st = stateOf(fd);
+    return st ? st.nodeFd : fd;
+  }
 
   function fdPosition(fd) {
-    return fds.has(fd) ? fds.get(fd).pos : null;
+    const st = stateOf(fd);
+    return st ? st.pos : null;
+  }
+
+  function newFdState(nodeFd, pos, refs) {
+    return { nodeFd, pos, refs };
+  }
+
+  function dropFdRef(st) {
+    if (!st || st.refs === undefined) return;
+    st.refs--;
+    if (st.refs <= 0 && st.nodeFd > 2) {
+      try { fs.closeSync(st.nodeFd); } catch (e) {}
+    }
   }
 
   function jsOpen(p, flags, mode) {
     try {
       const fd = fs.openSync(p, flags, mode || 0o666);
       // seekable descriptors keep their position here, so lseek() works
-      fds.set(fd, { pos: 0 });
+      fds.set(fd, newFdState(fd, 0, 1));
       return fd;
     } catch (e) { return setErrno(e); }
   }
   function jsRead(fd, buf, off, len) {
-    const pos = fdPosition(fd);
+    const st = stateOf(fd);
+    const nf = st ? st.nodeFd : fd;
+    const pos = st ? st.pos : null;
     try {
-      if (pos === null) return fs.readSync(fd, buf, off, len, null);
-      const n = fs.readSync(fd, buf, off, len, pos);
-      if (n > 0) fds.get(fd).pos = pos + n;
+      if (pos === null) return fs.readSync(nf, buf, off, len, null);
+      const n = fs.readSync(nf, buf, off, len, pos);
+      if (n > 0 && st) st.pos = pos + n;
       return n;
     } catch (e) { return setErrno(e); }
   }
   function jsWrite(fd, buf, off, len) {
-    const pos = fdPosition(fd);
+    const st = stateOf(fd);
+    const nf = st ? st.nodeFd : fd;
+    const pos = st ? st.pos : null;
     try {
-      if (pos === null) return fs.writeSync(fd, buf, off, len, null);
-      const n = fs.writeSync(fd, buf, off, len, pos);
-      if (n > 0) fds.get(fd).pos = pos + n;
+      if (pos === null) return fs.writeSync(nf, buf, off, len, null);
+      const n = fs.writeSync(nf, buf, off, len, pos);
+      if (n > 0 && st) st.pos = pos + n;
       return n;
     } catch (e) { return setErrno(e); }
   }
@@ -502,6 +532,23 @@ function main() {
         case 'p': out += tm.hour < 12 ? 'AM' : 'PM'; break;
         case 'u': out += String(tm.wday === 0 ? 7 : tm.wday); break;
         case 'w': out += String(tm.wday); break;
+        case 'C': out += pad(Math.floor((tm.year + 1900) / 100), 2); break;
+        case 'F': out += pad(tm.year + 1900, 4) + '-' + pad(tm.mon + 1, 2) + '-' + pad(tm.mday, 2); break;
+        case 'T':
+        case 'X': out += pad(tm.hour, 2) + ':' + pad(tm.min, 2) + ':' + pad(tm.sec, 2); break;
+        case 'R': out += pad(tm.hour, 2) + ':' + pad(tm.min, 2); break;
+        case 'k': out += pad(tm.hour, 2, ' '); break;
+        case 'l': out += pad(((tm.hour % 12) || 12), 2, ' '); break;
+        case 'P': out += tm.hour < 12 ? 'am' : 'pm'; break;
+        case 'z': {
+          const off = tm.gmtoff || 0;
+          const s = off < 0 ? '-' : '+';
+          const a = Math.abs(off);
+          out += s + pad(Math.floor(a / 3600), 2) + pad(Math.floor((a % 3600) / 60), 2);
+          break;
+        }
+        case 'Z': out += (tm.gmtoff || 0) === 0 ? 'UTC' : 'GMT' + (tm.gmtoff < 0 ? '-' : '+') + pad(Math.floor(Math.abs(tm.gmtoff) / 3600), 2); break;
+        case 's': out += String(Math.floor(Date.UTC(tm.year + 1900, tm.mon, tm.mday, tm.hour, tm.min, tm.sec) / 1000) - (tm.gmtoff || 0)); break;
         default: out += '%' + c; break;
       }
     }
@@ -521,7 +568,19 @@ function main() {
       case 'close': return (fd) => {
         const f = Number(fd);
         if (popenFds.has(f)) { popenFds.delete(f); return 0; }
-        try { fs.closeSync(f); fds.delete(f); return 0; }
+        if (fdAlias.has(f)) {
+          const st = fdAlias.get(f);
+          fdAlias.delete(f);
+          dropFdRef(st);
+          return 0;
+        }
+        if (fds.has(f)) {
+          const st = fds.get(f);
+          fds.delete(f);
+          dropFdRef(st);
+          return 0;
+        }
+        try { fs.closeSync(f); return 0; }
         catch (e) { return setErrno(e); }
       };
       case 'read': return (fd, buf, n) => {
@@ -558,13 +617,14 @@ function main() {
         return BigInt(r);
       };
       case 'lseek': return (fd, off, whence) => {
-        const f = Number(fd);
-        let info = fds.get(f);
+        const logical = Number(fd);
+        const f = resolveFd(logical);
+        let info = stateOf(logical);
         try {
           if (!info) {
-            let st;
-            try { st = fs.fstatSync(f); } catch (e) {}
-            if (st) { info = { pos: 0 }; fds.set(f, info); } else return -1n;
+            try { fs.fstatSync(f); } catch (e) { return -1n; }
+            info = newFdState(f, 0, 1);
+            fdAlias.set(logical, info);
           }
           let base;
           if (Number(whence) === 0) base = 0;
@@ -580,7 +640,7 @@ function main() {
         const len = Number(n);
         const b = Buffer.alloc(len);
         try {
-          const r = fs.readSync(Number(fd), b, 0, len, Number(off));
+          const r = fs.readSync(resolveFd(Number(fd)), b, 0, len, Number(off));
           if (r > 0) writeBytes(buf, b.subarray(0, r));
           return BigInt(r);
         } catch (e) { setErrno(e); return -1n; }
@@ -588,11 +648,11 @@ function main() {
       case 'pwrite': return (fd, buf, n, off) => {
         const len = Number(n);
         const b = Buffer.from(new Uint8Array(memory.buffer, Number(buf), len));
-        try { return BigInt(fs.writeSync(Number(fd), b, 0, len, Number(off))); }
+        try { return BigInt(fs.writeSync(resolveFd(Number(fd)), b, 0, len, Number(off))); }
         catch (e) { setErrno(e); return -1n; }
       };
-      case 'fstat': return (fd, buf) => {
-        try { putStat(buf, fs.fstatSync(Number(fd))); return 0; }
+      case 'fstat': case 'fstat64': return (fd, buf) => {
+        try { putStat(buf, fs.fstatSync(resolveFd(Number(fd)))); return 0; }
         catch (e) { return setErrno(e); }
       };
       case 'stat': return (p, buf) => statAt('stat', readCStrBuf(p), buf);
@@ -678,6 +738,34 @@ function main() {
           `${pad(tm.hour, 2)}:${pad(tm.min, 2)}:${pad(tm.sec, 2)} ${pad(tm.year + 1900, 4)}\n`;
         return BigInt(putCStr(s));
       };
+      case 'ctime': return (tp) => {
+        const sec = Number(new DataView(memory.buffer).getBigInt64(Number(tp), true));
+        const d = new Date(sec * 1000);
+        const s = `${DAY_S[d.getDay()]} ${MON_S[d.getMonth()]} ${pad(d.getDate(), 2, ' ')} ` +
+          `${pad(d.getHours(), 2)}:${pad(d.getMinutes(), 2)}:${pad(d.getSeconds(), 2)} ${pad(d.getFullYear(), 4)}\n`;
+        if (!ctimePtr) ctimePtr = alloc(Buffer.byteLength(s) + 1);
+        writeBytes(ctimePtr, Buffer.from(s + '\0', 'utf8'));
+        return BigInt(ctimePtr);
+      };
+      case 'dup': return (fd) => {
+        const o = Number(fd);
+        let n = 1000;
+        while (stateOf(n)) n++;
+        const st = stateOf(o) || newFdState(o, null, 0);
+        st.refs++;
+        fdAlias.set(n, st);
+        return n;
+      };
+      case 'dup2': return (oldfd, newfd) => {
+        const o = Number(oldfd), n = Number(newfd);
+        if (o === n) return n;
+        const st = stateOf(o) || newFdState(o, null, 0);
+        if (fdAlias.has(n)) dropFdRef(fdAlias.get(n));
+        else if (fds.has(n)) dropFdRef(fds.get(n));
+        st.refs++;
+        fdAlias.set(n, st);
+        return n;
+      };
       case 'strftime': return (s, max, fmt, tp) => {
         const str = formatTm(readCStr(fmt), readTm(Number(tp)));
         const lim = Number(max);
@@ -688,6 +776,22 @@ function main() {
       case 'difftime': return (a, b) => Number(a) - Number(b);
       case 'ldexpl': case 'ldexp': return (x, e) => Number(x) * Math.pow(2, Number(e));
       case 'ldexpf': return (x, e) => Math.fround(Number(x) * Math.pow(2, Number(e)));
+      case 'frexpl': case 'frexp': return (x, ep) => {
+        x = Number(x);
+        let e = 0;
+        if (x !== 0 && Number.isFinite(x)) {
+          const b = new DataView(new ArrayBuffer(8));
+          b.setFloat64(0, Math.abs(x), false);
+          const bits = b.getBigUint64(0, false);
+          const be = Number((bits >> 52n) & 0x7ffn);
+          e = (be === 0 ? -1022 : be - 1022);
+          const m = x / Math.pow(2, e);
+          if (Math.abs(m) >= 1) { e += 1; }
+        }
+        writeI32(Number(ep), e);
+        return x === 0 || !Number.isFinite(x) ? x : x / Math.pow(2, e);
+      };
+      case 'frexpf': return (x, ep) => Math.fround(callbacks({ cfunc: 'frexp' })(Number(x), ep));
       case 'time': return (tp) => {
         const t = Math.floor(Date.now() / 1000);
         if (Number(tp)) writeI64(tp, t);
@@ -849,6 +953,16 @@ function main() {
           msg = `pygen: runtime diagnostic ${k} at ${where}`;
         process.stderr.write(msg + '\n');
         throw new ExitError(1);
+      };
+      case '__fidx_call': return (addr, ...args) => {
+        const name = (meta.cabi || {})[hex(addr)];
+        if (!name) {
+          const unk = callbacks({ cfunc: '__fidx_unknown' });
+          return unk(addr);
+        }
+        const fn = callbacks({ cfunc: name, name });
+        if (!fn) throw new Error(`wasm host: import ${name} is not supported in node`);
+        return fn(...args);
       };
       case '__fidx_unknown': return (addr) => {
         const name = (meta.cabi || {})[hex(addr)] || ('0x' + BigInt.asUintN(64, addr).toString(16));
@@ -1038,7 +1152,7 @@ function main() {
       case 'creat': return (p, mode) => {
         try {
           const fd = fs.openSync(readCStrBuf(p), fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_TRUNC, Number(mode) || 0o666);
-          fds.set(fd, { pos: 0 });
+          fds.set(fd, newFdState(fd, 0, 1));
           return fd;
         } catch (e) { return setErrno(e); }
       };
@@ -1090,7 +1204,7 @@ function main() {
           for (let i = 0; i < 6; i++) name += alphabet[rb[i] % alphabet.length];
           try {
             const fd = fs.openSync(name, fs.constants.O_RDWR | fs.constants.O_CREAT | fs.constants.O_EXCL, 0o600);
-            fds.set(fd, { pos: 0 });
+            fds.set(fd, newFdState(fd, 0, 1));
             writeBytes(tmpl, Buffer.from(name + '\0', 'utf8'));
             return fd;
           } catch (e) {
@@ -1151,7 +1265,13 @@ function main() {
     const vec = alloc(ptrs.length * 8);
     const dv = new DataView(memory.buffer);
     for (let i = 0; i < ptrs.length; i++) dv.setBigUint64(vec + i * 8, BigInt(ptrs[i]), true);
-    args = [BigInt(all.length), BigInt(vec), 0n].slice(0, einfo.params.length);
+    const envs = Object.keys(process.env).map((k) => k + '=' + process.env[k]);
+    const eptrs = envs.map((s) => putBytes(Buffer.from(s + '\0', 'utf8')));
+    eptrs.push(0);
+    const evec = alloc(eptrs.length * 8);
+    const edv = new DataView(memory.buffer);
+    for (let i = 0; i < eptrs.length; i++) edv.setBigUint64(evec + i * 8, BigInt(eptrs[i]), true);
+    args = [BigInt(all.length), BigInt(vec), BigInt(evec)].slice(0, einfo.params.length);
   }
 
   let code = 0;

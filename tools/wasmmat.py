@@ -2256,6 +2256,7 @@ class WasmGen:
         self.sj_enter_idx = None
         self.sj_leave_idx = None
         self.fidx_unknown_idx = None
+        self.fidx_call_idx = {}
         self.resume_infos = []
         self.find_setjmp()
 
@@ -2420,6 +2421,22 @@ class WasmGen:
                           ["i64"], "i64", [I64], [I64], tidx)
             imports.append(imp)
             self.fidx_unknown_idx = imp.idx
+        if self.has_indirect:
+            # generic host-import call through a function pointer: one import
+            # per indirect-call signature, dispatching by the address in
+            # .pycabi at the host (tools/wasmhost.js, tools/wasmpy.py)
+            for sig in self.indirect_signatures():
+                sparams, sresults = sig
+                tidx = self.intern_type([I64] + list(sparams), list(sresults))
+                n = len(self.fidx_call_idx)
+                nm = "__fidx_call" if n == 0 else f"__fidx_call${n}"
+                imp = Import(len(imports), nm, "__fidx_call",
+                              ["i64"] + ["f64" if t == F64 else "u64" for t in sparams],
+                              "void" if not sresults else
+                              ("f64" if sresults == (F64,) else "i64"),
+                              [I64] + list(sparams), list(sresults), tidx)
+                imports.append(imp)
+                self.fidx_call_idx[sig] = imp.idx
         if self.needs_vla or self.has_alloca:
             # runtime diagnostics of wasmmat (VLA/alloca limits and UB):
             # arguments are (kind, a, b, where index into meta["where"])
@@ -2500,6 +2517,12 @@ class WasmGen:
                     c.gset(G_SP)
                     c.op(RETURN)
             c.op(END)
+        if sig in self.fidx_call_idx:
+            for k in range(len(params) + 1):
+                c.get(k)
+            c.op(CALL)
+            c.u(self.fidx_call_idx[sig])
+            c.op(RETURN)
         if self.fidx_unknown_idx is not None:
             c.get(0)
             c.op(CALL)
