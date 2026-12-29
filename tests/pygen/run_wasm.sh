@@ -422,6 +422,7 @@ if sh "$top/tools/build_wasm.sh" "$t/wbuild" busybox ffmpeg sqlite3 tinycc > "$t
     if $NODE "$here/wasmcore_vm_check.js" --busybox "$t/wbuild/busybox.wasm" \
             --sqlite3 "$t/wbuild/sqlite3.wasm" --tcc "$t/wbuild/tcc.wasm" \
             --pytcc "$PYTCC" > "$t/vm.txt" 2>&1; then
+        grep '^MEASURE' "$t/vm.txt" || true
         ok "wasm core in vm (no node globals, in-memory fs)"
     else
         cat "$t/vm.txt"; no "wasm core in vm"
@@ -576,6 +577,29 @@ if $CC -w "$here/link/main.c" "$here/link/add.c" "$here/link/mul.c" -o "$t/lk_re
     if [ $lk = 1 ]; then ok "link: objects, library, partial link"; else no "link"; fi
 else
     no "link (gcc reference)"
+fi
+
+# --yield-loops: loop back edges count down a global budget and ask the
+# scheduler for a slice; the output must stay as gcc's
+cat > "$t/yl.c" <<'C'
+#include <stdio.h>
+int main(void) {
+    unsigned long h = 0;
+    for (int i = 0; i < 200000; i++)
+        for (int j = 0; j < 3; j++)
+            h = h * 33 + (unsigned long)(i ^ j);
+    printf("%lu\n", h);
+    return 0;
+}
+C
+if $CC -w -O0 "$t/yl.c" -o "$t/yl_ref" && "$t/yl_ref" > "$t/yl_ref.txt" &&
+   $LCC "$t/yl.c" "$t/wasm_libc.o" "$t/libpy.a" -o "$t/yl.elf" &&
+   $WASMMAT "$t/yl.elf" -o "$t/yl.wasm" --copy-stack --yield-loops 1000 &&
+   run_wasm "$t/yl.wasm" > "$t/yl.txt" &&
+   cmp -s "$t/yl_ref.txt" "$t/yl.txt"; then
+    ok "--yield-loops: loop budget yields, output as gcc"
+else
+    no "--yield-loops"
 fi
 
 # tcc in wasm compiling hello.c, tcc.c and foldub.c byte by byte as its native twin

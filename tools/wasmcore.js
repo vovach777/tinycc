@@ -230,6 +230,21 @@ function create(host, options) {
   function hcall(proc, name, ...args) {
     const pend = proc && proc.pending;
     if (pend && pend.kind === 'host' && pend.op === name) {
+      if (!pend.settled && pend.interrupted) {
+        // A caught signal woke the process while this host call was in flight:
+        // cancel the wait and make the syscall return EINTR.
+        if (pend.cancel) { try { pend.cancel(); } catch (e) {} }
+        proc.pending = null;
+        const err = new Error('host call interrupted by signal');
+        err.code = 'EINTR';
+        throw err;
+      }
+      if (!pend.settled) {
+        // A signal woke the process while this host call (a Promise) is
+        // still in flight.  The handler has run; keep waiting for the host.
+        proc.suspend('blocked');
+        throw HOST_SUSPEND;
+      }
       proc.pending = null;
       if (pend.error) throw pend.error;
       return pend.result;
@@ -239,7 +254,9 @@ function create(host, options) {
     const r = fn.apply(H, args);
     if (r && typeof r.then === 'function') {
       if (!proc) throw new Error('wasm host: async host call without a program: ' + name);
-      const np = { kind: 'host', op: name, settled: false, result: undefined, error: undefined };
+      const np = { kind: 'host', op: name, settled: false, result: undefined, error: undefined,
+        interrupted: false,
+        cancel: (typeof r.cancel === 'function') ? () => r.cancel() : null };
       np.canRun = () => np.settled;
       np.promise = Promise.resolve(r).then(
         (v) => { np.result = v; np.settled = true; },
@@ -483,12 +500,37 @@ function create(host, options) {
     const st = fileFd(fd);
     if (!st) { setErrno(9); return -1; }
     const pos = st.pos;
+    // A host read may return a Promise: the process is suspended and this
+    // syscall is replayed later.  Keep the buffer that receives the bytes in
+    // the pending host call, so a replay into a freshly allocated buffer still
+    // gets them.
+    const pend = currentProc && currentProc.pending;
+    const rb = (pend && pend.kind === 'host' && pend.op === 'read' && pend.readBuf)
+      ? pend.readBuf : Bytes.alloc(off + len);
+    // Only a module with the copyable stack can be suspended inside a call
+    // and resumed there.  Without it the host must answer synchronously
+    // (batch stdin from a file/pipe); a Promise would restart the entry point
+    // and duplicate the program's side effects.
+    const mayWait = !!(currentProc && currentProc.rt && currentProc.rt.meta &&
+      currentProc.rt.meta.copy_stack);
     try {
-      if (pos === null) return hcall(currentProc, 'read', st.nodeFd, buf, off, len, undefined);
-      const n = hcall(currentProc, 'read', st.nodeFd, buf, off, len, pos);
-      if (n > 0) st.pos = pos + n;
+      const n = pos === null
+        ? hcall(currentProc, 'read', st.nodeFd, rb, off, len, undefined, mayWait)
+        : hcall(currentProc, 'read', st.nodeFd, rb, off, len, pos, mayWait);
+      if (n > 0) {
+        if (buf !== rb) buf.set(rb.subarray(off, off + n), off);
+        if (pos !== null) st.pos = pos + n;
+      }
       return n;
-    } catch (e) { if (e === HOST_SUSPEND) throw e; return setErrno(e); }
+    } catch (e) {
+      if (e === HOST_SUSPEND) {
+        if (currentProc && currentProc.pending &&
+            currentProc.pending.kind === 'host' && currentProc.pending.op === 'read')
+          currentProc.pending.readBuf = rb;
+        throw e;
+      }
+      return setErrno(e);
+    }
   }
   function jsWrite(fd, buf, off, len) {
     const st = fileFd(fd);
@@ -705,6 +747,11 @@ function create(host, options) {
   let nodeSigHandlers = new Map();       // sig -> listener, while the OS needs one
   let sigMask = 0n;
   let sigPending = 0n;
+  // Depth of synchronous signal-handler invocations in the current process.
+  // A handler that re-raises its signal (the SIG_ERR test in tests2) must not
+  // recurse without bound; the same limit as the C stack it replaces.
+  let signalDeliveryDepth = 0;
+  const MAX_SIGNAL_DELIVERY_DEPTH = 16;
   const sigBit = (s) => 1n << BigInt(s - 1);
   const getSigAction = (s) => sigActions.get(s) || { handler: 0n, mask: 0n, flags: 0 };
   let addrToName = null;
@@ -721,6 +768,10 @@ function create(host, options) {
     // SIGINT (2) is handled by the host's own listener so that Ctrl-C can
     // interrupt the foreground wasm process, not just the node process.
     if (s === 2) return;
+    // SIGCHLD from wasm children is delivered by the scheduler (see
+    // childExited); an OS SIGCHLD is only a side effect of a host helper
+    // process (e.g. the node materializer) and must not reach wasm.
+    if (s === 17) return;
     // OS signal listeners belong to the root process only; children are
     // delivered signals by the scheduler.
     if (sched && sched.root && currentProc && currentProc !== sched.root) return;
@@ -755,6 +806,7 @@ function create(host, options) {
     const act = getSigAction(s);
     if (act.handler === 0n) { defaultSignal(s); return; }
     if (act.handler === 1n) return;
+    if (signalDeliveryDepth >= MAX_SIGNAL_DELIVERY_DEPTH) return;
     const saved = sigMask;
     let next = saved | act.mask;
     if (!(act.flags & SA_NODEFER)) next |= sigBit(s);
@@ -763,6 +815,7 @@ function create(host, options) {
       syncNodeSignal(s);
     }
     sigMask = next;
+    signalDeliveryDepth++;
     try {
       const name = handlerName(act.handler);
       if (!name || !exp || typeof exp[name] !== 'function')
@@ -770,6 +823,7 @@ function create(host, options) {
           BigInt.asUintN(64, act.handler).toString(16));
       exp[name](BigInt(s));
     } finally {
+      signalDeliveryDepth--;
       sigMask = saved;
     }
     drainPending();
@@ -1432,6 +1486,8 @@ function create(host, options) {
         const ta = target.rt ? (target.rt.sigActions.get(s) || { handler: 0n, mask: 0n, flags: 0 }) : { handler: 0n, mask: 0n, flags: 0 };
         if (ta.handler === 1n) return 0;
         if (ta.handler > 1n) {
+          if (target.pending && target.pending.kind === 'host' && !target.pending.settled)
+            target.pending.interrupted = true;
           target.rt.sigPending |= sigBit(s);
           if (target.status === 'blocked') target.status = 'ready';
           return 0;
@@ -1458,6 +1514,10 @@ function create(host, options) {
         const msg = `${readCStr(file)}:${Number(line)}: assertion '${readCStr(expr)}' failed\n`;
         writeStderr(msg);
         throw new ExitError(134);
+      };
+      case '__wasmgen_yield': return () => {
+        proc.suspend('quantum');
+        return undefined;
       };
       case '__wasmgen_die': return (kind, x, y, wid) => {
         const wh = meta.where || [];
@@ -1958,7 +2018,7 @@ function create(host, options) {
     p.rt = {
       meta, memory, exp, scratchBase, scratchOff, errnoAddr, lastErrno, ctimePtr,
       fdFlags, mmapMaps, dirState, fdTable, popenFds, nextPopenFd,
-      sigActions, nodeSigHandlers, sigMask, sigPending, sjLive, sjLast,
+      sigActions, nodeSigHandlers, sigMask, sigPending, signalDeliveryDepth, sjLive, sjLast,
       atexitFns, strerrorCache, envPtrs, procUmask, cwd, env, addrToName
     };
   }
@@ -1971,6 +2031,7 @@ function create(host, options) {
     fdTable = rt.fdTable; popenFds = rt.popenFds; nextPopenFd = rt.nextPopenFd;
     sigActions = rt.sigActions; nodeSigHandlers = rt.nodeSigHandlers;
     sigMask = rt.sigMask; sigPending = rt.sigPending;
+    signalDeliveryDepth = rt.signalDeliveryDepth || 0;
     sjLive = rt.sjLive; sjLast = rt.sjLast; atexitFns = rt.atexitFns;
     strerrorCache = rt.strerrorCache; envPtrs = rt.envPtrs;
     procUmask = rt.procUmask; cwd = rt.cwd; env = rt.env;
@@ -2031,6 +2092,7 @@ function create(host, options) {
     nodeSigHandlers = new Map();
     sigMask = 0n;
     sigPending = 0n;
+    signalDeliveryDepth = 0;
     sjLive = new Set();
     sjLast = 0;
     atexitFns = [];
@@ -2168,6 +2230,8 @@ function create(host, options) {
       : { handler: 0n, mask: 0n, flags: 0 };
     if (act.handler === 1n) return;
     if (act.handler > 1n) {
+      if (target.pending && target.pending.kind === 'host' && !target.pending.settled)
+        target.pending.interrupted = true;
       target.rt.sigPending |= sigBit(s);
       if (target.status === 'blocked' || target.status === 'ready') target.status = 'ready';
       return;
@@ -2419,7 +2483,9 @@ function create(host, options) {
       if (meta.atexit && exp[meta.atexit]) exp[meta.atexit]();
       const code = r === undefined ? 0 : Number(BigInt.asIntN(64, BigInt(r))) & 0xff;
       sched.finish(p, code, 0);
-    } catch (e) { if (e === HOST_SUSPEND) throw e;
+    } catch (e) {
+      // An async host call (a Promise) suspends the process: the scheduler
+      // waits for the promise in onIdle, then replays this host call.
       if (e === HOST_SUSPEND) return;
       if (e instanceof ExitError) sched.finish(p, e.code, 0);
       else if (e instanceof TerminateError) sched.finish(p, 0, e.signal);
@@ -2435,6 +2501,12 @@ function create(host, options) {
 
   const schedHost = {
     runProcess: (p) => runProcess(p),
+    hasPendingInterrupt: () => hostSigintPending,
+    applyPendingInterrupt: (sc) => { if (hostSigintPending) deliverHostSigint(sc); },
+    // Periodic yield of the scheduler to the host event loop (setImmediate or
+    // MessageChannel in the host; the core never uses setTimeout).
+    yieldToHost: (typeof H.yield === 'function')
+      ? () => Promise.resolve(H.yield()) : undefined,
     // Called by the scheduler only when every process is blocked.  In real
     // time (the default) it waits for the nearest timer through the host's
     // sleep (setTimeout in node, so other events, Ctrl-C and promises run);
@@ -2482,6 +2554,10 @@ function create(host, options) {
       });
     },
     closeAllFds: (p) => {
+      if (p.pending && p.pending.kind === 'host' && !p.pending.settled) {
+        if (p.pending.cancel) { try { p.pending.cancel(); } catch (e) {} }
+        p.pending = null;
+      }
       const rt = p.rt;
       if (!rt || !rt.fdTable) return;
       for (const [fd, obj] of [...rt.fdTable]) {

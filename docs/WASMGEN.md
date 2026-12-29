@@ -229,7 +229,10 @@ python3 tools/pycabi.py -o libpy.a
 - `malloc/calloc/realloc/free/aligned_alloc/memalign/posix_memalign` — в статическом массиве
   64 МиБ внутри линейной памяти;
 - `strtoul/strtol/strtoull/strtoll` (переполнение и `ERANGE` как в glibc, границы
-  `LONG_MIN`/`LONG_MAX`/`ULLONG_MAX`), `atoi/atol/atoll`, `qsort`, `bsearch`;
+  `LONG_MIN`/`LONG_MAX`/`ULLONG_MAX`), `atoi/atol/atoll`, `qsort`, `bsearch`; `qsort` —
+  introsort: Hoare-разбиение с опорным средним элементом, insertion sort на хвостах до 16
+  элементов и heapsort при глубине рекурсии больше `2 * floor(log2 n)`, поэтому худший случай
+  остаётся `O(n log n)` на убывающих, равных и пилообразных данных;
 - `printf/vprintf/fprintf/vfprintf/sprintf/vsprintf/snprintf/vsnprintf/dprintf/puts/putchar/
   putc/fputc/fputs/getchar/getc/fgetc/fgets/ungetc/fopen/fdopen/fclose/fflush/fread/fwrite/
   fseek/ftell/rewind/feof/ferror/clearerr/setvbuf/setbuf/setlinebuf` — буферизация 4 KiB,
@@ -645,6 +648,47 @@ IR-вызовов: в модуле появляются глобалы `__cs_top
 `wasmmat.py` флаг по-прежнему выключен по умолчанию; `tools/build_wasm.sh` включает его для
 `busybox.wasm`, потому что оболочка busybox держится на `fork`.
 
+### 2.13. Замер: `--yield-loops N` (остановить счётный цикл)
+
+Флаг `--yield-loops N` (требует `--copy-stack`; по умолчанию `0`, выключен) вставляет в
+конец каждого блока с обратным переходом (на блок с номером не больше текущего) вычитание
+из глобала `__loop_budget`. Когда он доходит до нуля, бюджет восстанавливается в `N`, в
+`pc` кадра пишется заголовок цикла, кадр сохраняется в теневом стеке и вызывается импорт
+`__wasmgen_yield`; хозяин (`tools/wasmcore.js`) делает `proc.suspend('quantum')`,
+планировщик отдаёт управление циклу событий (`setImmediate` в node) и возобновляет процесс
+с заголовка цикла. При включённом флаге копируемый стек (`cs_active`) включается во всех
+функциях, потому что теперь и функция без исходных вызовов может приостановиться на
+обратном переходе. Это не прерывание произвольного счёта: развёрнутый цикл без обратных
+переходов и одна итерация длиннее бюджета останавливаются только в следующей точке вызова
+хозяина. Цена и выигрыш — только возможность прервать/Ctrl-C и отдать управление между
+итерациями; семантика и вывод не меняются.
+
+Замер на тех же входах этого круга (медиана трёх прогонов; вывод всех вариантов совпал
+побайтово: объект tcc 2 150 233 байта, sqlite stdout `30000|450015000` и
+`row-12345-abcdefgh`, вывод sort и md5sum одинаков):
+
+| что | `--copy-stack` | `--copy-stack --yield-loops 10000` | замедление | размер модуля, байт |
+|---|---|---|---|---|
+| tcc.c → tcc.o (x86-64, флаги `tests/pygen/selfhost_wasm.sh`) | 0,942 / 0,981 / 0,908 с | 1,041 / 1,091 / 1,047 с | медиана 0,942 → 1,047 с, +11% | 2 452 656 → 2 785 041 (+13,6%) |
+| sqlite3: 30000 строк, индекс, два запроса | 0,698 / 0,709 / 0,783 с | 0,906 / 0,879 / 0,924 с | медиана 0,709 → 0,906 с, +28% | 9 999 288 → 11 425 949 (+14,3%) |
+| busybox `sort -rn` (100000 строк) | 0,945 / 0,813 / 0,851 с | 0,936 / 1,024 / 1,012 с | медиана 0,851 → 1,012 с, +19% | 6 596 190 → 7 626 587 (+15,6%) |
+| busybox `md5sum` (файл на 100000 строк) | 0,088 / 0,089 / 0,086 с | 0,092 / 0,093 / 0,091 с | медиана 0,088 → 0,092 с, +5% | то же |
+
+Вывод: по умолчанию флаг не включается — он даёт управляемость счётных циклов ценой
+5–28% времени и 14–16% размера модуля. Включать ли его в vos.js, решается по этим числам.
+
+В vm-гейте отдельно измерен самый долгий перерыв между тиками таймера хозяина
+(`setInterval(..., 5)`, без `SharedArrayBuffer` и node-глобалов): на
+`yes | cat | head -c 2000000 > /dev/null` — **50 мс** (34 тика),
+на `seq 200000 | sort -rn > /dev/null` — **974 мс** (42 тика). Во втором случае
+основное время занимает чистый счёт сравнений в wasm без вызовов хозяина, поэтому
+таймер не тикает, пока планировщик не получит управление; с `--yield-loops` циклы
+сортировки сами возвращают слайс (см. таблицу выше).
+
+Проверка прерывания `awk 'BEGIN{while(1)i++}'` под SIGINT в busybox с
+`WASMGEN_INTERACTIVE=1`: без флага процесс висит дольше 2 с и снимается только `kill`; с
+`--yield-loops 10000` завершается кодом 130.
+
 ## 3. Расхождения с PYGEN.md / pymat (и причины)
 
 1. **Выравнивание**. В wasm `memarg` align — подсказка, невыровненные `load/store` всегда
@@ -704,16 +748,17 @@ program, goto, setjmp, fuzz и UB, selfhost и tests2 — в node через `to
 `wasm_libc.o`.
 
 Последний прогон (wasm-гейты на node 22):
-**`wasm gates passed: 56`**, 0 FAIL, скрипт выходит с кодом 0. Прошли все гейты, в том числе:
+**`wasm gates passed: 57`**, 0 FAIL, скрипт выходит с кодом 0. Прошли все гейты, в том числе:
 - 9 чистых гейтов в wasmtime через `tools/wasmpy.py`: `return42`, `arith1`, `alu2`, `ctl`,
   `fuzz`, `mem`, `call`, `align`, `flt`;
 - `qsort (200000: descending, equal, sawtooth, random)`, `getcwd/free and malloc fuzz
   (hf.c, hf8.c, 200000 ops)`, `malloc debug: bad free reported at once`,
   `million getenv/strerror/strsignal: no scratch growth`;
+- `--yield-loops: loop budget yields, output as gcc`;
 - `busybox applets vs native`, `busybox sh: pipes, fork, wait, trap, 200 processes vs
   native`, `ffmpeg ppm->bmp vs build/ffmpeg.py`,
   `busybox sh: sqlite3, tcc, ffmpeg by PATH`,
-  `wasm core in vm (no node globals, in-memory fs)` (22/22 проверок, включая терминал),
+  `wasm core in vm (no node globals, in-memory fs)` (24/24 проверок, включая терминал),
   `procs (fork/exec/pipe/dup2/waitpid)`;
 - `fuzz, whole program`, `goto 0..3`, `setjmp (exit 3)`,
   `setjmp_ub: 3 compile errors, 3 traps`;
@@ -801,7 +846,7 @@ sh -c` (`trap 'echo caught' INT; sleep 5; echo after` печатает `caught` 
 `wasmcore_vm_check.js` — 11 строк терминальных проверок (приглашение, эхо, backspace,
 история, Tab, Ctrl-C на приглашении, Ctrl-C во время `cat`, Ctrl-D, `stty size`, `stty -a`,
 `less`, `vi :wq`, Ctrl-C для `sh -c` без trap и с trap, сохранность фонового задания), всего
-22/22 проверок vm-гейта.
+24/24 проверок vm-гейта и замером перерывов таймера хозяина.
 
 В `busybox_sh_check.py` сценарий `sh -i from pipe` запускается с `PS1=""`, а в Ctrl-C
 сравнивается вывод команд (`alive`, `started/alive/done`, `caught/after`), а не приглашение:

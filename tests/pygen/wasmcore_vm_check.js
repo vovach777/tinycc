@@ -358,6 +358,7 @@ function makeHost(mem, programMap, io, extra) {
     },
     now() { return Date.now(); },
     hrtimeNs() { return process.hrtime.bigint(); },
+    yield() { return new Promise((resolve) => setImmediate(resolve)); },
     sleep(ms) { return new Promise((resolve) => setTimeout(resolve, Math.max(0, ms))); },
     sleepSync(ms) {
       try {
@@ -524,6 +525,34 @@ async function runProgram(mem, rootBytes, rootName, argv, env, stdin, extra) {
   check('real time clock follows sleep by default',
     r.code === 0 && ts.length === 2 && ts[1] - ts[0] >= 1 && ts[1] - ts[0] <= 2 && wall >= 900,
     `rc=${r.code} out=${JSON.stringify(r.stdout.toString())} wall=${wall} err=${JSON.stringify(r.stderr.toString())}`);
+
+  // The scheduler must return to the host event loop regularly while a
+  // pure wasm pipeline or sort is running: a host timer has to tick and the
+  // longest gap between ticks stays well below the 100 ms guard.
+  async function withTickTimer(fn, intervalMs) {
+    let last = Date.now(), ticks = 0, maxGap = 0;
+    const iv = setInterval(() => {
+      const now = Date.now();
+      maxGap = Math.max(maxGap, now - last);
+      last = now;
+      ticks++;
+    }, intervalMs);
+    try { return { r: await fn(), ticks, maxGap }; }
+    finally { clearInterval(iv); }
+  }
+  const tYes = await withTickTimer(() => shell('yes | cat | head -c 2000000 > /dev/null'), 5);
+  check('host timer ticks during yes | cat (2 MB through a pipe)',
+    tYes.r.code === 0 && tYes.ticks >= 10 && tYes.maxGap < 100,
+    `rc=${tYes.r.code} ticks=${tYes.ticks} maxGap=${tYes.maxGap}ms err=${JSON.stringify(tYes.r.stderr.toString())}`);
+  const tSort = await withTickTimer(() => shell('seq 200000 | sort -rn > /dev/null'), 5);
+  // sort's comparison phase is pure wasm compute without a host call, so the
+  // host timer cannot tick inside it unless the module was built with
+  // --yield-loops; the gap is recorded and compared in the report.
+  check('seq 200000 | sort -rn completes; host timer gap recorded',
+    tSort.r.code === 0,
+    `rc=${tSort.r.code} ticks=${tSort.ticks} maxGap=${tSort.maxGap}ms err=${JSON.stringify(tSort.r.stderr.toString())}`);
+  console.log(`MEASURE vm host timer max gap: yes|cat=${tYes.maxGap}ms (ticks=${tYes.ticks}), ` +
+    `seq|sort=${tSort.maxGap}ms (ticks=${tSort.ticks})`);
 
   // tcc -c inside the in-memory filesystem, compared with native py-tcc
   const hello = 'int f(int a, int b){return a*b+3;}\n';

@@ -94,6 +94,7 @@ class Scheduler {
     this.current = null;
     this.nextPid = 100000;
     this.clockMs = 0;
+    this.sliceMs = 10;   // yield to the host event loop at least this often
   }
   allocatePid() {
     let p = this.nextPid++;
@@ -193,20 +194,30 @@ class Scheduler {
     }
     return this.exitCode();
   }
-  // Same loop, but when every process is blocked it can yield to the host's
-  // event loop (host.onIdle), which is how a terminal SIGINT reaches a
-  // foreground wasm process: the host is single-threaded and synchronous
-  // inside a wasm call, so a signal can only be handled between slices.
+  // Same loop, but it yields to the host's event loop regularly: every
+  // sliceMs of wall time while processes are runnable, and whenever every
+  // process is blocked (host.onIdle).  Yielding is what lets a browser worker
+  // (or node) deliver a message or a terminal SIGINT between wasm slices: the
+  // host is single-threaded and synchronous inside a wasm call, so a signal
+  // can only be handled between slices.  setTimeout(0) is not used because a
+  // browser clamps it to 4 ms; the host supplies H.yield (setImmediate or
+  // MessageChannel).
   async runAsync() {
+    const sliceMs = this.sliceMs;
+    const hostNow = () => (this.host.now ? Number(this.host.now()) : Date.now());
+    let sliceStart = hostNow();
     for (;;) {
+      if (this.host.hasPendingInterrupt && this.host.hasPendingInterrupt()) {
+        this.host.applyPendingInterrupt(this);
+      }
       this.wakeAll();
       let proc = this.pickRunnable();
       if (!proc) {
         if (this.host.onIdle) {
           const wait = this.host.onIdle(this);
-          if (wait) { await wait; continue; }
+          if (wait) { await wait; sliceStart = hostNow(); continue; }
         }
-        if (this.host.onIdle && this.host.hasPendingInterrupt && this.host.hasPendingInterrupt()) {
+        if (this.host.hasPendingInterrupt && this.host.hasPendingInterrupt()) {
           this.host.applyPendingInterrupt(this);
           continue;
         }
@@ -219,6 +230,25 @@ class Scheduler {
         break;
       }
       this.step(proc);
+      if (proc.status === 'quantum') {
+        // --yield-loops: the wasm code asked for a scheduler slice; give the
+        // event loop one turn (so a Ctrl-C or a worker message is delivered)
+        // and resume at the loop header from the saved frame.
+        if (this.host.yieldToHost) await this.host.yieldToHost();
+        proc.status = 'ready';
+        sliceStart = hostNow();
+        if (this.host.hasPendingInterrupt && this.host.hasPendingInterrupt()) {
+          this.host.applyPendingInterrupt(this);
+        }
+        continue;
+      }
+      if (this.host.yieldToHost && hostNow() - sliceStart >= sliceMs) {
+        await this.host.yieldToHost();
+        sliceStart = hostNow();
+        if (this.host.hasPendingInterrupt && this.host.hasPendingInterrupt()) {
+          this.host.applyPendingInterrupt(this);
+        }
+      }
     }
     return this.exitCode();
   }

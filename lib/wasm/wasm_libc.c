@@ -627,72 +627,126 @@ __attribute__((weak)) long long atoll(const char *s) { return strtoll(s, 0, 10);
 
 /* atof: fast path for plain decimal integers (busybox sort calls this for
    every comparison); anything else is handed to strtod so that decimal
-   rounding stays the same as before. */
+   rounding stays the same as before.  Up to 15 digits always fit in a
+   64-bit unsigned integer, so the digit loop has no overflow check. */
 extern double strtod(const char *s, char **endp);
 __attribute__((weak)) double atof(const char *s)
 {
     const char *p = s;
-    int neg = 0, digits = 0, overflow = 0;
+    int neg = 0, digits = 0;
     unsigned long long v = 0;
     while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' || *p == '\f' || *p == '\v') p++;
     if (*p == '+' || *p == '-') { neg = (*p == '-'); p++; }
-    while (*p >= '0' && *p <= '9') {
-        digits++;
-        if (v > (0xffffffffffffffffULL - (unsigned)(*p - '0')) / 10ULL) { overflow = 1; break; }
-        v = v * 10ULL + (unsigned)(*p - '0');
+    while (digits < 15) {
+        unsigned int d = (unsigned int)(unsigned char)*p - '0';
+        if (d > 9) break;
+        v = v * 10ULL + d;
         p++;
+        digits++;
     }
     if (!digits) return 0.0;
-    if (*p != '\0' || overflow) return strtod(s, 0);
+    /* More than 15 digits or non-space trailing text: strtod.  Trailing
+       whitespace (e.g. a line ending) still means a plain integer. */
+    if (*p != '\0') {
+        const char *q = p;
+        while (*q == ' ' || *q == '\t' || *q == '\n' || *q == '\r' || *q == '\f' || *q == '\v') q++;
+        if (*q != '\0') return strtod(s, 0);
+    }
     return neg ? -(double)v : (double)v;
 }
 
-/* qsort: heapsort, O(n log n) in the worst case (descending, equal and
-   sawtooth data included); the old insertion sort was quadratic on descending */
-__attribute__((weak)) void qsort(void *base, size_t n, size_t sz, int (*cmp)(const void *, const void *))
+/* qsort: introsort with Hoare partitioning, the pivot is the middle element
+   (median-of-three with swap-on-sorted data used to fall into the classic
+   killer pattern after the first partition: each next pivot peeled off one
+   element, 2.5M comparisons on 50k descending vs 0.7M here), insertion sort
+   for small runs, heapsort when recursion gets too deep so the worst case
+   stays O(n log n). */
+static void qs_swap(unsigned char *a, unsigned char *b, size_t sz)
 {
-    unsigned char *a = (unsigned char *)base;
-    unsigned char *tmp;
-    size_t i, j, child, start;
-    if (n < 2 || sz == 0) return;
-    tmp = (unsigned char *)malloc(sz);
-    if (!tmp) return;
-    /* build a max-heap */
-    start = n / 2;
+    unsigned char t;
+    while (sz--) { t = *a; *a++ = *b; *b++ = t; }
+}
+
+static void qs_siftdown(unsigned char *a, size_t root, size_t n, size_t sz,
+                         int (*cmp)(const void *, const void *))
+{
+    for (;;) {
+        size_t child = 2 * root + 1;
+        if (child >= n) break;
+        if (child + 1 < n && cmp(a + child * sz, a + (child + 1) * sz) < 0)
+            child++;
+        if (cmp(a + root * sz, a + child * sz) >= 0) break;
+        qs_swap(a + root * sz, a + child * sz, sz);
+        root = child;
+    }
+}
+
+static void qs_heap(unsigned char *a, size_t n, size_t sz,
+                     int (*cmp)(const void *, const void *))
+{
+    size_t start = n / 2;
     while (start > 0) {
         start--;
-        i = start;
-        for (;;) {
-            child = 2 * i + 1;
-            if (child >= n) break;
-            if (child + 1 < n && cmp(a + child * sz, a + (child + 1) * sz) < 0)
-                child++;
-            if (cmp(a + i * sz, a + child * sz) >= 0) break;
-            memcpy(tmp, a + i * sz, sz);
-            memcpy(a + i * sz, a + child * sz, sz);
-            memcpy(a + child * sz, tmp, sz);
-            i = child;
+        qs_siftdown(a, start, n, sz, cmp);
+    }
+    for (size_t j = n; j-- > 1; ) {
+        qs_swap(a, a + j * sz, sz);
+        qs_siftdown(a, 0, j, sz, cmp);
+    }
+}
+
+static void qs_insertion(unsigned char *a, size_t n, size_t sz,
+                          int (*cmp)(const void *, const void *))
+{
+    for (size_t i = 1; i < n; i++) {
+        size_t j = i;
+        while (j > 0 && cmp(a + (j - 1) * sz, a + j * sz) > 0) {
+            qs_swap(a + (j - 1) * sz, a + j * sz, sz);
+            j--;
         }
     }
-    /* repeatedly move the maximum to the end */
-    for (j = n; j-- > 1; ) {
-        memcpy(tmp, a + j * sz, sz);
-        memcpy(a + j * sz, a, sz);
-        memcpy(a, tmp, sz);
-        i = 0;
+}
+
+static void qs_intro(unsigned char *a, size_t n, size_t sz,
+                      int (*cmp)(const void *, const void *),
+                      int depth, unsigned char *pivot)
+{
+    while (n > 16) {
+        if (depth <= 0) { qs_heap(a, n, sz, cmp); return; }
+        depth--;
+        memcpy(pivot, a + (n / 2) * sz, sz);
+        size_t i = 0, j = n;
         for (;;) {
-            child = 2 * i + 1;
-            if (child >= j) break;
-            if (child + 1 < j && cmp(a + child * sz, a + (child + 1) * sz) < 0)
-                child++;
-            if (cmp(a + i * sz, a + child * sz) >= 0) break;
-            memcpy(tmp, a + i * sz, sz);
-            memcpy(a + i * sz, a + child * sz, sz);
-            memcpy(a + child * sz, tmp, sz);
-            i = child;
+            while (i < n && cmp(a + i * sz, pivot) < 0) i++;
+            while (j > 0 && cmp(a + (j - 1) * sz, pivot) > 0) j--;
+            if (i >= j) break;
+            qs_swap(a + i * sz, a + (j - 1) * sz, sz);
+            i++; j--;
+        }
+        if (i == 0 || i == n) break;
+        /* Recurse into the smaller side, loop on the larger one. */
+        if (i < n - i) {
+            qs_intro(a, i, sz, cmp, depth, pivot);
+            a += i * sz;
+            n -= i;
+        } else {
+            qs_intro(a + i * sz, n - i, sz, cmp, depth, pivot);
+            n = i;
         }
     }
-    free(tmp);
+    if (n > 1) qs_insertion(a, n, sz, cmp);
+}
+
+__attribute__((weak)) void qsort(void *base, size_t n, size_t sz, int (*cmp)(const void *, const void *))
+{
+    if (n < 2 || sz == 0) return;
+    unsigned char *pivot = (unsigned char *)malloc(sz);
+    if (!pivot) { qs_heap((unsigned char *)base, n, sz, cmp); return; }
+    size_t t = n;
+    int depth = 0;
+    while (t > 1) { t >>= 1; depth++; }
+    qs_intro((unsigned char *)base, n, sz, cmp, 2 * depth, pivot);
+    free(pivot);
 }
 
 __attribute__((weak)) void *bsearch(const void *key, const void *base, size_t n, size_t sz,
@@ -1118,6 +1172,25 @@ static int fmt_double(Out *o, double x, char spec, int flags, int width, int pre
     if (spec == 'f' || spec == 'F') {
         int p = hasprec ? prec : 6;
         if (p > 3000) p = 3000;
+        /* Fast path for exact integers printed with %.0f (busybox seq and
+           many others): avoid the big-decimal conversion of double_digits. */
+        if (p == 0 && ax < 9007199254740992.0) {
+            unsigned long long iv = (unsigned long long)ax;
+            if ((double)iv == ax) {
+                char tmp[24];
+                int n = 0;
+                if (iv == 0) tmp[n++] = '0';
+                else {
+                    while (iv) { tmp[n++] = (char)('0' + (iv % 10ULL)); iv /= 10ULL; }
+                    for (int a = 0, b = n - 1; a < b; a++, b--) {
+                        char t = tmp[a]; tmp[a] = tmp[b]; tmp[b] = t;
+                    }
+                }
+                if (flags & 8) tmp[n++] = '.';
+                emit_field(o, neg, "", 0, tmp, n, flags, width);
+                return 0;
+            }
+        }
         L = double_digits(ax, D, &scale);
         blen = format_fixed_body(D, L, scale, p, (flags & 8) ? 1 : 0, body);
     } else if (spec == 'e' || spec == 'E') {
@@ -1485,14 +1558,33 @@ __attribute__((weak)) size_t fwrite(const void *ptr, size_t sz, size_t n, void *
 
 __attribute__((weak)) int fgetc(void *f)
 {
-    unsigned char c; int fd; WFile *wf = get_file((int)(long)f, &fd);
+    int fd; WFile *wf = get_file((int)(long)f, &fd);
     if (fd < 0) return -1;
-    if (wf && wf->ungot >= 0) { int r = wf->ungot; wf->ungot = -1; return r; }
-    if (fread(&c, 1, 1, f) != 1) return -1;
-    return c;
+    if (wf) {
+        if (wf->ungot >= 0) { int r = wf->ungot; wf->ungot = -1; return r; }
+        if (wf->rpos < wf->rlen) return wf->rbuf[wf->rpos++];
+    }
+    {
+        unsigned char c;
+        if (fread(&c, 1, 1, f) != 1) return -1;
+        return c;
+    }
 }
 
-__attribute__((weak)) int getc(void *f) { return fgetc(f); }
+__attribute__((weak)) int getc(void *f)
+{
+    int fd; WFile *wf = get_file((int)(long)f, &fd);
+    if (fd < 0) return -1;
+    if (wf) {
+        if (wf->ungot >= 0) { int r = wf->ungot; wf->ungot = -1; return r; }
+        if (wf->rpos < wf->rlen) return wf->rbuf[wf->rpos++];
+    }
+    {
+        unsigned char c;
+        if (fread(&c, 1, 1, f) != 1) return -1;
+        return c;
+    }
+}
 __attribute__((weak)) int getchar(void) { return fgetc((void *)1); }
 
 __attribute__((weak)) int ungetc(int c, void *f)

@@ -204,7 +204,9 @@ class Terminal {
     if (this.lflag & ECHO) {
       if (this.lflag & ECHOCTL) this._echoByte(orig);
       else this.outputBytes(Uint8Array.from([orig]));
-      if (sig === 2 || sig === 3) this.outputBytes(Uint8Array.from([10]));
+      // No newline here: the terminal echo is just "^C", and the program
+      // (the shell) prints the newline when it handles the signal.  Adding
+      // one here doubled the blank line after Ctrl-C at the prompt.
     }
     // INTR/QUIT flush the current input line.
     this._line.length = 0;

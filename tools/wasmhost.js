@@ -167,12 +167,73 @@ function main() {
     };
   }
 
+  // Console input (fd 0 when it is not a terminal): bytes are collected by a
+  // stream listener, and a read with nothing buffered returns a Promise.  The
+  // wasm core suspends the process on a Promise (just like reading an empty
+  // wasm pipe), lets other processes run and the event loop deliver input,
+  // and never hands the program EAGAIN from a nonblocking node stdin.
+  let stdinState = null;
+  function stdinInit() {
+    if (stdinState) return stdinState;
+    const q = { chunks: [], head: 0, eof: false, waiters: [] };
+    const notify = () => {
+      const ws = q.waiters;
+      q.waiters = [];
+      for (const w of ws) w();
+    };
+    process.stdin.on('data', (chunk) => {
+      if (chunk && chunk.length) q.chunks.push(Buffer.from(chunk));
+      notify();
+    });
+    process.stdin.on('end', () => { q.eof = true; notify(); });
+    process.stdin.on('error', () => { q.eof = true; notify(); });
+    process.stdin.resume();
+    stdinState = q;
+    return q;
+  }
+  function stdinTake(q, buf, off, len) {
+    let total = 0;
+    while (total < len && q.head < q.chunks.length) {
+      const c = q.chunks[q.head];
+      const n = Math.min(len - total, c.length);
+      buf.set(c.subarray(0, n), off + total);
+      total += n;
+      if (n === c.length) q.head++;
+      else q.chunks[q.head] = c.subarray(n);
+    }
+    if (q.head >= q.chunks.length) { q.chunks = []; q.head = 0; }
+    return total;
+  }
+  function stdinRead(buf, off, len) {
+    const q = stdinInit();
+    if (q.head < q.chunks.length) return stdinTake(q, buf, off, len);
+    if (q.eof) return 0;
+    let waiter = null;
+    const promise = new Promise((resolve) => {
+      waiter = () => {
+        const at = q.waiters.indexOf(waiter);
+        if (at >= 0) q.waiters.splice(at, 1);
+        if (q.head < q.chunks.length) resolve(stdinTake(q, buf, off, len));
+        else if (q.eof) resolve(0);
+        else q.waiters.push(waiter);
+      };
+      q.waiters.push(waiter);
+    });
+    promise.cancel = () => {
+      const at = q.waiters.indexOf(waiter);
+      if (at >= 0) q.waiters.splice(at, 1);
+    };
+    return promise;
+  }
+
   const host = {
     // files and descriptors
     open: (p, flags, mode) => withZeroUmask(() => fs.openSync(p, flags, mode)),
     close: (fd) => { fs.closeSync(fd); return 0; },
-    read: (fd, buf, off, len, pos) => {
+    read: (fd, buf, off, len, pos, mayWait) => {
       const p = (pos === undefined || pos === null) ? null : pos;
+      if (fd === 0 && p === null && mayWait && !tty.isatty(0))
+        return stdinRead(buf, off, len);
       return fs.readSync(fd, buf, off, len, p);
     },
     write: (fd, buf, off, len, pos) => {
@@ -225,6 +286,9 @@ function main() {
     // time
     now: () => Date.now(),
     hrtimeNs: () => process.hrtime.bigint(),
+    // Hand the event loop a turn between scheduler slices (browser host:
+    // MessageChannel; setTimeout(0) is clamped to 4 ms there).
+    yield: () => new Promise((resolve) => setImmediate(resolve)),
     sleep: (ms) => new Promise((resolve) => setTimeout(resolve, Math.max(0, ms))),
     sleepSync: (ms) => {
       try {
@@ -297,8 +361,20 @@ function main() {
   };
   const core = globalThis.WasmGenCore.create(host, options);
   let ttyStarted = false;
+  let savedTtyState = null;
   if (tty.isatty(0)) {
+    // node/libuv's raw mode leaves the kernel's ONLCR output flag in place on
+    // some platforms, which turns the discipline's CRLF into CRCRLF.  Save
+    // the terminal state and disable ONLCR explicitly; restore on exit.
+    try {
+      savedTtyState = child_process.execFileSync('stty', ['-g'],
+        { stdio: [process.stdin.fd, 'pipe', 'ignore'], encoding: 'utf8' }).trim();
+    } catch (e) { savedTtyState = null; }
     try { process.stdin.setRawMode(true); } catch (e) {}
+    try {
+      child_process.execFileSync('stty', ['-onlcr'],
+        { stdio: [process.stdin.fd, process.stdout.fd, process.stderr.fd] });
+    } catch (e) {}
     process.stdin.resume();
     process.stdin.on('data', (buf) => {
       try {
@@ -317,6 +393,12 @@ function main() {
     if (!ttyStarted) return;
     try { process.stdin.setRawMode(false); } catch (e) {}
     try { process.stdin.pause(); } catch (e) {}
+    if (savedTtyState) {
+      try {
+        child_process.execFileSync('stty', [savedTtyState],
+          { stdio: [process.stdin.fd, process.stdout.fd, process.stderr.fd] });
+      } catch (e) {}
+    }
   };
   core.run().then(
     (code) => { cleanupTty(); process.exitCode = code; },

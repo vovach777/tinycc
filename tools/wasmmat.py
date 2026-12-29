@@ -190,6 +190,9 @@ G_CS_TOP = 5
 G_CS_CUR = 6
 G_CS_SAVED_TOP = 7
 G_CS_SUSP = 8
+# optional loop budget (--yield-loops N): counts loop back edges and asks the
+# host to yield when it reaches zero (scheduler slice / Ctrl-C between slices)
+G_LOOP_BUDGET = 9
 
 # setjmp / longjmp (LibPy C ABI names)
 SETJMP_NAMES = ("setjmp", "_setjmp", "sigsetjmp", "__sigsetjmp")
@@ -486,7 +489,12 @@ class FuncGen:
         # optional copyable-stack instrumentation: every call site gets a
         # spill of the wasm locals into a shadow frame in linear memory
         self.cs_mode = bool(gen.opts.get("copy_stack")) and resume is None
-        self.cs_active = self.cs_mode and any(ins.op == "call" for ins in self.f.body)
+        # --yield-loops inserts a call on every loop back edge, so even a
+        # function that originally had no calls can suspend there and needs
+        # the shadow frame.
+        self.cs_active = self.cs_mode and (
+            any(ins.op == "call" for ins in self.f.body)
+            or int(gen.opts.get("yield_loops", 0) or 0) > 0)
         self.cs_fp = self.new_local(I64) if self.cs_active else None
         self.cs_resumed = self.new_local(I32) if self.cs_active else None
         self.cs_sites = []
@@ -1135,6 +1143,36 @@ class FuncGen:
         self.emit_default_value()
         c.op(END)
 
+    def emit_loop_yield(self, target_block):
+        """--yield-loops N: decrement the global loop budget on a backward
+        branch and, when it reaches zero, save this frame (pc = loop target)
+        and ask the host to yield.  The host suspends the process, the
+        scheduler returns to the event loop and resumes it at the loop
+        header.  The code after the call is the normal (not suspended) path."""
+        c = self.c
+        budget = int(self.gen.opts.get("yield_loops", 0) or 0)
+        c.gget(G_LOOP_BUDGET)
+        c.i64c(1)
+        c.op(I64_SUB)
+        c.gset(G_LOOP_BUDGET)
+        c.gget(G_LOOP_BUDGET)
+        c.op(I64_EQZ)
+        c.op(IF, VOID)
+        c.i64c(budget)
+        c.gset(G_LOOP_BUDGET)
+        c.i32c(target_block)
+        c.set(self.pc)
+        self._emit_cs_store_locals()
+        c.op(CALL)
+        c.u(self.gen.yield_loop_idx)
+        c.gget(G_CS_SUSP)
+        c.op(I64_EQZ)
+        c.op(I32_EQZ)
+        c.op(IF, VOID)
+        self.emit_default_value()
+        c.op(END)
+        c.op(END)
+
     # ---- compiling
     def compile(self):
         f = self.f
@@ -1255,6 +1293,8 @@ class FuncGen:
         last = body[blk[1] - 1] if blk[1] > blk[0] else None
         op = last.op if last is not None else None
         if op == "jmp":
+            if self.gen.yield_loop_idx is not None and self.cs_active and blk[2][0] <= i:
+                self.emit_loop_yield(blk[2][0])
             c.i32c(blk[2][0])
             c.set(self.pc)
             c.op(BR)
@@ -1264,6 +1304,8 @@ class FuncGen:
             c.op(I64_EQZ)
             c.op(IF, VOID)
             if op == "bz":
+                if self.gen.yield_loop_idx is not None and self.cs_active and blk[2][0] <= i:
+                    self.emit_loop_yield(blk[2][0])
                 c.i32c(blk[2][0])
                 c.set(self.pc)
             else:
@@ -1272,6 +1314,8 @@ class FuncGen:
             if op == "bz":
                 self.emit_fall(blk[2][1], i + 1)
             else:
+                if self.gen.yield_loop_idx is not None and self.cs_active and blk[2][0] <= i:
+                    self.emit_loop_yield(blk[2][0])
                 c.i32c(blk[2][0])
                 c.set(self.pc)
             c.op(END)
@@ -2676,6 +2720,17 @@ class WasmGen:
                               [I64] + list(sparams), list(sresults), tidx)
                 imports.append(imp)
                 self.fidx_call_idx[sig] = imp.idx
+        self.yield_loop_idx = None
+        if int(self.opts.get("yield_loops", 0) or 0) > 0:
+            if not self.opts.get("copy_stack"):
+                raise WasmError("--yield-loops requires --copy-stack")
+            # yield to the scheduler from a loop back edge; the current
+            # function's shadow frame was stored just before this call
+            tidx = self.intern_type([], [])
+            imp = Import(len(imports), "__wasmgen_yield", "__wasmgen_yield",
+                          [], "void", [], [], tidx)
+            imports.append(imp)
+            self.yield_loop_idx = imp.idx
         if self.needs_vla or self.has_alloca:
             # runtime diagnostics of wasmmat (VLA/alloca limits and UB):
             # arguments are (kind, a, b, where index into meta["where"])
@@ -3013,6 +3068,10 @@ class WasmGen:
             g_inits[G_CS_CUR] = 0
             g_inits[G_CS_SAVED_TOP] = cs_base
             g_inits[G_CS_SUSP] = 0
+            if int(self.opts.get("yield_loops", 0) or 0) > 0:
+                while len(g_inits) <= G_LOOP_BUDGET:
+                    g_inits.append(0)
+                g_inits[G_LOOP_BUDGET] = int(self.opts.get("yield_loops"))
         p = bytearray(uleb(len(g_inits)))
         for init in g_inits:
             p.append(I64)
@@ -3121,11 +3180,14 @@ def main(argv):
     ap.add_argument("--stack", type=int, default=STACK_SIZE)
     ap.add_argument("--copy-stack", action="store_true",
                     help="experimental: spill frames into a shadow stack on suspend")
+    ap.add_argument("--yield-loops", type=int, default=0, metavar="N",
+                    help="with --copy-stack: yield from loop back edges every N iterations")
     ns = ap.parse_args(argv)
     data = open(ns.elf, "rb").read()
     try:
         wasm, meta = materialize(data, {"stack_size": ns.stack,
-                                         "copy_stack": ns.copy_stack})
+                                         "copy_stack": ns.copy_stack,
+                                         "yield_loops": ns.yield_loops})
     except WasmError as e:
         sys.exit(f"wasmmat: {ns.elf}: {e}")
     if ns.out.endswith(".wasm"):
