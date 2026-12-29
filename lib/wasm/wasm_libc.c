@@ -1237,8 +1237,14 @@ __attribute__((weak)) int vsnprintf(char *buf, size_t cap, const char *fmt, va_l
             const char *s = va_arg(ap, const char *);
             size_t n;
             if (!s) s = "(null)";
-            n = strlen(s);
-            if (hasprec && (size_t)prec < n) n = (size_t)prec;
+            if (hasprec) {
+                /* at most prec bytes are used; do not read past them (a char
+                   array at the very end of wasm memory has no byte after) */
+                n = 0;
+                while (n < (size_t)prec && s[n]) n++;
+            } else {
+                n = strlen(s);
+            }
             if (!(flags & 1) && width > (int)n) out_pad(&o, ' ', width - (int)n);
             out_mem(&o, s, n);
             if ((flags & 1) && width > (int)n) out_pad(&o, ' ', width - (int)n);

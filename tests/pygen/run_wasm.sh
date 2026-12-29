@@ -240,7 +240,7 @@ if $PYTCC -c -w -DWASM_LIBC_DEBUG "$top/lib/wasm/wasm_libc.c" -o "$t/wasm_libc_d
    run_wasm "$t/hd.wasm" > "$t/hd.txt" && grep -q '^ok$' "$t/hd.txt" &&
    run_wasm "$t/hdd.wasm" > "$t/hd.txt" 2>&1 && grep -q '^ok$' "$t/hd.txt"; then
     hdok=1
-    for m in 2:double free 3:not\ in\ the\ malloc\ heap 4:not\ a\ malloc\ block 5:not\ a\ malloc\ block; do
+    for m in 2:double\ free 3:pointer\ is\ not\ in\ the\ malloc\ heap 4:pointer\ is\ not\ a\ malloc\ block 5:pointer\ is\ not\ a\ malloc\ block; do
         c=${m%%:*}; msg=${m#*:}
         rc2=0; run_wasm "$t/hdd.wasm" "$c" > "$t/hd.txt" 2>&1 || rc2=$?
         if [ "$rc2" = 0 ] || ! grep -q "free: $msg" "$t/hd.txt"; then hdok=0; fi

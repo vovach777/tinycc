@@ -206,7 +206,8 @@ STACK_RESERVE = 1 << 16     # kept for malloc/free below a large frame
 # never be moved to the heap, or a nearly full stack makes malloc_impl call
 # malloc for its own frame forever.
 ALLOC_INTERNAL_FUNCS = ("malloc", "malloc_impl", "free", "heap_init",
-                          "free_insert", "free_remove", "trim_tail")
+                          "free_insert", "free_remove", "trim_tail",
+                          "heap_mark", "heap_check_ptr")
 FRAME_LIMIT = 256           # pymat's small stack array limit
 PAGE = 65536
 

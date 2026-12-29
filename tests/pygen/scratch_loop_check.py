@@ -44,7 +44,6 @@ def main():
     if growth > a.max_growth_kb:
         print("FAIL scratch arena grew")
         return 1
-    print("PASS million getenv/strerror/strsignal: no scratch growth")
     return 0
 
 
