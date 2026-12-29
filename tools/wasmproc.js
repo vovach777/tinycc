@@ -164,8 +164,16 @@ class Scheduler {
     }
   }
   pickRunnable() {
-    for (const p of this.procs.values()) if (p.status === 'ready') return p;
-    return null;
+    let first = null, next = null;
+    const last = this.lastPid || 0;
+    for (const p of this.procs.values()) {
+      if (p.status !== 'ready') continue;
+      if (!first) first = p;
+      if (p.pid > last && (!next || p.pid < next.pid)) next = p;
+    }
+    const p = next || first;
+    if (p) this.lastPid = p.pid;
+    return p;
   }
   advanceClock() {
     let next = null;
@@ -235,7 +243,7 @@ class Scheduler {
         // event loop one turn (so a Ctrl-C or a worker message is delivered)
         // and resume at the loop header from the saved frame.
         if (this.host.yieldToHost) await this.host.yieldToHost();
-        proc.status = 'ready';
+        if (proc.status === 'quantum') proc.status = 'ready';
         sliceStart = hostNow();
         if (this.host.hasPendingInterrupt && this.host.hasPendingInterrupt()) {
           this.host.applyPendingInterrupt(this);

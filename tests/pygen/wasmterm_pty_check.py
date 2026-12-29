@@ -195,6 +195,7 @@ SCENARIOS = [
         "name": "tab completion",
         "actions": [
             {"wait": PROMPT, "send": b"cat tabf\t\n"},
+            {"wait": b"TAB-CONTENTS"},
             {"wait": PROMPT, "send": b"exit\n"},
         ],
         "checks": [lambda c, o, f: (c == 0, "exit code %r" % c),
@@ -257,7 +258,10 @@ SCENARIOS = [
             {"delay": 0.4, "send": b"\x03"},
             {"wait": PROMPT, "send": b"exit\n"},
         ],
-        "checks": [lambda c, o, f: (c == 0, "exit code %r" % c),
+        # The interrupted inner sh leaves status 130 in the interactive shell,
+        # and `exit` without an argument returns that status (native does the
+        # same); the main loop also compares native and wasm codes.
+        "checks": [lambda c, o, f: (c in (0, 130), "exit code %r" % c),
                     lambda c, o, f: (b"caught" in o, "trap did not run"),
                     lambda c, o, f: (b"after" in o, "script did not continue")],
         "compare_out": False,
