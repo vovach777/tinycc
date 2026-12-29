@@ -1879,7 +1879,6 @@ int dprintf(int fd, const char *fmt, ...)
 }
 
 /* stubs for lookup helpers often used by programs */
-int isatty(int fd) { (void)fd; return 0; }
 
 
 /* ---------------------------------------------------------------- getopt / getopt_long */
@@ -3363,4 +3362,64 @@ unsigned long regerror(int code, const void *preg, char *buf, unsigned long size
         }
     }
     return n;
+}
+
+/* ---------------------------------------------------------------- more C/POSIX bits */
+
+char *strerror(int errnum);
+
+void perror(const char *s)
+{
+    int e = *__errno_location();
+    char *msg = strerror(e);
+    if (s && *s) fprintf((void *)3, "%s: %s\n", s, msg);
+    else fprintf((void *)3, "%s\n", msg);
+}
+
+static int lower_ascii(int c)
+{
+    return (c >= 'A' && c <= 'Z') ? c + ('a' - 'A') : c;
+}
+
+int strcasecmp(const char *a, const char *b)
+{
+    const unsigned char *x = (const unsigned char *)a, *y = (const unsigned char *)b;
+    while (*x && lower_ascii(*x) == lower_ascii(*y)) { x++; y++; }
+    return lower_ascii(*x) - lower_ascii(*y);
+}
+
+int strncasecmp(const char *a, const char *b, size_t n)
+{
+    const unsigned char *x = (const unsigned char *)a, *y = (const unsigned char *)b;
+    while (n && *x && lower_ascii(*x) == lower_ascii(*y)) { x++; y++; n--; }
+    if (!n) return 0;
+    return lower_ascii(*x) - lower_ascii(*y);
+}
+
+int __wasmgen_popen(const char *cmd, const char *mode);
+int __wasmgen_pclose(int fd);
+
+void *popen(const char *cmd, const char *mode)
+{
+    int fd = __wasmgen_popen(cmd, mode);
+    if (fd < 0) return 0;
+    return fdopen(fd, mode);
+}
+
+int pclose(void *f)
+{
+    int fd;
+    if (!f) return -1;
+    fflush(f);
+    fd = fileno(f);
+    if (fd < 0) return -1;
+    {
+        int idx = (int)(long)f - 4;
+        if (idx >= 0 && idx < NFILE) {
+            wfiles[idx].fd = 0;
+            wfiles[idx].wlen = 0;
+            wfiles[idx].rpos = wfiles[idx].rlen = 0;
+        }
+    }
+    return __wasmgen_pclose(fd);
 }

@@ -447,8 +447,6 @@ echo "wasm gates passed: $passed"
 # Gates of tests/pygen/run.sh that wasmmat/node does not reach yet, or not in node:
 cat <<'EOF'
 not reached / not passing in node:
-    posix: mmap/munmap and several POSIX calls are not in tools/wasmhost.js yet
-    signals: signal/sigaction/sigprocmask/kill are stubs in tools/wasmhost.js
     tasks, -fstacks, scanf_tasks: LibPy tasks need threads/generators across the
         host boundary; node runs one synchronous wasm stack, and Atomics.wait is
         not available without SharedArrayBuffer on a foreign page

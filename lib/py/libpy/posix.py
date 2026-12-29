@@ -303,6 +303,19 @@ def pclose(f):
     return rc << 8 if rc >= 0 else -rc          # as wait() reports it
 
 
+# host entry points of wasm_libc.c's popen/pclose; only the wasm host calls them
+@cfunc
+def __wasmgen_popen(cmd, mode):
+    _lc._set_errno(_errno.ENOSYS)
+    return -1
+
+
+@cfunc
+def __wasmgen_pclose(fd):
+    _lc._set_errno(_errno.ECHILD)
+    return -1
+
+
 # ---------------------------------------------------------------- files by name
 
 def _put_stat(p, s):
