@@ -391,7 +391,8 @@ function makeHost(mem, programMap, io) {
   return host;
 }
 
-async function runProgram(mem, rootBytes, rootName, argv, env, stdin) {
+async function runProgram(mem, rootBytes, rootName, argv, env, stdin, extra) {
+  extra = extra || {};
   const io = {
     stdin: Uint8Array.from(stdin || []), stdinPos: 0, stdout: [], stderr: [], hostExit: null
   };
@@ -407,11 +408,15 @@ async function runProgram(mem, rootBytes, rootName, argv, env, stdin) {
     __host: host,
     __options: {
       rootBytes, rootName, argv, env,
-      cwd: '/work', interactive: false, virtualTime: false,
+      cwd: '/work', interactive: false, virtualTime: !!extra.virtualTime,
       pid: 1000 + (mem.pidSeq = (mem.pidSeq || 0) + 1), ppid: 1, umask: 0o022
     }
   });
   const strip = (s) => s.replace(/^#!.*\n/, '');
+  vm.runInContext('try { delete globalThis.SharedArrayBuffer; } catch (e) {} try { delete globalThis.Atomics; } catch (e) {}', context);
+  const nodeGlobals = vm.runInContext(
+    "['require','process','Buffer','fs','os','child_process','setTimeout','module','exports','__dirname','__filename']" +
+    ".filter(function (n) { return typeof globalThis[n] !== 'undefined'; }).join(',')", context);
   vm.runInContext('(function(){\n' + strip(wasmprocSrc) + '\n})()', context, { filename: 'wasmproc.js' });
   vm.runInContext('(function(){\n' + strip(wasmcoreSrc) + '\n})()', context, { filename: 'wasmcore.js' });
   let code;
@@ -421,7 +426,7 @@ async function runProgram(mem, rootBytes, rootName, argv, env, stdin) {
     return { code: 1, stdout: Buffer.from(io.stdout), stderr: Buffer.from(io.stderr), error: e };
   }
   if (io.hostExit !== null && (code === undefined || code === null)) code = io.hostExit;
-  return { code, stdout: Buffer.from(io.stdout), stderr: Buffer.from(io.stderr) };
+  return { code, stdout: Buffer.from(io.stdout), stderr: Buffer.from(io.stderr), nodeGlobals };
 }
 
 (async () => {
@@ -436,11 +441,14 @@ async function runProgram(mem, rootBytes, rootName, argv, env, stdin) {
   async function shell(cmd, opts) {
     opts = opts || {};
     return runProgram(mem, busyboxBytes, 'busybox.wasm', ['busybox.wasm', 'sh', '-c', cmd],
-      opts.env || env, opts.stdin);
+      opts.env || env, opts.stdin, opts);
   }
+
+
 
   // scenarios 1-4 from mysh.py
   let r = await shell('echo a | cat');
+  check('vm context has no node globals', r.nodeGlobals === '', r.nodeGlobals);
   check('scenario 1: echo a | cat', r.code === 0 && r.stdout.toString() === 'a\n',
     `rc=${r.code} out=${JSON.stringify(r.stdout.toString())} err=${JSON.stringify(r.stderr.toString())}`);
   r = await shell('x=$(echo hi); echo $x');
@@ -460,6 +468,25 @@ async function runProgram(mem, rootBytes, rootName, argv, env, stdin) {
   r = await shell(`echo 'select a,b from t order by a desc;' | sqlite3 /work/db`);
   check('sqlite3 select from db file', r.code === 0 && r.stdout.toString() === '2|y\n1|x\n',
     `rc=${r.code} out=${JSON.stringify(r.stdout.toString())} err=${JSON.stringify(r.stderr.toString())}`);
+
+  r = await shell(`echo 'select count(*), sum(a) from t;' | sqlite3 /work/db`);
+  const dbEntry = mem.get('/work/db');
+  check('sqlite3 db file has both rows', r.code === 0 && r.stdout.toString() === '2|3\n' && dbEntry && dbEntry.data.length > 0,
+    `rc=${r.code} out=${JSON.stringify(r.stdout.toString())} db=${dbEntry ? dbEntry.data.length : 'none'}`);
+
+  // virtual time: two seconds of sleep are instant and the clock advances by 2
+  r = await shell('date +%s; sleep 2; date +%s', { virtualTime: true });
+  check('virtual time clock follows sleep', r.code === 0 && r.stdout.toString() === '1700000000\n1700000002\n',
+    `rc=${r.code} out=${JSON.stringify(r.stdout.toString())} err=${JSON.stringify(r.stderr.toString())}`);
+
+  // real time is the default: sleep really waits (setTimeout) and the clock follows
+  const t0 = Date.now();
+  r = await shell('date +%s; sleep 1; date +%s');
+  const wall = Date.now() - t0;
+  const ts = r.stdout.toString().trim().split('\n').map(Number);
+  check('real time clock follows sleep by default',
+    r.code === 0 && ts.length === 2 && ts[1] - ts[0] >= 1 && ts[1] - ts[0] <= 2 && wall >= 900,
+    `rc=${r.code} out=${JSON.stringify(r.stdout.toString())} wall=${wall} err=${JSON.stringify(r.stderr.toString())}`);
 
   // tcc -c inside the in-memory filesystem, compared with native py-tcc
   const hello = 'int f(int a, int b){return a*b+3;}\n';

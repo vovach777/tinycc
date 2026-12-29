@@ -405,6 +405,13 @@ if sh "$top/tools/build_wasm.sh" "$t/wbuild" busybox ffmpeg sqlite3 tinycc > "$t
     else
         cat "$t/bp.txt"; no "busybox programs by PATH"
     fi
+    if $NODE "$here/wasmcore_vm_check.js" --busybox "$t/wbuild/busybox.wasm" \
+            --sqlite3 "$t/wbuild/sqlite3.wasm" --tcc "$t/wbuild/tcc.wasm" \
+            --pytcc "$PYTCC" > "$t/vm.txt" 2>&1; then
+        ok "wasm core in vm (no node globals, in-memory fs)"
+    else
+        cat "$t/vm.txt"; no "wasm core in vm"
+    fi
 else
     tail -20 "$t/wbuild.log"; no "build_wasm.sh busybox ffmpeg"
 fi
