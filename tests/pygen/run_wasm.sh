@@ -1,7 +1,8 @@
 #!/bin/sh
 # wasm gates for the wasm materializer (tools/wasmmat.py): the same programs,
-# generators and check scripts as tests/pygen/run.sh, materialized to wasm and
-# run in wasmtime (tools/py) through tools/wasmpy.py.
+# generators and check scripts as tests/pygen/run.sh. Stage 1-6 run in
+# wasmtime (tools/py) through tools/wasmpy.py as a second judge; whole C
+# programs run in node (tools/wasmhost.js) with the C library in wasm_libc.c.
 # Usage: tests/pygen/run_wasm.sh [py-tcc]
 here=$(cd "$(dirname "$0")" && pwd)
 top=$(cd "$here/../.." && pwd)
@@ -12,6 +13,9 @@ CC=${CC:-gcc}
 LIBPY="$top/lib/py"
 t=$(mktemp -d); trap 'rm -rf "$t"' EXIT
 export PYTHONPATH="$top/tools:$LIBPY"
+NODE=${NODE:-$top/../tools/node}
+WASMHOST="$top/tools/wasmhost.js"
+run_wasm() { "$NODE" "$WASMHOST" "$@"; }
 
 passed=0
 failed=""
@@ -134,18 +138,24 @@ else
     no "flt (compile/materialize)"
 fi
 
-# ===================== LibPy gates (C library through the host bridge)
+# ===================== C library in wasm, whole programs run in node
+# Stages above use the wasmtime/Python host as a second judge; every whole
+# program below runs in node through tools/wasmhost.js with wasm_libc.o.
 if ! $PY "$top/tools/pycabi.py" -o "$t/libpy.a"; then
     echo "FAIL pycabi"
+    exit 2
+fi
+if ! $PYTCC -c -w "$top/lib/wasm/wasm_libc.c" -o "$t/wasm_libc.o"; then
+    echo "FAIL wasm_libc"
     exit 2
 fi
 LCC="$PYTCC -w -nostdlib -nostdinc -I$LIBPY/libpy/include -I$top/include"
 
 # the same grid and control-flow fuzz as a whole program that prints the table itself
 if $PYTCC -w -nostdlib -nostdinc -I"$LIBPY/libpy/include" -I"$top/include" -I"$t" "$t/fuzz_ref.c" \
-        "$t/libpy.a" -o "$t/fuzz_w.elf" &&
-   $WASMMAT "$t/fuzz_w.elf" -o "$t/fuzz_w.py" &&
-   $PY "$t/fuzz_w.py" > "$t/fuzz_w.txt" &&
+        "$t/wasm_libc.o" "$t/libpy.a" -o "$t/fuzz_w.elf" &&
+   $WASMMAT "$t/fuzz_w.elf" -o "$t/fuzz_w.wasm" &&
+   run_wasm "$t/fuzz_w.wasm" > "$t/fuzz_w.txt" &&
    cmp -s "$t/fuzz_w.txt" "$t/fuzz_ref.txt"; then
     ok "fuzz, whole program"
 else
@@ -158,9 +168,9 @@ for seed in 1 2 3; do $PY "$here/gen_goto_fuzz.py" $seed 60 "$t/goto_$seed.c"; d
 for k in 0 1 2 3; do
     if $CC -w -O0 -fwrapv "$t/goto_$k.c" -o "$t/goto_ref" &&
        "$t/goto_ref" > "$t/goto_ref.txt" &&
-       $LCC "$t/goto_$k.c" "$t/libpy.a" -o "$t/goto.elf" &&
-       $WASMMAT "$t/goto.elf" -o "$t/goto.py"; then
-        rc=0; $PY "$t/goto.py" > "$t/goto.txt" || rc=$?
+       $LCC "$t/goto_$k.c" "$t/wasm_libc.o" "$t/libpy.a" -o "$t/goto.elf" &&
+       $WASMMAT "$t/goto.elf" -o "$t/goto.wasm"; then
+        rc=0; run_wasm "$t/goto.wasm" > "$t/goto.txt" || rc=$?
         if [ $rc = 0 ] && cmp -s "$t/goto.txt" "$t/goto_ref.txt"; then ok "goto $k"; else no "goto $k (exit $rc)"; fi
     else
         no "goto $k (compile/materialize)"
@@ -169,10 +179,10 @@ done
 
 # setjmp / longjmp against gcc (output and exit status)
 if $CC -w -O0 "$here/sj.c" -o "$t/sj_ref" &&
-   $LCC "$here/sj.c" "$t/libpy.a" -o "$t/sj.elf" &&
-   $WASMMAT "$t/sj.elf" -o "$t/sj.py"; then
+   $LCC "$here/sj.c" "$t/wasm_libc.o" "$t/libpy.a" -o "$t/sj.elf" &&
+   $WASMMAT "$t/sj.elf" -o "$t/sj.wasm"; then
     rc=0; "$t/sj_ref" > "$t/sj_ref.txt" || rc=$?
-    rc2=0; $PY "$t/sj.py" > "$t/sj.txt" || rc2=$?
+    rc2=0; run_wasm "$t/sj.wasm" > "$t/sj.txt" || rc2=$?
     if [ "$rc" = "$rc2" ] && cmp -s "$t/sj_ref.txt" "$t/sj.txt"; then
         ok "setjmp (exit $rc2)"
     else
@@ -185,14 +195,14 @@ fi
 # setjmp UB: 3 compile errors, 3 traps (ISO C 7.13.1.1/7.13.2.1)
 sjub=1
 for c in 1 2 3; do
-    $LCC -DCASE=$c "$here/sj_ub.c" "$t/libpy.a" -o "$t/sjub.elf" || sjub=0
-    if $WASMMAT "$t/sjub.elf" -o "$t/sjub.py" 2>"$t/sjub.err"; then sjub=0; fi
+    $LCC -DCASE=$c "$here/sj_ub.c" "$t/wasm_libc.o" "$t/libpy.a" -o "$t/sjub.elf" || sjub=0
+    if $WASMMAT "$t/sjub.elf" -o "$t/sjub.wasm" 2>"$t/sjub.err"; then sjub=0; fi
     grep -q "ISO C 7.13.1.1 .*(UB)" "$t/sjub.err" || sjub=0
 done
 for c in 4 5 6; do
-    $LCC -DCASE=$c "$here/sj_ub.c" "$t/libpy.a" -o "$t/sjub.elf" || sjub=0
-    $WASMMAT "$t/sjub.elf" -o "$t/sjub.py" || sjub=0
-    rc=0; $PY "$t/sjub.py" >/dev/null 2>"$t/sjub.err" || rc=$?
+    $LCC -DCASE=$c "$here/sj_ub.c" "$t/wasm_libc.o" "$t/libpy.a" -o "$t/sjub.elf" || sjub=0
+    $WASMMAT "$t/sjub.elf" -o "$t/sjub.wasm" || sjub=0
+    rc=0; run_wasm "$t/sjub.wasm" >/dev/null 2>"$t/sjub.err" || rc=$?
     if [ "$rc" != 134 ] || ! grep -q "(UB, ISO C 7.13" "$t/sjub.err"; then sjub=0; fi
 done
 if [ $sjub = 1 ]; then ok "setjmp_ub: 3 compile errors, 3 traps"; else no "setjmp_ub"; fi
@@ -201,10 +211,10 @@ if [ $sjub = 1 ]; then ok "setjmp_ub: 3 compile errors, 3 traps"; else no "setjm
 for k in names errno dead cond exits opt inline files; do
     kf=""; [ "$k" = names ] && kf="-fno-builtin"
     if $CC -w -O0 $kf "$here/$k.c" -o "$t/${k}_ref" &&
-       $LCC "$here/$k.c" "$t/libpy.a" -o "$t/$k.elf" &&
-       $WASMMAT "$t/$k.elf" -o "$t/$k.py"; then
+       $LCC "$here/$k.c" "$t/wasm_libc.o" "$t/libpy.a" -o "$t/$k.elf" &&
+       $WASMMAT "$t/$k.elf" -o "$t/$k.wasm"; then
         rc=0; "$t/${k}_ref" > "$t/${k}_ref.txt" || rc=$?
-        rc2=0; $PY "$t/$k.py" > "$t/$k.txt" || rc2=$?
+        rc2=0; run_wasm "$t/$k.wasm" > "$t/$k.txt" || rc2=$?
         if [ "$rc" = "$rc2" ] && cmp -s "$t/${k}_ref.txt" "$t/$k.txt"; then ok "$k"; else no "$k (exit $rc2, gcc $rc)"; fi
     else
         no "$k (compile/materialize)"
@@ -214,19 +224,40 @@ done
 # files.c with stdout to a full disk
 rc=0; rc2=0
 "$t/files_ref" full 2> "$t/files_ref.err" > /dev/full || rc=$?
-$PY "$t/files.py" full 2> "$t/files.err" > /dev/full || rc2=$?
+run_wasm "$t/files.wasm" full 2> "$t/files.err" > /dev/full || rc2=$?
 if [ "$rc $rc2" = "3 3" ] && cmp -s "$t/files_ref.err" "$t/files.err"; then
     ok "files, stdout to a full disk"
 else
     no "files, stdout to a full disk (gcc $rc, wasm $rc2)"
 fi
 
+# variable length arrays: scopes, UB, jumps; and a random scope fuzz
+if $PY "$here/vla_check_wasm.py" "$t" "$CC" "$t/wasm_libc.o" "$t/libpy.a" \
+        "$NODE" "$WASMHOST" "$top/tools/wasmmat.py" \
+        $LCC > "$t/vla.log" 2>&1; then
+    ok "vla: vla.c, stack.c, 7 UB cases, 17 jumps as gcc"
+else
+    cat "$t/vla.log"
+    no "vla"
+fi
+
+if $PY "$here/gen_vla_fuzz.py" 1 25 "$t/vfuzz.c" &&
+   $CC -w -O0 -fwrapv "$t/vfuzz.c" -o "$t/vfuzz_ref" && "$t/vfuzz_ref" > "$t/vfuzz_ref.txt" &&
+   $LCC "$t/vfuzz.c" "$t/wasm_libc.o" "$t/libpy.a" -o "$t/vfuzz.elf" &&
+   $WASMMAT "$t/vfuzz.elf" -o "$t/vfuzz.wasm" &&
+   run_wasm "$t/vfuzz.wasm" > "$t/vfuzz.txt" &&
+   cmp -s "$t/vfuzz.txt" "$t/vfuzz_ref.txt"; then
+    ok "vla fuzz"
+else
+    no "vla fuzz"
+fi
+
 # POSIX results, errno, structures; _exit(7)
 if $CC -w "$here/posix.c" -o "$t/px_ref" &&
-   $LCC "$here/posix.c" "$t/libpy.a" -o "$t/px.elf" &&
-   $WASMMAT "$t/px.elf" -o "$t/px.py"; then
+   $LCC "$here/posix.c" "$t/wasm_libc.o" "$t/libpy.a" -o "$t/px.elf" &&
+   $WASMMAT "$t/px.elf" -o "$t/px.wasm"; then
     rc=0; (cd "$t"; ./px_ref) > "$t/px_ref.txt" || rc=$?
-    rc2=0; (cd "$t"; $PY "$t/px.py") > "$t/px.txt" || rc2=$?
+    rc2=0; (cd "$t"; run_wasm "$t/px.wasm") > "$t/px.txt" || rc2=$?
     if [ "$rc" = 7 ] && [ "$rc2" = 7 ] && cmp -s "$t/px_ref.txt" "$t/px.txt"; then ok "posix"; else no "posix (gcc $rc, wasm $rc2)"; fi
 else
     no "posix (compile/materialize)"
@@ -234,12 +265,12 @@ fi
 
 # signals: handlers and masks; without a handler the signal ends the program
 if $CC -w "$here/signals.c" -o "$t/sg_ref" &&
-   $LCC "$here/signals.c" "$t/libpy.a" -o "$t/sg.elf" &&
-   $WASMMAT "$t/sg.elf" -o "$t/sg.py"; then
+   $LCC "$here/signals.c" "$t/wasm_libc.o" "$t/libpy.a" -o "$t/sg.elf" &&
+   $WASMMAT "$t/sg.elf" -o "$t/sg.wasm"; then
     rc=0; "$t/sg_ref" > "$t/sg_ref.txt" 2>&1 || rc=$?
-    rc2=0; $PY "$t/sg.py" > "$t/sg.txt" 2>&1 || rc2=$?
+    rc2=0; run_wasm "$t/sg.wasm" > "$t/sg.txt" 2>&1 || rc2=$?
     if [ "$rc" = "$rc2" ] && cmp -s "$t/sg_ref.txt" "$t/sg.txt" &&
-       $PY "$here/signals_check.py" "$t/sg_ref" "$t/sg.py" >/dev/null; then
+       $PY "$here/signals_check.py" "$t/sg_ref" "$t/sg.wasm" >/dev/null; then
         ok "signals"
     else
         no "signals (gcc $rc, wasm $rc2)"
@@ -250,10 +281,10 @@ fi
 
 # volatile: every access in the IR (behavior; the source-level check is pymat's)
 if $CC -w "$here/volatile.c" -o "$t/vol_ref" &&
-   $LCC "$here/volatile.c" "$t/libpy.a" -o "$t/vol.elf" &&
-   $WASMMAT "$t/vol.elf" -o "$t/vol.py"; then
+   $LCC "$here/volatile.c" "$t/wasm_libc.o" "$t/libpy.a" -o "$t/vol.elf" &&
+   $WASMMAT "$t/vol.elf" -o "$t/vol.wasm"; then
     rc=0; "$t/vol_ref" > "$t/vol_ref.txt" || rc=$?
-    rc2=0; $PY "$t/vol.py" > "$t/vol.txt" || rc2=$?
+    rc2=0; run_wasm "$t/vol.wasm" > "$t/vol.txt" || rc2=$?
     if [ "$rc" = "$rc2" ] && cmp -s "$t/vol_ref.txt" "$t/vol.txt"; then ok "volatile (exit $rc2)"; else no "volatile (gcc $rc, wasm $rc2)"; fi
 else
     no "volatile (compile/materialize)"
@@ -261,10 +292,10 @@ fi
 
 # always_inline: behavior against the reference
 if $CC -w -fno-builtin -Dinline= "-D__attribute__(x)=" "$here/ainline.c" -o "$t/ai_ref" &&
-   $LCC "$here/ainline.c" "$t/libpy.a" -o "$t/ai.elf" &&
-   $WASMMAT "$t/ai.elf" -o "$t/ai.py"; then
+   $LCC "$here/ainline.c" "$t/wasm_libc.o" "$t/libpy.a" -o "$t/ai.elf" &&
+   $WASMMAT "$t/ai.elf" -o "$t/ai.wasm"; then
     "$t/ai_ref" > "$t/ai_ref.txt"
-    rc2=0; $PY "$t/ai.py" > "$t/ai.txt" || rc2=$?
+    rc2=0; run_wasm "$t/ai.wasm" > "$t/ai.txt" || rc2=$?
     if [ $rc2 = 0 ] && cmp -s "$t/ai_ref.txt" "$t/ai.txt"; then ok "ainline"; else no "ainline (exit $rc2)"; fi
 else
     no "ainline (compile/materialize)"
@@ -273,17 +304,17 @@ fi
 # scanf and a format with more conversions than pointers
 if $CC -w "$here/scanf.c" -o "$t/scanf.ref" &&
    "$t/scanf.ref" "$t/sf.tmp" < "$here/scanf.txt" > "$t/scanf_ref.txt" &&
-   $LCC "$here/scanf.c" "$t/libpy.a" -o "$t/scanf.elf" &&
-   $WASMMAT "$t/scanf.elf" -o "$t/scanf.py"; then
-    rc2=0; $PY "$t/scanf.py" "$t/sf.tmp" < "$here/scanf.txt" > "$t/scanf.txt" || rc2=$?
+   $LCC "$here/scanf.c" "$t/wasm_libc.o" "$t/libpy.a" -o "$t/scanf.elf" &&
+   $WASMMAT "$t/scanf.elf" -o "$t/scanf.wasm"; then
+    rc2=0; run_wasm "$t/scanf.wasm" "$t/sf.tmp" < "$here/scanf.txt" > "$t/scanf.txt" || rc2=$?
     if [ $rc2 = 0 ] && cmp -s "$t/scanf_ref.txt" "$t/scanf.txt"; then ok "scanf"; else no "scanf (exit $rc2)"; fi
 else
     no "scanf (compile/materialize)"
 fi
 printf '#include <stdio.h>\nint main() { int a; return sscanf("1 2", "%%d %%d", &a); }\n' > "$t/sfew.c"
-if $LCC "$t/sfew.c" "$t/libpy.a" -o "$t/sfew.elf" &&
-   $WASMMAT "$t/sfew.elf" -o "$t/sfew.py"; then
-    rc2=0; $PY "$t/sfew.py" > "$t/sfew.txt" 2>&1 || rc2=$?
+if $LCC "$t/sfew.c" "$t/wasm_libc.o" "$t/libpy.a" -o "$t/sfew.elf" &&
+   $WASMMAT "$t/sfew.elf" -o "$t/sfew.wasm"; then
+    rc2=0; run_wasm "$t/sfew.wasm" > "$t/sfew.txt" 2>&1 || rc2=$?
     if [ $rc2 != 0 ] && grep -q "more pointers" "$t/sfew.txt"; then ok "scanf: a missing pointer"; else no "scanf: a missing pointer (exit $rc2)"; fi
 else
     no "scanf: a missing pointer (compile/materialize)"
@@ -293,9 +324,9 @@ fi
 for n in getopt getopt_own regex; do
     if $CC -w "$here/$n.c" -o "$t/$n.ref" &&
        "$t/$n.ref" > "$t/${n}_ref.txt" 2> "$t/${n}_ref.err" &&
-       $LCC -w "$here/$n.c" "$t/libpy.a" -o "$t/$n.elf" &&
-       $WASMMAT "$t/$n.elf" -o "$t/$n.py"; then
-        rc2=0; $PY "$t/$n.py" > "$t/$n.txt" 2> "$t/$n.err" || rc2=$?
+       $LCC -w "$here/$n.c" "$t/wasm_libc.o" "$t/libpy.a" -o "$t/$n.elf" &&
+       $WASMMAT "$t/$n.elf" -o "$t/$n.wasm"; then
+        rc2=0; run_wasm "$t/$n.wasm" > "$t/$n.txt" 2> "$t/$n.err" || rc2=$?
         if [ $rc2 = 0 ] && cmp -s "$t/$n.txt" "$t/${n}_ref.txt" &&
            cmp -s "$t/$n.err" "$t/${n}_ref.err"; then ok "$n"; else no "$n (exit $rc2)"; fi
     else
@@ -307,9 +338,9 @@ done
 for n in frame_ends frame_outside; do
     if $CC -w "$here/$n.c" -o "$t/$n.ref" &&
        "$t/$n.ref" > "$t/${n}_ref.txt" &&
-       $LCC -w "$here/$n.c" "$t/libpy.a" -o "$t/$n.elf" &&
-       $WASMMAT "$t/$n.elf" -o "$t/$n.py"; then
-        rc2=0; $PY "$t/$n.py" > "$t/$n.txt" || rc2=$?
+       $LCC -w "$here/$n.c" "$t/wasm_libc.o" "$t/libpy.a" -o "$t/$n.elf" &&
+       $WASMMAT "$t/$n.elf" -o "$t/$n.wasm"; then
+        rc2=0; run_wasm "$t/$n.wasm" > "$t/$n.txt" || rc2=$?
         if [ $rc2 = 0 ] && cmp -s "$t/$n.txt" "$t/${n}_ref.txt"; then ok "$n"; else no "$n (exit $rc2)"; fi
     else
         no "$n (compile/materialize)"
@@ -317,9 +348,9 @@ for n in frame_ends frame_outside; do
 done
 
 # noreturn: the normal return path (the trap path has no message in wasm, see below)
-if $LCC "$here/noreturn.c" "$t/libpy.a" -o "$t/nr.elf" &&
-   $WASMMAT "$t/nr.elf" -o "$t/nr.py"; then
-    rc2=0; $PY "$t/nr.py" > "$t/nr.txt" || rc2=$?
+if $LCC "$here/noreturn.c" "$t/wasm_libc.o" "$t/libpy.a" -o "$t/nr.elf" &&
+   $WASMMAT "$t/nr.elf" -o "$t/nr.wasm"; then
+    rc2=0; run_wasm "$t/nr.wasm" > "$t/nr.txt" || rc2=$?
     if [ "$rc2" = 7 ] && [ "$(cat "$t/nr.txt")" = "2 2 2 3 4 5 " ]; then ok "noreturn (exit 7)"; else no "noreturn (exit $rc2)"; fi
 else
     no "noreturn (compile/materialize)"
@@ -329,9 +360,9 @@ fi
 for n in paren_str ladder; do
     if $CC -w -O0 "$here/$n.c" -o "$t/${n}_ref" &&
        "$t/${n}_ref" > "$t/${n}_ref.txt" &&
-       $LCC "$here/$n.c" "$t/libpy.a" -o "$t/$n.elf" &&
-       $WASMMAT "$t/$n.elf" -o "$t/$n.py"; then
-        rc2=0; $PY "$t/$n.py" > "$t/$n.txt" || rc2=$?
+       $LCC "$here/$n.c" "$t/wasm_libc.o" "$t/libpy.a" -o "$t/$n.elf" &&
+       $WASMMAT "$t/$n.elf" -o "$t/$n.wasm"; then
+        rc2=0; run_wasm "$t/$n.wasm" > "$t/$n.txt" || rc2=$?
         if [ $rc2 = 0 ] && cmp -s "$t/$n.txt" "$t/${n}_ref.txt"; then ok "$n"; else no "$n (exit $rc2)"; fi
     else
         no "$n (compile/materialize)"
@@ -345,12 +376,12 @@ if $CC -w "$here/link/main.c" "$here/link/add.c" "$here/link/mul.c" -o "$t/lk_re
     for f in main add mul unused; do $LCC -c "$here/link/$f.c" -o "$t/lk_$f.o" || lk=0; done
     $PYTCC -ar rcs "$t/liblk.a" "$t/lk_add.o" "$t/lk_mul.o" "$t/lk_unused.o" || lk=0
     $LCC -r "$t/lk_add.o" "$t/lk_mul.o" -o "$t/lk_r.o" || lk=0
-    $LCC "$t/lk_main.o" "$t/lk_add.o" "$t/lk_mul.o" "$t/libpy.a" -o "$t/lk_objs.elf" || lk=0
-    $LCC "$t/lk_main.o" -L"$t" -llk "$t/libpy.a" -o "$t/lk_lib.elf" || lk=0
-    $LCC "$t/lk_main.o" "$t/lk_r.o" "$t/libpy.a" -o "$t/lk_part.elf" || lk=0
+    $LCC "$t/lk_main.o" "$t/lk_add.o" "$t/lk_mul.o" "$t/wasm_libc.o" "$t/libpy.a" -o "$t/lk_objs.elf" || lk=0
+    $LCC "$t/lk_main.o" -L"$t" -llk "$t/wasm_libc.o" "$t/libpy.a" -o "$t/lk_lib.elf" || lk=0
+    $LCC "$t/lk_main.o" "$t/lk_r.o" "$t/wasm_libc.o" "$t/libpy.a" -o "$t/lk_part.elf" || lk=0
     for k in objs lib part; do
-        if [ $lk = 1 ] && $WASMMAT "$t/lk_$k.elf" -o "$t/lk_$k.py" &&
-           $PY "$t/lk_$k.py" > "$t/lk_$k.txt" && cmp -s "$t/lk_$k.txt" "$t/lk_ref.txt"; then
+        if [ $lk = 1 ] && $WASMMAT "$t/lk_$k.elf" -o "$t/lk_$k.wasm" &&
+           run_wasm "$t/lk_$k.wasm" > "$t/lk_$k.txt" && cmp -s "$t/lk_$k.txt" "$t/lk_ref.txt"; then
             :
         else
             lk=0
@@ -363,7 +394,7 @@ else
 fi
 
 # tcc in wasm compiling hello.c, tcc.c and foldub.c byte by byte as its native twin
-if PYTCC="$PYTCC" sh "$here/selfhost_wasm.sh" "$t/sh" "$t/libpy.a"; then
+if PYTCC="$PYTCC" sh "$here/selfhost_wasm.sh" "$t/sh" "$t/libpy.a" "$t/wasm_libc.o"; then
     ok "selfhost wasm: hello.o, tcc.o, foldub.o"
 else
     no "selfhost wasm"
@@ -371,6 +402,7 @@ fi
 
 # tests2 against the C library: tests2.pass, with the known wasm non-passing listed
 $PY "$here/tests2.py" --py-tcc "$PYTCC" --materializer "$top/tools/wasmmat.py" \
+    --node "$NODE" --wasmhost "$WASMHOST" --wasm-libc "$t/wasm_libc.o" \
     --gate "$here/tests2.pass" --allow-fail "$here/tests2.wasm.fail" > "$t/tests2.txt" 2>&1
 rc=$?
 grep -E '^(FAIL|ERR|tests2 gate|  not passing)' "$t/tests2.txt"
@@ -378,24 +410,27 @@ if [ $rc = 0 ]; then ok "tests2"; else no "tests2"; fi
 
 echo
 echo "wasm gates passed: $passed"
-if [ -n "$failed" ]; then
-    echo "wasm gates failed:$failed"
-    exit 1
-fi
-# Gates of tests/pygen/run.sh that wasmmat does not reach yet, and why:
+# Gates of tests/pygen/run.sh that wasmmat/node does not reach yet, or not in node:
 cat <<'EOF'
-not reached:
+not reached / not passing in node:
+    posix: mmap/munmap and several POSIX calls are not in tools/wasmhost.js yet
+    signals: signal/sigaction/sigprocmask/kill are stubs in tools/wasmhost.js
+    scanf, scanf: a missing pointer: wasm_libc.c has no scanf/sscanf yet
+    regex: wasm_libc.c has no regcomp/regexec/regerror/regfree yet
     tasks, -fstacks, scanf_tasks: LibPy tasks need threads/generators across the
-        host boundary; wasmtime's synchronous store cannot switch them (scanf_tasks
-        times out)
+        host boundary; node runs one synchronous wasm stack, and Atomics.wait is
+        not available without SharedArrayBuffer on a foreign page
     noreturn trap: `.noreturn` becomes wasm `unreachable`, a trap without the
         LibPy message "noreturn function returned to pick (UB...)"
     volatile_check: checks the generated Python source for reads; wasmmat has no
         Python source, its runtime behavior matches (PASS volatile)
     ainline inline checks: pymat inlines always_inline functions in the generated
         Python source; wasmmat compiles every IR function, behavior matches
-    vla, vla fuzz: VLA (vla/vlasize/sp) is not implemented in wasmmat
     align_escape, align_refuted, align_trap, alloc_align, pyinsights:
         about the alignment analysis / -fsanitize=alignment; wasm needs none
     f2i_check: float -> integer trap/saturate harness, depends on the same
 EOF
+if [ -n "$failed" ]; then
+    echo "wasm gates failed:$failed"
+    exit 1
+fi

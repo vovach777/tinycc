@@ -1081,6 +1081,282 @@ int dprintf(int fd, const char *fmt, ...)
 /* stubs for lookup helpers often used by programs */
 int isatty(int fd) { (void)fd; return 0; }
 
+
+/* ---------------------------------------------------------------- getopt / getopt_long */
+struct wasm_option {
+    const char *name;
+    int has_arg;
+    int *flag;
+    int val;
+};
+
+__attribute__((weak)) char *optarg = 0;
+__attribute__((weak)) int optind = 1;
+__attribute__((weak)) int opterr = 1;
+__attribute__((weak)) int optopt = 63;
+
+extern char *getenv(const char *name);
+
+static struct {
+    int started;
+    const char *rest;
+    int first, last;
+    int wrong;
+} opt_state;
+
+static void opt_wr(const char *s)
+{
+    write_all(2, s, strlen(s));
+}
+
+static void opt_behind(char **argv, int i)
+{
+    int a = opt_state.first, b = opt_state.last;
+    int nb;
+    char **tmp;
+    if (a == b) {
+        opt_state.first = i;
+    } else if (b != i) {
+        nb = i - b;
+        tmp = (char **)malloc((size_t)nb * sizeof(char *));
+        if (tmp) {
+            memcpy(tmp, argv + b, (size_t)nb * sizeof(char *));
+            memmove(argv + a + nb, argv + a, (size_t)(b - a) * sizeof(char *));
+            memcpy(argv + a, tmp, (size_t)nb * sizeof(char *));
+            free(tmp);
+        }
+        opt_state.first = a + i - b;
+    }
+    opt_state.last = i;
+}
+
+static int opt_leave(int r, int i)
+{
+    optind = i;
+    optopt = opt_state.wrong;
+    return r;
+}
+
+static int opt_long(const char *prog, int argc, char **argv, int i, const char *spec,
+                     const struct wasm_option *longs, int *index, int only, int say)
+{
+    const char *s = argv[i];
+    const char *dash = (s[1] == '-') ? "--" : "-";
+    int dl = (s[1] == '-') ? 2 : 1;
+    const char *given = s + dl;
+    const char *eq = strchr(given, '=');
+    size_t wlen = eq ? (size_t)(eq - given) : strlen(given);
+    int found[256];
+    int nf = 0, k, m;
+    const char *name;
+    int has, val;
+    if (longs) {
+        for (k = 0; longs[k].name; k++) {
+            size_t nl = strlen(longs[k].name);
+            if (nl == wlen && strncmp(longs[k].name, given, wlen) == 0) {
+                found[0] = k;
+                nf = 1;
+                break;
+            }
+        }
+        if (!nf) {
+            for (k = 0; longs[k].name; k++) {
+                if (strncmp(longs[k].name, given, wlen) == 0 && nf < 256)
+                    found[nf++] = k;
+            }
+            if (nf > 1 && !only) {
+                int keep = 1;
+                for (m = 1; m < nf; m++) {
+                    if (longs[found[m]].has_arg != longs[found[0]].has_arg ||
+                        longs[found[m]].flag != longs[found[0]].flag ||
+                        longs[found[m]].val != longs[found[0]].val)
+                        found[keep++] = found[m];
+                }
+                nf = keep;
+            }
+        }
+    }
+    if (nf > 1) {
+        if (say) {
+            opt_wr(prog);
+            opt_wr(": option '");
+            opt_wr(dash);
+            opt_wr(given);
+            opt_wr("' is ambiguous; possibilities:");
+            for (m = 0; m < nf; m++) {
+                opt_wr(" '");
+                opt_wr(dash);
+                opt_wr(longs[found[m]].name);
+                opt_wr("'");
+            }
+            opt_wr("\n");
+        }
+        opt_state.wrong = 0;
+        return opt_leave(63, i + 1);
+    }
+    if (!nf) {
+        if (only && dash[1] == 0 && strchr(spec, given[0])) return -2;
+        if (say) {
+            opt_wr(prog);
+            opt_wr(": unrecognized option '");
+            opt_wr(dash);
+            opt_wr(given);
+            opt_wr("'\n");
+        }
+        opt_state.wrong = 0;
+        return opt_leave(63, i + 1);
+    }
+    k = found[0];
+    name = longs[k].name;
+    has = longs[k].has_arg;
+    val = longs[k].val;
+    i++;
+    if (eq) {
+        if (!has) {
+            if (say) {
+                opt_wr(prog);
+                opt_wr(": option '");
+                opt_wr(dash);
+                opt_wr(name);
+                opt_wr("' doesn't allow an argument\n");
+            }
+            opt_state.wrong = val;
+            return opt_leave(63, i);
+        }
+        optarg = (char *)(eq + 1);
+    } else if (has == 1) {
+        if (i >= argc) {
+            if (say) {
+                opt_wr(prog);
+                opt_wr(": option '");
+                opt_wr(dash);
+                opt_wr(name);
+                opt_wr("' requires an argument\n");
+            }
+            opt_state.wrong = val;
+            return opt_leave(spec[0] == ':' ? 58 : 63, i);
+        }
+        optarg = argv[i];
+        i++;
+    }
+    if (index) *index = k;
+    if (longs[k].flag) {
+        *longs[k].flag = val;
+        val = 0;
+    }
+    return opt_leave(val, i);
+}
+
+static int opt_next(const char *prog, int argc, char **argv, const char *spec0,
+                     const struct wasm_option *longs, int *index, int only)
+{
+    int i = optind;
+    char order = spec0[0];
+    const char *spec = spec0;
+    int say;
+    if (argc < 1) return -1;
+    optarg = 0;
+    if (i == 0 || !opt_state.started) {
+        if (!i) i = 1;
+        opt_state.started = 1;
+        opt_state.rest = 0;
+        opt_state.first = i;
+        opt_state.last = i;
+    }
+    if (order == '+' || order == '-') spec = spec0 + 1;
+    else if (getenv("POSIXLY_CORRECT")) order = '+';
+    say = opterr && spec[0] != ':';
+    if (!opt_state.rest) {
+        if (opt_state.first > i) opt_state.first = i;
+        if (opt_state.last > i) opt_state.last = i;
+        if (order != '+' && order != '-') {
+            opt_behind(argv, i);
+            while (i < argc && (argv[i][0] != '-' || argv[i][1] == 0)) i++;
+            opt_state.last = i;
+        }
+        if (i < argc && argv[i][0] == '-' && argv[i][1] == '-' && argv[i][2] == 0) {
+            opt_behind(argv, i + 1);
+            opt_state.last = i = argc;
+        }
+        if (i >= argc)
+            return opt_leave(-1, opt_state.first != opt_state.last ? opt_state.first : i);
+        if (argv[i][0] != '-' || argv[i][1] == 0) {
+            if (order == '+') return opt_leave(-1, i);
+            optarg = argv[i];
+            return opt_leave(1, i + 1);
+        }
+        if (longs && (argv[i][1] == '-' ||
+                       (only && ((argv[i][1] && argv[i][2]) || !strchr(spec, argv[i][1]))))) {
+            int r = opt_long(prog, argc, argv, i, spec, longs, index, only, say);
+            if (r != -2) return r;
+        }
+        opt_state.rest = argv[i] + 1;
+    }
+    {
+        unsigned char uc = (unsigned char)*opt_state.rest;
+        int ch = uc > 127 ? (int)uc - 256 : (int)uc;
+        int k = -1;
+        opt_state.rest++;
+        if (uc && uc != ':' && uc != ';') {
+            const char *p = strchr(spec, uc);
+            if (p) k = (int)(p - spec);
+        }
+        if (!*opt_state.rest) {
+            opt_state.rest = 0;
+            i++;
+        }
+        if (k < 0) {
+            if (say) {
+                opt_wr(prog);
+                opt_wr(": invalid option -- '");
+                write_all(2, (const char *)&uc, 1);
+                opt_wr("'\n");
+            }
+            opt_state.wrong = ch;
+            return opt_leave(63, i);
+        }
+        if (spec[k + 1] == ':') {
+            const char *rest = opt_state.rest;
+            opt_state.rest = 0;
+            if (rest) {
+                optarg = (char *)rest;
+                i++;
+            } else if (spec[k + 2] != ':') {
+                if (i >= argc) {
+                    if (say) {
+                        opt_wr(prog);
+                        opt_wr(": option requires an argument -- '");
+                        write_all(2, (const char *)&uc, 1);
+                        opt_wr("'\n");
+                    }
+                    opt_state.wrong = ch;
+                    return opt_leave(spec[0] == ':' ? 58 : 63, i);
+                }
+                optarg = argv[i];
+                i++;
+            }
+        }
+        return opt_leave(ch, i);
+    }
+}
+
+__attribute__((weak)) int getopt(int argc, char **argv, const char *spec)
+{
+    return opt_next(argv && argc > 0 ? argv[0] : "", argc, argv, spec, 0, 0, 0);
+}
+
+__attribute__((weak)) int getopt_long(int argc, char **argv, const char *spec,
+                                      const struct wasm_option *longs, int *index)
+{
+    return opt_next(argv && argc > 0 ? argv[0] : "", argc, argv, spec, longs, index, 0);
+}
+
+__attribute__((weak)) int getopt_long_only(int argc, char **argv, const char *spec,
+                                           const struct wasm_option *longs, int *index)
+{
+    return opt_next(argv && argc > 0 ? argv[0] : "", argc, argv, spec, longs, index, 1);
+}
+
 extern void _exit(int);
 void exit(int status)
 {

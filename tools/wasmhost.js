@@ -224,8 +224,80 @@ function main() {
     } catch (e) { setErrno(e); return 0n; }
   }
 
+  const math1 = {
+    sin: Math.sin, cos: Math.cos, tan: Math.tan, asin: Math.asin, acos: Math.acos,
+    atan: Math.atan, sinh: Math.sinh, cosh: Math.cosh, tanh: Math.tanh,
+    exp: Math.exp, exp2: (x) => Math.pow(2, x), expm1: Math.expm1,
+    log: Math.log, log2: Math.log2, log10: Math.log10, log1p: Math.log1p,
+    sqrt: Math.sqrt, cbrt: Math.cbrt, fabs: Math.abs, ceil: Math.ceil,
+    floor: Math.floor, trunc: Math.trunc, round: Math.round, nearbyint: Math.round,
+    rint: Math.round, sign: Math.sign
+  };
+  const math2 = {
+    pow: Math.pow, atan2: Math.atan2, fmod: (x, y) => x % y,
+    hypot: (x, y) => Math.hypot(x, y), copysign: (x, y) => Math.sign(y) * Math.abs(x),
+    fmax: Math.max, fmin: Math.min
+  };
+  for (const k of Object.keys(math1)) math1[k + 'f'] = math1[k];
+  for (const k of Object.keys(math2)) math2[k + 'f'] = math2[k];
+
+  function atomicAccess(p, size, op) {
+    const dv = new DataView(memory.buffer);
+    const a = Number(p);
+    const big = size === 8;
+    const get = () => big ? dv.getBigUint64(a, true)
+      : size === 4 ? dv.getUint32(a, true) : size === 2 ? dv.getUint16(a, true) : dv.getUint8(a);
+    const set = (v) => {
+      if (big) dv.setBigUint64(a, BigInt.asUintN(64, BigInt(v)), true);
+      else if (size === 4) dv.setUint32(a, Number(v) >>> 0, true);
+      else if (size === 2) dv.setUint16(a, Number(v) & 0xffff, true);
+      else dv.setUint8(a, Number(v) & 0xff);
+    };
+    return { get, set, big };
+  }
+  function atomicOp(c, size, p, v, newVal) {
+    const m = atomicAccess(p, size);
+    const old = m.get();
+    let x, y;
+    if (m.big) { x = old; y = BigInt.asUintN(64, BigInt(v)); }
+    else { x = old; y = Number(v) >>> 0; }
+    let r;
+    if (c.includes('nand')) r = ~(x & y);
+    else if (c.includes('add')) r = x + y;
+    else if (c.includes('sub')) r = x - y;
+    else if (c.includes('or')) r = x | y;
+    else if (c.includes('xor')) r = x ^ y;
+    else if (c.includes('and')) r = x & y;
+    else r = y;                       // exchange
+    m.set(r);
+    return newVal ? m.get() : old;
+  }
+  function atomicCall(c) {
+    let m = /^__atomic_(load|store|compare_exchange|exchange|fetch_add|fetch_sub|fetch_or|fetch_xor|fetch_and|fetch_nand|add_fetch|sub_fetch|or_fetch|xor_fetch|and_fetch|nand_fetch)_([1248])$/.exec(c);
+    if (!m) return null;
+    const op = m[1], size = Number(m[2]);
+    if (op === 'load') return (p) => atomicAccess(p, size).get();
+    if (op === 'store') return (p, v) => { atomicAccess(p, size).set(v); return 0; };
+    if (op === 'compare_exchange') return (p, expected, v) => {
+      const cur = atomicAccess(p, size).get();
+      const exp = atomicAccess(expected, size).get();
+      const eq = size === 8 ? BigInt(cur) === BigInt(exp) : cur === exp;
+      if (eq) { atomicAccess(p, size).set(v); return 1; }
+      atomicAccess(expected, size).set(cur);
+      return 0;
+    };
+    const newVal = op.endsWith('_fetch');
+    return (p, v) => atomicOp(c, size, p, v, newVal);
+  }
+
   function callbacks(imp) {
     const c = imp.cfunc || imp.name;
+    const afn = atomicCall(c);
+    if (afn) return afn;
+    if (math1[c]) return (x) => (c.endsWith('f') && c !== 'f' ? Math.fround(math1[c](Number(x)))
+      : math1[c](Number(x)));
+    if (math2[c]) return (x, y) => (c.endsWith('f') ? Math.fround(math2[c](Number(x), Number(y)))
+      : math2[c](Number(x), Number(y)));
     switch (c) {
       case 'open': return (p, flags, mode) => jsOpen(readCStrBuf(p), Number(flags), Number(mode));
       case 'close': return (fd) => {
@@ -394,6 +466,12 @@ function main() {
       case '_exit': return (code) => { throw new ExitError(Number(code)); };
       case 'abort': return () => { throw new ExitError(134); };
       case 'atexit': return (fn) => { atexitFns.push(fn); return 0; };
+      case 'atomic_signal_fence': case 'atomic_thread_fence': return () => 0;
+      case 'atomic_flag_test_and_set': case 'atomic_flag_test_and_set_explicit':
+        return (p) => { const m = atomicAccess(p, 1); const old = m.get(); m.set(1); return old; };
+      case 'atomic_flag_clear': case 'atomic_flag_clear_explicit':
+        return (p) => { atomicAccess(p, 1).set(0); return 0; };
+      case '__atomic_is_lock_free': return (size) => [1, 2, 4, 8].includes(Number(size)) ? 1 : 0;
       case 'setvbuf': return () => 0;
       case 'setbuf': return () => 0;
       case 'setlinebuf': return () => 0;
@@ -562,7 +640,7 @@ function main() {
     if (!exp[entry]) throw new Error(`entry ${entry} is not exported`);
     const r = exp[entry](...args);
     if (meta.atexit && exp[meta.atexit]) exp[meta.atexit]();
-    code = Number(BigInt.asIntN(64, BigInt(r))) & 0xff;
+    code = r === undefined ? 0 : Number(BigInt.asIntN(64, BigInt(r))) & 0xff;
   } catch (e) {
     if (e instanceof ExitError) {
       code = e.code;

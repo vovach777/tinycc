@@ -68,12 +68,14 @@ def reason(text):
 o_diff = False
 
 
-def run_one(name, pytcc, libpy, cabi, tmp, materializer=None):
+def run_one(name, pytcc, libpy, cabi, tmp, materializer=None,
+             node=None, wasmhost=None, wasm_libc=None):
     src = os.path.join(t2, name + ".c")
     exe = os.path.join(tmp, name)
+    extra = [wasm_libc] if wasm_libc else []
     cc = [pytcc, "-nostdlib", "-nostdinc", "-I" + os.path.join(libpy, "libpy", "include"),
           "-I" + os.path.join(top, "include")] + FLAGS.get(name, []) + [src] \
-        + [os.path.join(t2, f) for f in MORE.get(name, [])] + [cabi, "-o", exe]
+        + [os.path.join(t2, f) for f in MORE.get(name, [])] + extra + [cabi, "-o", exe]
     if name in AGAIN:
         more = os.path.join(tmp, name + "-more.o")
         subprocess.run(cc[:5] + [AGAIN[name], "-c", src, "-o", more], check=True)
@@ -83,8 +85,9 @@ def run_one(name, pytcc, libpy, cabi, tmp, materializer=None):
         return "ERR compile", reason(r.stderr + r.stdout), r.stderr
     warnings = r.stderr               # tcc -run prints them before the program's output
     mat = materializer or os.path.join(top, "tools", "pymat.py")
+    use_node = os.path.basename(mat) == "wasmmat.py" and node and wasmhost
     if os.path.basename(mat) == "wasmmat.py":
-        mcmd = [sys.executable, mat, exe, "-o", exe + ".py"]
+        mcmd = [sys.executable, mat, exe, "-o", exe + (".wasm" if use_node else ".py")]
     else:
         mcmd = [sys.executable, mat, "--libpy", libpy, exe, "-o", exe + ".py"] + PYMAT.get(name, [])
     r = subprocess.run(mcmd, capture_output=True, text=True)
@@ -92,9 +95,14 @@ def run_one(name, pytcc, libpy, cabi, tmp, materializer=None):
         return "ERR " + os.path.basename(mat).replace(".py", ""), reason(r.stderr), r.stderr
     env = dict(os.environ, PYTHONPATH=libpy)
     try:
-        r = subprocess.run([sys.executable, exe + ".py"] + ARGS.get(name, []),
-                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                           errors="replace", env=env, cwd=t2, timeout=120)
+        if use_node:
+            r = subprocess.run([node, wasmhost, exe + ".wasm"] + ARGS.get(name, []),
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                               errors="replace", cwd=t2, timeout=120)
+        else:
+            r = subprocess.run([sys.executable, exe + ".py"] + ARGS.get(name, []),
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                               errors="replace", env=env, cwd=t2, timeout=120)
     except subprocess.TimeoutExpired:
         return "ERR run", "timeout 120 s", ""
     want = open(os.path.join(t2, name + ".expect"), errors="replace").read()
@@ -116,6 +124,12 @@ def main():
     ap.add_argument("--libpy", default=os.path.join(top, "lib", "py"))
     ap.add_argument("--materializer", default=None,
                     help="pymat.py (default) or wasmmat.py")
+    ap.add_argument("--node", default=None,
+                    help="run wasmmat programs in this node (with --wasmhost)")
+    ap.add_argument("--wasmhost", default=None,
+                    help="tools/wasmhost.js for --node")
+    ap.add_argument("--wasm-libc", default=None,
+                    help="wasm_libc.o to link into wasm programs")
     ap.add_argument("-v", action="store_true")
     ap.add_argument("tests", nargs="*")
     ap.add_argument("--diff", action="store_true", help="show the difference of a FAIL")
@@ -138,7 +152,8 @@ def main():
             if n in SKIP and not o.tests:
                 res[n] = ("SKIP", "", "")
                 continue
-            res[n] = run_one(n, o.py_tcc, o.libpy, cabi, tmp, o.materializer)
+            res[n] = run_one(n, o.py_tcc, o.libpy, cabi, tmp, o.materializer,
+                              o.node, o.wasmhost, o.wasm_libc)
             k, why, out = res[n]
             print(f"{k:12} {n}" + (f"  — {why}" if why else ""), flush=True)
             if o.v and k != "PASS":
