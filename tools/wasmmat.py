@@ -193,6 +193,8 @@ CMP_OPS = {"eq", "ne", "lt", "le", "gt", "ge"}
 
 MASK64 = (1 << 64) - 1
 STACK_SIZE = 1 << 20        # 1 MiB of frames (pymat: 16 KiB and a heap fallback)
+STACK_RESERVE = 1 << 16     # kept for malloc/free below a large frame
+FRAME_LIMIT = 256           # pymat's small stack array limit
 PAGE = 65536
 
 
@@ -417,6 +419,47 @@ class FuncGen:
         self.sj_act = None
         if self.sj_site_list:
             self.sj_act = self.new_local(I64)
+        # wasm VLA/alloca/heap-frame state (see docs/WASMGEN.md)
+        self.vla_sites = [i for i, ins in enumerate(fi.f.body)
+                           if ins.op in ("vla", "vlasize", "ld", "st")
+                           and ((ins.op in ("vla", "vlasize"))
+                                or (ins.op == "ld" and ins.args[0] == "sp")
+                                or (ins.op == "st" and len(ins.args) > 1
+                                    and ins.args[1] == "sp"))]
+        self.alloca_sites = []
+        if gen.cabi:
+            for i, ins in enumerate(fi.f.body):
+                if ins.op == "call" and len(ins.args) > 1 and ins.args[1].startswith("$"):
+                    if gen.cabi.get(int(ins.args[1][1:], 16)) == "alloca":
+                        self.alloca_sites.append(i)
+        self.entry_sp = None
+        self.heap_frame = None
+        self.vla_hs = None
+        self.vla_vp = None
+        self.vla_tmp = None
+        self.vla_rec = None
+        self.vla_level = None
+        self.vla_found = None
+        self.vla_cur = None
+        self.vla_marker = None
+        self.vla_mark_token = None
+        self.alloc_head = None
+        if gen.has_alloc:
+            self.entry_sp = self.new_local(I64)
+            self.heap_frame = self.new_local(I64)
+        if gen.needs_vla:
+            self.vla_hs = self.new_local(I64)
+            self.vla_vp = self.new_local(I64)
+            self.vla_tmp = self.new_local(I64)
+            self.vla_rec = self.new_local(I64)
+            self.vla_level = self.new_local(I64)
+            self.vla_found = self.new_local(I32)
+            self.vla_cur = self.new_local(I64)
+            self.vla_marker = self.new_local(I32)
+            self.vla_mark_token = self.new_local(I64)
+        if self.alloca_sites:
+            self.alloc_head = self.new_local(I64)
+            self.alloc_cur = self.new_local(I64)
 
     # ---- locals
     def new_local(self, vt):
@@ -647,7 +690,46 @@ class FuncGen:
         c = self.c
         c.gget(G_SP)
         c.set(self.fb)
-        if self.total > 0:
+        if self.total > 0 and self.gen.has_alloc:
+            # a frame that does not fit above the stack reserve goes to the
+            # heap: the program stack stays where the caller left it, so the
+            # C stack limit of wasm does not decide how deep C recursion goes
+            c.gget(G_SP)
+            c.set(self.entry_sp)
+            c.get(self.fb)
+            c.i64c(self.total)
+            c.op(I64_SUB)
+            c.set(self.sp0)
+            if self.f.name not in ("malloc", "free"):
+                c.get(self.sp0)
+                c.i64c(STACK_RESERVE)
+                c.op(I64_ADD)
+                c.gget(G_SL)
+                c.op(I64_LT_S)
+                c.op(IF, VOID)
+                c.i64c(self.total)
+                c.op(CALL)
+                c.u(self.gen.malloc_idx)
+                c.set(self.heap_frame)
+                c.get(self.heap_frame)
+                c.i64c(self.total)
+                c.op(I64_ADD)
+                c.set(self.fb)
+                c.get(self.heap_frame)
+                c.set(self.sp0)
+                c.op(ELSE)
+                c.get(self.sp0)
+                c.gset(G_SP)
+                c.op(END)
+            else:
+                c.get(self.sp0)
+                c.gset(G_SP)
+            for off in range(0, self.total, 8):
+                c.get(self.sp0)
+                c.op(I32_WRAP_I64)
+                c.i64c(0)
+                c.mem(I64_STORE, 3, off)
+        elif self.total > 0:
             c.get(self.fb)
             c.i64c(self.total)
             c.op(I64_SUB)
@@ -686,6 +768,59 @@ class FuncGen:
             c.u(self.gen.sj_enter_idx)
             c.set(self.sj_act)
 
+    def _free_vla_list(self):
+        if self.gen.free_idx is None:
+            return
+        c = self.c
+        c.op(BLOCK, VOID)
+        c.op(LOOP, VOID)
+        c.get(self.vla_hs)
+        c.op(I64_EQZ)
+        c.op(BR_IF)
+        c.u(1)
+        c.get(self.vla_hs)
+        c.set(self.vla_cur)
+        c.get(self.vla_cur)
+        c.op(I32_WRAP_I64)
+        c.mem(I64_LOAD, 3, 0)
+        c.set(self.vla_hs)
+        c.get(self.vla_cur)
+        c.op(I32_WRAP_I64)
+        c.mem(I64_LOAD, 3, 24)
+        c.op(CALL)
+        c.u(self.gen.free_idx)
+        c.get(self.vla_cur)
+        c.op(CALL)
+        c.u(self.gen.free_idx)
+        c.op(BR)
+        c.u(0)
+        c.op(END)
+        c.op(END)
+
+    def _free_alloca_list(self):
+        if self.gen.free_idx is None:
+            return
+        c = self.c
+        c.op(BLOCK, VOID)
+        c.op(LOOP, VOID)
+        c.get(self.alloc_head)
+        c.op(I64_EQZ)
+        c.op(BR_IF)
+        c.u(1)
+        c.get(self.alloc_head)
+        c.set(self.alloc_cur)
+        c.get(self.alloc_cur)
+        c.op(I32_WRAP_I64)
+        c.mem(I64_LOAD, 3, 0)
+        c.set(self.alloc_head)
+        c.get(self.alloc_cur)
+        c.op(CALL)
+        c.u(self.gen.free_idx)
+        c.op(BR)
+        c.u(0)
+        c.op(END)
+        c.op(END)
+
     def emit_epilogue(self):
         c = self.c
         if self.sj_act is not None:
@@ -694,8 +829,24 @@ class FuncGen:
             c.get(self.sj_act)
             c.op(CALL)
             c.u(self.gen.sj_leave_idx)
+        if self.vla_hs is not None:
+            self._free_vla_list()
+        if self.alloc_head is not None:
+            self._free_alloca_list()
+        if self.total > 0 and self.gen.has_alloc:
+            c.get(self.heap_frame)
+            c.op(I64_EQZ)
+            c.op(I32_EQZ)
+            c.op(IF, VOID)
+            c.get(self.heap_frame)
+            c.op(CALL)
+            c.u(self.gen.free_idx)
+            c.op(END)
         if self.total > 0:
-            c.get(self.fb)
+            if self.gen.has_alloc:
+                c.get(self.entry_sp)
+            else:
+                c.get(self.fb)
             c.gset(G_SP)
 
     def emit_return_default(self):
@@ -1047,6 +1198,298 @@ class FuncGen:
             self.emit_return_default()
         c.op(END)
 
+    # ---- VLA / alloca helpers
+    def _emit_vla_resolve_marker(self):
+        c = self.c
+        if self.vla_marker is None:
+            return
+        c.get(self.vla_marker)
+        c.op(IF, VOID)
+        c.get(self.vla_mark_token)
+        c.set(self.vla_tmp)
+        self._emit_vla_back()
+        c.op(END)
+
+    def _emit_vla_goto(self):
+        c = self.c
+        # a goto does not free the arrays it may still need at its target:
+        # keep the list, remember the token, and resolve it at the next use.
+        c.get(self.vla_tmp)
+        c.set(self.vla_level)
+        c.get(self.vla_hs)
+        c.set(self.vla_cur)
+        c.op(BLOCK, VOID)
+        c.op(LOOP, VOID)
+        c.get(self.vla_cur)
+        c.op(I64_EQZ)
+        c.op(BR_IF)
+        c.u(1)
+        c.get(self.vla_cur)
+        c.op(I32_WRAP_I64)
+        c.mem(I64_LOAD, 3, 8)
+        c.get(self.vla_tmp)
+        c.op(I64_EQ)
+        c.op(IF, VOID)
+        c.get(self.vla_cur)
+        c.op(I32_WRAP_I64)
+        c.mem(I64_LOAD, 3, 16)
+        c.set(self.vla_level)
+        c.op(BR)
+        c.u(2)
+        c.op(END)
+        c.get(self.vla_cur)
+        c.op(I32_WRAP_I64)
+        c.mem(I64_LOAD, 3, 0)
+        c.set(self.vla_cur)
+        c.op(BR)
+        c.u(0)
+        c.op(END)
+        c.op(END)
+        c.get(self.vla_level)
+        c.gset(G_SP)
+        c.i32c(1)
+        c.set(self.vla_marker)
+        c.get(self.vla_tmp)
+        c.set(self.vla_mark_token)
+
+    def _emit_vla(self, ins):
+        c = self.c
+        a = ins.args
+        align = max(int(a[2][1:]), 16)
+        self._emit_vla_resolve_marker()
+        # p = (sp - n) & -align
+        c.gget(G_SP)
+        self.push_int(a[1])
+        c.op(I64_SUB)
+        c.i64c(-align)
+        c.op(I64_AND)
+        c.set(self.vla_tmp)
+        if self.gen.malloc_idx is None:
+            # no allocator linked: stack only, like a fixed frame
+            c.get(self.vla_tmp)
+            c.gget(G_SL)
+            c.op(I64_LT_S)
+            c.op(IF, VOID, UNREACHABLE, END)
+            c.get(self.vla_tmp)
+            c.gset(G_SP)
+            c.set(self.vla_vp)
+            return
+        # stack if n <= FRAME_LIMIT and p >= stack_limit
+        self.push_int(a[1])
+        c.i64c(FRAME_LIMIT)
+        c.op(I64_LE_S)
+        c.get(self.vla_tmp)
+        c.gget(G_SL)
+        c.op(I64_GE_S)
+        c.op(I32_AND)
+        c.op(IF, VOID)
+        c.get(self.vla_tmp)
+        c.gset(G_SP)
+        c.get(self.vla_tmp)
+        c.set(self.vla_vp)
+        c.op(ELSE)
+        # heap: block = malloc(n + align)
+        self.push_int(a[1])
+        c.i64c(align)
+        c.op(I64_ADD)
+        c.op(CALL)
+        c.u(self.gen.malloc_idx)
+        c.set(self.vla_rec)          # block
+        c.get(self.vla_rec)
+        c.op(I64_EQZ)
+        c.op(IF, VOID, UNREACHABLE, END)
+        # p = (block + align - 1) & -align
+        c.get(self.vla_rec)
+        c.i64c(align - 1)
+        c.op(I64_ADD)
+        c.i64c(-align)
+        c.op(I64_AND)
+        c.set(self.vla_tmp)
+        c.get(self.vla_tmp)
+        c.set(self.vla_vp)
+        # record: [next, array, level, block]
+        c.i64c(32)
+        c.op(CALL)
+        c.u(self.gen.malloc_idx)
+        c.set(self.vla_cur)
+        c.get(self.vla_cur)
+        c.op(I64_EQZ)
+        c.op(IF, VOID, UNREACHABLE, END)
+        c.get(self.vla_cur)
+        c.op(I32_WRAP_I64)
+        c.get(self.vla_hs)
+        c.mem(I64_STORE, 3, 0)
+        c.get(self.vla_cur)
+        c.op(I32_WRAP_I64)
+        c.get(self.vla_vp)
+        c.mem(I64_STORE, 3, 8)
+        c.get(self.vla_cur)
+        c.op(I32_WRAP_I64)
+        c.gget(G_SP)
+        c.mem(I64_STORE, 3, 16)
+        c.get(self.vla_cur)
+        c.op(I32_WRAP_I64)
+        c.get(self.vla_rec)
+        c.mem(I64_STORE, 3, 24)
+        c.get(self.vla_cur)
+        c.set(self.vla_hs)
+        c.op(END)
+
+    def _emit_vla_save(self):
+        c = self.c
+        self._emit_vla_resolve_marker()
+        c.gget(G_SP)
+        c.set(self.vla_tmp)
+        if self.gen.free_idx is None:
+            return
+        c.get(self.vla_hs)
+        c.op(I64_EQZ)
+        c.op(I32_EQZ)
+        c.op(IF, VOID)
+        c.get(self.vla_hs)
+        c.op(I32_WRAP_I64)
+        c.mem(I64_LOAD, 3, 16)
+        c.gget(G_SP)
+        c.op(I64_EQ)
+        c.op(IF, VOID)
+        c.get(self.vla_hs)
+        c.op(I32_WRAP_I64)
+        c.mem(I64_LOAD, 3, 8)
+        c.set(self.vla_tmp)
+        c.op(END)
+        c.op(END)
+
+    def _emit_vla_back(self):
+        c = self.c
+        c.i32c(0)
+        c.set(self.vla_marker)
+        if self.gen.free_idx is None:
+            c.get(self.vla_tmp)
+            c.gset(G_SP)
+            return
+        # find the array (or the saved sp) in the heap records
+        c.get(self.vla_tmp)
+        c.set(self.vla_level)
+        c.i32c(0)
+        c.set(self.vla_found)
+        c.get(self.vla_hs)
+        c.set(self.vla_cur)
+        c.op(BLOCK, VOID)
+        c.op(LOOP, VOID)
+        c.get(self.vla_cur)
+        c.op(I64_EQZ)
+        c.op(BR_IF)
+        c.u(1)
+        c.get(self.vla_cur)
+        c.op(I32_WRAP_I64)
+        c.mem(I64_LOAD, 3, 8)
+        c.get(self.vla_tmp)
+        c.op(I64_EQ)
+        c.op(IF, VOID)
+        c.get(self.vla_cur)
+        c.op(I32_WRAP_I64)
+        c.mem(I64_LOAD, 3, 16)
+        c.set(self.vla_level)
+        c.i32c(1)
+        c.set(self.vla_found)
+        c.op(BR)
+        c.u(2)
+        c.op(END)
+        c.get(self.vla_cur)
+        c.op(I32_WRAP_I64)
+        c.mem(I64_LOAD, 3, 0)
+        c.set(self.vla_cur)
+        c.op(BR)
+        c.u(0)
+        c.op(END)
+        c.op(END)
+        # free the records newer than the target
+        c.op(BLOCK, VOID)
+        c.op(LOOP, VOID)
+        c.get(self.vla_hs)
+        c.op(I64_EQZ)
+        c.op(BR_IF)
+        c.u(1)
+        c.get(self.vla_found)
+        c.op(IF, VOID)
+        c.get(self.vla_hs)
+        c.op(I32_WRAP_I64)
+        c.mem(I64_LOAD, 3, 8)
+        c.get(self.vla_tmp)
+        c.op(I64_EQ)
+        c.op(IF, VOID)
+        c.op(BR)
+        c.u(3)
+        c.op(END)
+        c.op(ELSE)
+        c.get(self.vla_hs)
+        c.op(I32_WRAP_I64)
+        c.mem(I64_LOAD, 3, 16)
+        c.get(self.vla_tmp)
+        c.op(I64_GT_S)
+        c.op(IF, VOID)
+        c.op(BR)
+        c.u(3)
+        c.op(END)
+        c.op(END)
+        c.get(self.vla_hs)
+        c.set(self.vla_cur)
+        c.get(self.vla_cur)
+        c.op(I32_WRAP_I64)
+        c.mem(I64_LOAD, 3, 0)
+        c.set(self.vla_hs)
+        c.get(self.vla_cur)
+        c.op(I32_WRAP_I64)
+        c.mem(I64_LOAD, 3, 24)
+        c.op(CALL)
+        c.u(self.gen.free_idx)
+        c.get(self.vla_cur)
+        c.op(CALL)
+        c.u(self.gen.free_idx)
+        c.op(BR)
+        c.u(0)
+        c.op(END)
+        c.op(END)
+        c.get(self.vla_level)
+        c.gset(G_SP)
+
+    def _emit_alloca(self, ins):
+        c = self.c
+        if self.gen.malloc_idx is None:
+            # no allocator linked: stack only
+            c.gget(G_SP)
+            c.get(self.arg_i(0))
+            c.op(I64_SUB)
+            c.i64c(-16)
+            c.op(I64_AND)
+            c.set(self.alloc_cur)
+            c.get(self.alloc_cur)
+            c.gget(G_SL)
+            c.op(I64_LT_S)
+            c.op(IF, VOID, UNREACHABLE, END)
+            c.get(self.alloc_cur)
+            c.gset(G_SP)
+            c.get(self.alloc_cur)
+            return
+        c.get(self.arg_i(0))
+        c.i64c(16)
+        c.op(I64_ADD)
+        c.op(CALL)
+        c.u(self.gen.malloc_idx)
+        c.set(self.alloc_cur)
+        c.get(self.alloc_cur)
+        c.op(I64_EQZ)
+        c.op(IF, VOID, UNREACHABLE, END)
+        c.get(self.alloc_cur)
+        c.op(I32_WRAP_I64)
+        c.get(self.alloc_head)
+        c.mem(I64_STORE, 3, 0)
+        c.get(self.alloc_cur)
+        c.set(self.alloc_head)
+        c.get(self.alloc_cur)
+        c.i64c(16)
+        c.op(I64_ADD)
+
     def emit_insn(self, ins):
         op, ty, a = ins.op, ins.ty, ins.args
         c = self.c
@@ -1070,7 +1513,17 @@ class FuncGen:
             return
         if op == "ld":
             if a[0] == "sp":
-                raise WasmError(f"{self.f.name}: VLA (ld sp) is not supported in wasm")
+                if self.vla_hs is None:
+                    raise WasmError(f"{self.f.name}: VLA (ld sp) without a VLA")
+                base = a[1].strip("[]")
+                self.push_addr(base)
+                c.mem(I64_LOAD, 3, 0)
+                c.set(self.vla_tmp)
+                if self.insn_index and self.f.body[self.insn_index - 1].op == ".goto":
+                    self._emit_vla_goto()
+                else:
+                    self._emit_vla_back()
+                return
             base = a[1].strip("[]")
             self.push_addr(base)
             if ty in FLOAT_TYPES:
@@ -1091,7 +1544,18 @@ class FuncGen:
             return
         if op == "st":
             if a[1] == "sp":
-                raise WasmError(f"{self.f.name}: VLA (st sp) is not supported in wasm")
+                if self.vla_hs is None:
+                    raise WasmError(f"{self.f.name}: VLA (st sp) without a VLA")
+                base = a[0].strip("[]")
+                if self.insn_index and self.f.body[self.insn_index - 1].op == "vla":
+                    self.push_addr(base)
+                    c.get(self.vla_vp)
+                else:
+                    self._emit_vla_save()
+                    self.push_addr(base)
+                    c.get(self.vla_tmp)
+                c.mem(I64_STORE, 3, 0)
+                return
             base = a[0].strip("[]")
             self.push_addr(base)
             if ty in FLOAT_TYPES:
@@ -1108,6 +1572,15 @@ class FuncGen:
                 store = {8: I64_STORE8, 16: I64_STORE16, 32: I64_STORE32,
                          64: I64_STORE}[bits]
                 c.mem(store, log2(bits // 8), 0)
+            return
+        if op == "vlasize":
+            self.push_int(a[1])
+            self.push_int(a[2])
+            c.op(I64_MUL)
+            c.set(self.ilocal(a[0]))
+            return
+        if op == "vla":
+            self._emit_vla(ins)
             return
         if op == "addr":
             ref = a[1]
@@ -1387,6 +1860,14 @@ class FuncGen:
             if self.insn_index in self.sj_map:
                 self.emit_setjmp(self.sj_map[self.insn_index])
                 return
+            if self.gen.cabi.get(addr) == "alloca" and self.alloc_head is not None:
+                self._emit_alloca(ins)
+                if ty in ("void", ""):
+                    self.c.op(DROP)
+                else:
+                    self.norm_int(ty)
+                    self.c.set(self.ilocal(dst))
+                return
             callee_fi = self.gen.fi_by_addr.get(addr)
             if callee_fi is None:
                 # a LibPy C function: a wasm import with the call site's signature
@@ -1523,6 +2004,21 @@ class WasmGen:
                     if nm:
                         self.cabi[sec["addr"] + pos] = nm.decode()
                     pos += len(nm) + 1
+        self.cabi_by_name = {nm: addr for addr, nm in self.cabi.items()}
+        self.needs_vla = any(
+            ins.op in ("vla", "vlasize")
+            or (ins.op == "ld" and ins.args and ins.args[0] == "sp")
+            or (ins.op == "st" and len(ins.args) > 1 and ins.args[1] == "sp")
+            for f in self.funcs for ins in f.body)
+        self.has_alloca = any(
+            ins.op == "call" and len(ins.args) > 1 and ins.args[1].startswith("$")
+            and self.cabi.get(int(ins.args[1][1:], 16)) == "alloca"
+            for f in self.funcs for ins in f.body)
+        self.has_alloc = False
+        self.malloc_idx = None
+        self.free_idx = None
+        self.malloc_imp_idx = None
+        self.free_imp_idx = None
         self.types = []
         self.type_map = {}
         self.fis = []
@@ -1611,6 +2107,10 @@ class WasmGen:
                                 # a setjmp site: compiled inline and resumed by
                                 # the longjmp check, not a host call
                                 continue
+                            if nm == "alloca":
+                                # alloca is compiled to a heap allocation by
+                                # wasmmat, not a host call
+                                continue
                             keys = sorted(cur)
                             if keys != list(range(len(keys))):
                                 raise WasmError(
@@ -1633,6 +2133,43 @@ class WasmGen:
                                 imports.append(imp)
                                 import_of[key] = imp
                     cur = {}
+        # malloc/free for VLA, alloca and large stack frames: use the
+        # program's own malloc/free when it has them (wasm_libc), otherwise
+        # the LibPy C functions, otherwise leave the old fixed stack only.
+        defined = set(self.by_name)
+        need_alloc = (self.needs_vla or self.has_alloca
+                       or ("malloc" in defined and "free" in defined))
+        can_alloc = all((nm in defined or nm in self.cabi_by_name)
+                         for nm in ("malloc", "free"))
+        if need_alloc and can_alloc:
+            for nm, params, result in (("malloc", ["u64"], "u64"),
+                                        ("free", ["u64"], "void")):
+                if nm in defined:
+                    continue
+                existing = None
+                for imp in imports:
+                    if imp.cfunc == nm and imp.argtypes == params and imp.result == result:
+                        existing = imp
+                        break
+                if existing is not None:
+                    if nm == "malloc": self.malloc_imp_idx = existing.idx
+                    else: self.free_imp_idx = existing.idx
+                    continue
+                addr = self.cabi_by_name[nm]
+                wparams = [I64 for _ in params]
+                wres = [] if result in ("void", "") else [I64]
+                tidx = self.intern_type(wparams, wres)
+                n = taken.get(nm, 0)
+                taken[nm] = n + 1
+                name = nm if n == 0 else f"{nm}${n}"
+                imp = Import(len(imports), name, nm, list(params), result,
+                              wparams, wres, tidx)
+                imports.append(imp)
+                if nm == "malloc": self.malloc_imp_idx = imp.idx
+                else: self.free_imp_idx = imp.idx
+            self.has_alloc = True
+        else:
+            self.has_alloc = False
         if self.has_sj:
             for nm, cfunc, params, result in (
                     ("__sj_enter", "sj_enter", [], "i64"),
@@ -1672,6 +2209,14 @@ class WasmGen:
             tidx = self.intern_type(wparams, [res_vt] if res_vt is not None else [])
             self.fis.append(FInfo(f, nimports + idx, result_ir, wparams, res_vt, tidx))
         self.fi_by_addr = {fi.f.addr: fi for fi in self.fis}
+        if self.has_alloc:
+            self.malloc_idx = self.malloc_imp_idx
+            self.free_idx = self.free_imp_idx
+            for fi in self.fis:
+                if fi.f.name == "malloc":
+                    self.malloc_idx = fi.idx
+                elif fi.f.name == "free":
+                    self.free_idx = fi.idx
         nfuncs = len(self.funcs)
         # helper type indices
         if self.has_indirect:
