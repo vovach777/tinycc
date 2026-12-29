@@ -4,6 +4,8 @@
 #  1. tcc for x86-64, compiled by py-tcc, materialized by wasmmat and run in node
 #     (tools/wasmhost.js), writes the same objects as its native twin:
 #     hello.o, tcc.o, foldub.o.
+#  2. the same for tcc with target PY (-DTCC_TARGET_PY): the object emitted by
+#     the wasm tcc is byte for byte the object emitted by native py-tcc.
 set -e
 here=$(cd "$(dirname "$0")" && pwd)
 top=$(cd "$here/../.." && pwd)
@@ -19,6 +21,7 @@ INC="-nostdinc -I$LIBPY/libpy/include -I$top/include"
 CFG="-I$top -DONE_SOURCE=1 -DCONFIG_TCC_STATIC
      -DCONFIG_TCC_SEMLOCK=0 -DCONFIG_TCC_BACKTRACE=0 -DCONFIG_TCC_BCHECK=0"
 X86="$CFG -DTCC_TARGET_X86_64 -DTCC_USING_DOUBLE_FOR_LDOUBLE"
+PYCFG="$CFG -DTCC_TARGET_PY"
 export PYTHONPATH="$top/tools:$LIBPY"
 
 mkdir -p "$t"
@@ -37,6 +40,8 @@ if [ -z "$wasm_libc" ]; then
 fi
 $PYTCC -nostdlib $INC $X86 "$top/tcc.c" "$wasm_libc" "$libpy_a" -o "$t/tcc.elf"
 $PYMAT "$t/tcc.elf" -o "$t/tcc.wasm"
+$PYTCC -nostdlib $INC $PYCFG "$top/tcc.c" "$wasm_libc" "$libpy_a" -o "$t/tccpy.elf"
+$PYMAT "$t/tccpy.elf" -o "$t/tccpy.wasm"
 
 same() {    # <name> <compiler arguments>: one .o from both compilers
     n=$1; shift
@@ -48,4 +53,9 @@ echo 'int f(int a, int b) { return a * b + 3; }' > "$t/hello.c"
 same hello -c "$t/hello.c"
 same tcc -U__x86_64__ $X86 -c "$top/tcc.c"
 same foldub -c "$here/foldub.c"
-echo "PASS selfhost wasm: hello.o, tcc.o ($(wc -c < "$t/tcc.p.o") bytes), foldub.o as the native tcc"
+
+# tcc in wasm with target PY: an object for a Python-target tcc, byte for byte as py-tcc
+$PYTCC -c -w -nostdlib $INC $PYCFG "$top/tcc.c" -o "$t/tccpy.r.o"
+$NODE "$WASMHOST" "$t/tccpy.wasm" -c -w -nostdlib $INC $PYCFG "$top/tcc.c" -o "$t/tccpy.p.o"
+cmp "$t/tccpy.r.o" "$t/tccpy.p.o" || { echo "FAIL selfhost wasm: tcc target PY object"; exit 1; }
+echo "PASS selfhost wasm: hello.o, tcc.o ($(wc -c < "$t/tcc.p.o") bytes), foldub.o, target PY tcc.o ($(wc -c < "$t/tccpy.p.o") bytes) as the native tcc"

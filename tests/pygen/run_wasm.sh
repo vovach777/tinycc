@@ -151,6 +151,40 @@ if ! $PYTCC -c -w "$top/lib/wasm/wasm_libc.c" -o "$t/wasm_libc.o"; then
 fi
 LCC="$PYTCC -w -nostdlib -nostdinc -I$LIBPY/libpy/include -I$top/include"
 
+# C library: the fixed printf/strtol/strings program and a generated one with
+# random numbers and formats (fixed seed), both against gcc: stdout, stderr, exit code
+if $CC -w -O0 "$here/libc_cmp.c" -o "$t/libc_cmp_ref" &&
+   $LCC "$here/libc_cmp.c" "$t/wasm_libc.o" "$t/libpy.a" -o "$t/libc_cmp.elf" &&
+   $WASMMAT "$t/libc_cmp.elf" -o "$t/libc_cmp.wasm"; then
+    rc=0; "$t/libc_cmp_ref" > "$t/libc_cmp_ref.txt" 2> "$t/libc_cmp_ref.err" || rc=$?
+    rc2=0; run_wasm "$t/libc_cmp.wasm" > "$t/libc_cmp.txt" 2> "$t/libc_cmp.err" || rc2=$?
+    if [ "$rc" = "$rc2" ] && cmp -s "$t/libc_cmp_ref.txt" "$t/libc_cmp.txt" &&
+       cmp -s "$t/libc_cmp_ref.err" "$t/libc_cmp.err"; then
+        ok "libc_cmp (exit $rc2)"
+    else
+        no "libc_cmp (exit $rc2, gcc $rc)"
+    fi
+else
+    no "libc_cmp (compile/materialize)"
+fi
+
+if $PY "$here/gen_libc_fmt.py" "$t/libc_fmt.c" &&
+   $CC -w -O0 "$t/libc_fmt.c" -o "$t/libc_fmt_ref" &&
+   "$t/libc_fmt_ref" > "$t/libc_fmt_ref.txt" 2> "$t/libc_fmt_ref.err" &&
+   $LCC "$t/libc_fmt.c" "$t/wasm_libc.o" "$t/libpy.a" -o "$t/libc_fmt.elf" &&
+   $WASMMAT "$t/libc_fmt.elf" -o "$t/libc_fmt.wasm"; then
+    rc2=0; run_wasm "$t/libc_fmt.wasm" > "$t/libc_fmt.txt" 2> "$t/libc_fmt.err" || rc2=$?
+    if [ "$rc2" = 0 ] && cmp -s "$t/libc_fmt_ref.txt" "$t/libc_fmt.txt" &&
+       cmp -s "$t/libc_fmt_ref.err" "$t/libc_fmt.err"; then
+        ok "libc printf/strtol/strings fuzz"
+    else
+        no "libc printf/strtol/strings fuzz (exit $rc2)"
+        diff -u "$t/libc_fmt_ref.txt" "$t/libc_fmt.txt" | head -40
+    fi
+else
+    no "libc printf/strtol/strings fuzz (compile/materialize)"
+fi
+
 # the same grid and control-flow fuzz as a whole program that prints the table itself
 if $PYTCC -w -nostdlib -nostdinc -I"$LIBPY/libpy/include" -I"$top/include" -I"$t" "$t/fuzz_ref.c" \
         "$t/wasm_libc.o" "$t/libpy.a" -o "$t/fuzz_w.elf" &&
@@ -395,7 +429,7 @@ fi
 
 # tcc in wasm compiling hello.c, tcc.c and foldub.c byte by byte as its native twin
 if PYTCC="$PYTCC" sh "$here/selfhost_wasm.sh" "$t/sh" "$t/libpy.a" "$t/wasm_libc.o"; then
-    ok "selfhost wasm: hello.o, tcc.o, foldub.o"
+    ok "selfhost wasm: hello.o, tcc.o, foldub.o, target PY tcc.o"
 else
     no "selfhost wasm"
 fi
