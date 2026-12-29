@@ -14,10 +14,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const util = require('util');
-
-class ExitError extends Error {
-  constructor(code) { super('exit ' + code); this.code = code & 0xff; }
-}
+const { Scheduler, Process, Pipe, ExitError, TerminateError } = require(path.join(__dirname, 'wasmproc.js'));
 
 function readMeta(data) {
   let pos = 8;
@@ -46,6 +43,22 @@ function readMeta(data) {
   throw new Error('no wasmgen metadata section in the wasm module');
 }
 
+// A forked child starts from a freshly instantiated module: its static data
+// already equals the parent's initial image.  Copy only the 64 KiB pages the
+// parent changed since then; untouched (mostly zero) pages stay lazy, which
+// keeps a fork's memory proportional to what the parent actually uses.
+function copyChangedPages(srcMem, dstMem, nbytes) {
+  const src = Buffer.from(srcMem.buffer, 0, nbytes);
+  const dst = Buffer.from(dstMem.buffer, 0, nbytes);
+  const PAGE = 65536;
+  for (let off = 0; off < nbytes; off += PAGE) {
+    const end = Math.min(off + PAGE, nbytes);
+    const a = src.subarray(off, end);
+    const b = dst.subarray(off, end);
+    if (!a.equals(b)) a.copy(b);
+  }
+}
+
 function main() {
   if (process.argv.length < 3) {
     console.error('usage: node wasmhost.js program.wasm [args...]');
@@ -53,10 +66,14 @@ function main() {
   }
   const wasmPath = process.argv[2];
   const progArgs = process.argv.slice(3);
-  const bytes = fs.readFileSync(wasmPath);
-  const meta = readMeta(bytes);
+  const rootBytes = fs.readFileSync(wasmPath);
+  const rootMeta = readMeta(rootBytes);
+  const rootModule = { bytes: rootBytes, meta: rootMeta, module: new WebAssembly.Module(rootBytes), name: wasmPath };
 
+  let meta = rootMeta;
   let memory = null;   // the module's own linear memory, once instantiated
+  let sched = null;
+  let currentProc = null;
 
   // scratch arena above the module's initial memory (its stack is below that)
   let scratchBase = meta.memory_pages * 65536;
@@ -100,6 +117,18 @@ function main() {
     while (e < u8.length && u8[e] !== 0) e++;
     return Buffer.from(u8.subarray(a, e));
   }
+  function readPtrArray(addr) {
+    const arr = [];
+    if (!Number(addr)) return arr;
+    const dv = new DataView(memory.buffer);
+    const u8 = new Uint8Array(memory.buffer);
+    for (let p = Number(addr); p + 8 <= u8.length; p += 8) {
+      const v = dv.getBigUint64(p, true);
+      if (v === 0n) break;
+      arr.push(readCStr(v));
+    }
+    return arr;
+  }
   function writeI32(addr, v) {
     new DataView(memory.buffer).setInt32(Number(addr), v, true);
   }
@@ -110,9 +139,11 @@ function main() {
   let errnoAddr = 0;
   let lastErrno = 0;
   let ctimePtr = 0;
-  const fdFlags = new Map();
-  const mmapMaps = new Map();
-  const dirState = new Map();
+  let fdFlags = new Map();
+  let mmapMaps = new Map();
+  let dirState = new Map();
+  let cwd = '/';
+  let env = new Map();
   function errnoOf(e) {
     if (e && e.code && os.constants.errno[e.code] !== undefined)
       return os.constants.errno[e.code];
@@ -126,64 +157,94 @@ function main() {
     return -1;
   }
 
-  const fds = new Map();   // node fd -> { nodeFd, pos, refs } for opened descriptors
-  const fdAlias = new Map();   // logical fd -> shared state (dup/dup2)
+  let fdTable = new Map();   // logical fd -> shared { kind, nodeFd|pipe, pos, flags, refs }
 
-  function stateOf(fd) {
-    if (fdAlias.has(fd)) return fdAlias.get(fd);
-    if (fds.has(fd)) return fds.get(fd);
-    return null;
+  function resolvePath(p) {
+    // callers pass either a JS string or a Buffer (readCStrBuf)
+    if (Buffer.isBuffer(p)) p = p.toString('utf8');
+    return path.resolve(cwd || '/', p);
+  }
+  function resolvePathBuf(p) {
+    // may be a Buffer, a JS string, or a raw wasm pointer (BigInt)
+    if (typeof p === 'bigint' || typeof p === 'number') return resolvePath(readCStr(p));
+    if (Buffer.isBuffer(p)) return resolvePath(p.toString('utf8'));
+    return resolvePath(String(p));
   }
 
-  function resolveFd(fd) {
-    const st = stateOf(fd);
-    return st ? st.nodeFd : fd;
+  function allocFd() {
+    let n = 0;
+    while (fdTable.has(n)) n++;
+    return n;
   }
 
-  function fdPosition(fd) {
-    const st = stateOf(fd);
-    return st ? st.pos : null;
+  function installFdObj(fd, obj) {
+    obj.refs++;
+    fdTable.set(fd, obj);
+    return fd;
   }
 
-  function newFdState(nodeFd, pos, refs) {
-    return { nodeFd, pos, refs };
-  }
-
-  function dropFdRef(st) {
-    if (!st || st.refs === undefined) return;
-    st.refs--;
-    if (st.refs <= 0 && st.nodeFd > 2) {
-      try { fs.closeSync(st.nodeFd); } catch (e) {}
+  function dropFdRef(obj) {
+    if (!obj) return;
+    obj.refs--;
+    if (obj.refs > 0) return;
+    if (obj.kind === 'pipe') {
+      if (obj.readable) obj.pipe.removeReader();
+      if (obj.writable) obj.pipe.removeWriter();
+    } else if (obj.kind === 'file' && obj.nodeFd > 2) {
+      try { fs.closeSync(obj.nodeFd); } catch (e) {}
     }
+  }
+
+  function fileFd(fd) {
+    const obj = fdTable.get(fd);
+    return obj && obj.kind === 'file' ? obj : null;
+  }
+  function pipeFd(fd) {
+    const obj = fdTable.get(fd);
+    return obj && obj.kind === 'pipe' ? obj : null;
+  }
+  function resolveFd(fd) {
+    const o = fileFd(fd);
+    return o ? o.nodeFd : fd;
   }
 
   function jsOpen(p, flags, mode) {
     try {
-      const fd = fs.openSync(p, flags, mode || 0o666);
-      // seekable descriptors keep their position here, so lseek() works
-      fds.set(fd, newFdState(fd, 0, 1));
+      const pstr = typeof p === 'string' ? p : (Buffer.isBuffer(p) ? p.toString('utf8') : readCStr(p));
+      const dfd = devFdNumber(pstr);
+      if (dfd !== null) {
+        const obj = fdTable.get(dfd);
+        if (!obj) { setErrno(2); return -1; }
+        const fd = installFdObj(allocFd(), obj);
+        if (Number(flags) & 0o2000000) fdFlags.set(fd, 1);  // O_CLOEXEC
+        return fd;
+      }
+      const nf = fs.openSync(resolvePath(pstr), flags, mode || 0o666);
+      const obj = { kind: 'file', nodeFd: nf, pos: 0, flags: Number(flags) || 0, refs: 0 };
+      const fd = installFdObj(allocFd(), obj);
+      if (Number(flags) & 0o2000000) fdFlags.set(fd, 1);  // O_CLOEXEC
       return fd;
     } catch (e) { return setErrno(e); }
   }
   function jsRead(fd, buf, off, len) {
-    const st = stateOf(fd);
-    const nf = st ? st.nodeFd : fd;
-    const pos = st ? st.pos : null;
+    const st = fileFd(fd);
+    if (!st) { setErrno(9); return -1; }
+    const pos = st.pos;
     try {
-      if (pos === null) return fs.readSync(nf, buf, off, len, null);
-      const n = fs.readSync(nf, buf, off, len, pos);
-      if (n > 0 && st) st.pos = pos + n;
+      if (pos === null) return fs.readSync(st.nodeFd, buf, off, len, null);
+      const n = fs.readSync(st.nodeFd, buf, off, len, pos);
+      if (n > 0) st.pos = pos + n;
       return n;
     } catch (e) { return setErrno(e); }
   }
   function jsWrite(fd, buf, off, len) {
-    const st = stateOf(fd);
-    const nf = st ? st.nodeFd : fd;
-    const pos = st ? st.pos : null;
+    const st = fileFd(fd);
+    if (!st) { setErrno(9); return -1; }
+    const pos = st.pos;
     try {
-      if (pos === null) return fs.writeSync(nf, buf, off, len, null);
-      const n = fs.writeSync(nf, buf, off, len, pos);
-      if (n > 0 && st) st.pos = pos + n;
+      if (pos === null) return fs.writeSync(st.nodeFd, buf, off, len, null);
+      const n = fs.writeSync(st.nodeFd, buf, off, len, pos);
+      if (n > 0) st.pos = pos + n;
       return n;
     } catch (e) { return setErrno(e); }
   }
@@ -209,9 +270,32 @@ function main() {
     writeBytes(addr, b);
   }
 
+  function devFdNumber(p) {
+    const m = /^\/dev\/fd\/(\d+)$/.exec(String(p));
+    return m ? Number(m[1]) : null;
+  }
+  function pipeStat(len) {
+    return {
+      dev: 0, ino: 0, mode: 0o010600, nlink: 1, uid: 1000, gid: 1000,
+      rdev: 0, size: len || 0, blksize: 4096, blocks: 0,
+      atimeMs: Date.now(), mtimeMs: Date.now(), ctimeMs: Date.now()
+    };
+  }
+  function statOfFd(fd) {
+    const obj = fdTable.get(fd);
+    if (!obj) return null;
+    if (obj.kind === 'pipe') return pipeStat(obj.pipe.len);
+    try { return fs.fstatSync(obj.nodeFd); } catch (e) { return null; }
+  }
   function jsStat(kind, p) {
     try {
-      const st = kind === 'lstat' ? fs.lstatSync(p) : fs.statSync(p);
+      if (devFdNumber(p) !== null) {
+        const st = statOfFd(devFdNumber(p));
+        if (!st) { setErrno(2); return null; }
+        return st;
+      }
+      const rp = resolvePath(p);
+      const st = kind === 'lstat' ? fs.lstatSync(rp) : fs.statSync(rp);
       return st;
     } catch (e) { setErrno(e); return null; }
   }
@@ -224,13 +308,13 @@ function main() {
   }
 
   function cEnvPointer(name) {
-    const v = process.env[name];
+    const v = env.get(name);
     return v === undefined ? 0n : BigInt(putCStr(v));
   }
 
   function realpathCopy(p, resolved) {
     try {
-      const rp = fs.realpathSync(readCStrBuf(p));
+      const rp = fs.realpathSync(resolvePathBuf(p));
       const b = Buffer.from(rp + '\0', 'utf8');
       const dst = Number(resolved) ? Number(resolved) : alloc(b.length);
       writeBytes(dst, b);
@@ -239,10 +323,10 @@ function main() {
   }
 
   let exp = null;
-  const sjLive = new Set();
+  let sjLive = new Set();
   let sjLast = 0;
-  const atexitFns = [];
-  const strerrorCache = new Map();
+  let atexitFns = [];
+  let strerrorCache = new Map();
   function cStrerror(code) {
     if (!strerrorCache.has(code)) {
       let msg;
@@ -325,7 +409,7 @@ function main() {
   }
 
   // ---- popen/pclose: synthetic descriptors handled entirely in this process
-  const popenFds = new Map();
+  let popenFds = new Map();
   let nextPopenFd = 1000;
   function waitStatus(r) {
     if (r.status !== null && r.status !== undefined) return (r.status & 0xff) << 8;
@@ -336,8 +420,8 @@ function main() {
 
   // ---- signals: dispositions, masks, pending set, synchronous delivery
   const SA_RESTART = 0x10000000, SA_NODEFER = 0x40000000, SA_RESETHAND = 0x80000000;
-  const sigActions = new Map();          // sig -> {handler: BigInt, mask: BigInt, flags: number}
-  const nodeSigHandlers = new Map();     // sig -> listener, while the OS needs one
+  let sigActions = new Map();          // sig -> {handler: BigInt, mask: BigInt, flags: number}
+  let nodeSigHandlers = new Map();       // sig -> listener, while the OS needs one
   let sigMask = 0n;
   let sigPending = 0n;
   const sigNameByNum = new Map();
@@ -357,6 +441,9 @@ function main() {
     return addrToName.get(Number(addr)) || null;
   }
   function syncNodeSignal(s) {
+    // OS signal listeners belong to the root process only; children are
+    // delivered signals by the scheduler.
+    if (sched && sched.root && currentProc && currentProc !== sched.root) return;
     const name = sigNameByNum.get(s);
     if (!name) return;
     const act = getSigAction(s);
@@ -378,6 +465,9 @@ function main() {
     }
   }
   function defaultSignal(s) {
+    if (sched && sched.root && currentProc && currentProc !== sched.root) {
+      throw new TerminateError(s);
+    }
     const name = sigNameByNum.get(s);
     if (name) {
       try {
@@ -555,7 +645,7 @@ function main() {
     return out;
   }
 
-  function callbacks(imp) {
+  function callbacks(proc, imp) {
     const c = imp.cfunc || imp.name;
     const afn = atomicCall(c);
     if (afn) return afn;
@@ -564,29 +654,23 @@ function main() {
     if (math2[c]) return (x, y) => (c.endsWith('f') ? Math.fround(math2[c](Number(x), Number(y)))
       : math2[c](Number(x), Number(y)));
     switch (c) {
-      case 'open': return (p, flags, mode) => jsOpen(readCStrBuf(p), Number(flags), Number(mode));
+      case 'open': return (p, flags, mode) => jsOpen(p, Number(flags), Number(mode));
       case 'close': return (fd) => {
         const f = Number(fd);
         if (popenFds.has(f)) { popenFds.delete(f); return 0; }
-        if (fdAlias.has(f)) {
-          const st = fdAlias.get(f);
-          fdAlias.delete(f);
-          dropFdRef(st);
-          return 0;
-        }
-        if (fds.has(f)) {
-          const st = fds.get(f);
-          fds.delete(f);
-          dropFdRef(st);
-          return 0;
-        }
-        try { fs.closeSync(f); return 0; }
-        catch (e) { return setErrno(e); }
+        const obj = fdTable.get(f);
+        if (!obj) { setErrno(9); return -1; }
+        fdTable.delete(f);
+        fdFlags.delete(f);
+        dropFdRef(obj);
+        return 0;
       };
       case 'read': return (fd, buf, n) => {
         const len = Number(n);
         if (!len) return 0n;
-        const rec = popenFds.get(Number(fd));
+        const f = Number(fd);
+        if (proc.pending && proc.pending.kind === 'read') proc.pending = null;
+        const rec = popenFds.get(f);
         if (rec) {
           const avail = rec.buf ? rec.buf.length - rec.pos : 0;
           if (avail <= 0) return 0n;
@@ -595,8 +679,24 @@ function main() {
           rec.pos += take;
           return BigInt(take);
         }
+        const obj = fdTable.get(f);
+        if (!obj) { setErrno(9); return -1n; }
+        if (obj.kind === 'pipe') {
+          if (obj.pipe.len === 0 && obj.pipe.writers > 0) {
+            proc.pending = {
+              kind: 'read',
+              canRun: () => obj.pipe.len > 0 || obj.pipe.writers <= 0
+            };
+            proc.suspend('blocked');
+            return 0n;
+          }
+          const data = obj.pipe.read(len);
+          if (!data || data.length === 0) return 0n;
+          writeBytes(buf, data);
+          return BigInt(data.length);
+        }
         const b = Buffer.alloc(len);
-        const r = jsRead(Number(fd), b, 0, len);
+        const r = jsRead(f, b, 0, len);
         if (r < 0) return -1n;
         if (r > 0) writeBytes(buf, b.subarray(0, r));
         return BigInt(r);
@@ -605,6 +705,7 @@ function main() {
         const len = Number(n);
         if (!len) return 0n;
         const f = Number(fd);
+        if (proc.pending && proc.pending.kind === 'write') proc.pending = null;
         const b = Buffer.from(new Uint8Array(memory.buffer, Number(buf), len));
         const rec = popenFds.get(f);
         if (rec) {
@@ -612,90 +713,126 @@ function main() {
           rec.chunks.push(b);
           return BigInt(len);
         }
+        const obj = fdTable.get(f);
+        if (!obj) { setErrno(9); return -1n; }
+        if (obj.kind === 'pipe') {
+          const res = obj.pipe.write(b);
+          if (res.epipe) {
+            setErrno(32);
+            raiseSignal(13);
+            return -1n;
+          }
+          if (res.n === 0 && res.block) {
+            proc.pending = {
+              kind: 'write',
+              canRun: () => obj.pipe.readers <= 0 || obj.pipe.len < obj.pipe.capacity
+            };
+            proc.suspend('blocked');
+            return 0n;
+          }
+          return BigInt(res.n);
+        }
         const r = jsWrite(f, b, 0, len);
         if (r < 0 && lastErrno === 32) raiseSignal(13);
         return BigInt(r);
       };
       case 'lseek': return (fd, off, whence) => {
-        const logical = Number(fd);
-        const f = resolveFd(logical);
-        let info = stateOf(logical);
+        const f = Number(fd);
+        const obj = fdTable.get(f);
+        if (!obj) { setErrno(9); return -1n; }
+        if (obj.kind !== 'file') { setErrno(29); return -1n; }
         try {
-          if (!info) {
-            try { fs.fstatSync(f); } catch (e) { return -1n; }
-            info = newFdState(f, 0, 1);
-            fdAlias.set(logical, info);
-          }
           let base;
           if (Number(whence) === 0) base = 0;
-          else if (Number(whence) === 1) base = info.pos;
-          else base = fs.fstatSync(f).size;
+          else if (Number(whence) === 1) base = obj.pos === null ? 0 : obj.pos;
+          else base = fs.fstatSync(obj.nodeFd).size;
           const np = base + Number(off);
           if (np < 0) { setErrno(22); return -1n; }
-          info.pos = np;
+          obj.pos = np;
           return BigInt(np);
-        } catch (e) { setErrno(e); return -1n; }
+        } catch (e) { return setErrno(e), -1n; }
       };
       case 'pread': return (fd, buf, n, off) => {
         const len = Number(n);
+        const obj = fileFd(Number(fd));
+        if (!obj) { setErrno(fdTable.has(Number(fd)) ? 29 : 9); return -1n; }
         const b = Buffer.alloc(len);
         try {
-          const r = fs.readSync(resolveFd(Number(fd)), b, 0, len, Number(off));
+          const r = fs.readSync(obj.nodeFd, b, 0, len, Number(off));
           if (r > 0) writeBytes(buf, b.subarray(0, r));
           return BigInt(r);
         } catch (e) { setErrno(e); return -1n; }
       };
       case 'pwrite': return (fd, buf, n, off) => {
         const len = Number(n);
+        const obj = fileFd(Number(fd));
+        if (!obj) { setErrno(fdTable.has(Number(fd)) ? 29 : 9); return -1n; }
         const b = Buffer.from(new Uint8Array(memory.buffer, Number(buf), len));
-        try { return BigInt(fs.writeSync(resolveFd(Number(fd)), b, 0, len, Number(off))); }
+        try { return BigInt(fs.writeSync(obj.nodeFd, b, 0, len, Number(off))); }
         catch (e) { setErrno(e); return -1n; }
       };
       case 'fstat': case 'fstat64': return (fd, buf) => {
-        try { putStat(buf, fs.fstatSync(resolveFd(Number(fd)))); return 0; }
-        catch (e) { return setErrno(e); }
+        const st = statOfFd(Number(fd));
+        if (!st) { setErrno(9); return -1; }
+        putStat(buf, st);
+        return 0;
       };
       case 'stat': return (p, buf) => statAt('stat', readCStrBuf(p), buf);
       case 'lstat': return (p, buf) => statAt('lstat', readCStrBuf(p), buf);
       case 'access': return (p, mode) => {
-        try { fs.accessSync(readCStrBuf(p), Number(mode)); return 0; }
-        catch (e) { return setErrno(e); }
+        try {
+          const s = readCStr(p);
+          if (devFdNumber(s) !== null) {
+            if (!fdTable.has(devFdNumber(s))) { setErrno(2); return -1; }
+            return 0;
+          }
+          fs.accessSync(resolvePath(s), Number(mode));
+          return 0;
+        } catch (e) { return setErrno(e); }
       };
       case 'unlink': return (p) => {
-        try { fs.unlinkSync(readCStrBuf(p)); return 0; } catch (e) { return setErrno(e); }
+        try { fs.unlinkSync(resolvePathBuf(p)); return 0; } catch (e) { return setErrno(e); }
       };
       case 'remove': return (p) => {
-        try { fs.unlinkSync(readCStrBuf(p)); return 0; } catch (e) { return setErrno(e); }
+        try { fs.unlinkSync(resolvePathBuf(p)); return 0; } catch (e) { return setErrno(e); }
       };
       case 'rename': return (a, b) => {
-        try { fs.renameSync(readCStrBuf(a), readCStrBuf(b)); return 0; } catch (e) { return setErrno(e); }
+        try { fs.renameSync(resolvePathBuf(a), resolvePathBuf(b)); return 0; } catch (e) { return setErrno(e); }
       };
       case 'mkdir': return (p, mode) => {
-        try { fs.mkdirSync(readCStrBuf(p), { mode: Number(mode) || 0o777 }); return 0; } catch (e) { return setErrno(e); }
+        try { fs.mkdirSync(resolvePathBuf(p), { mode: Number(mode) || 0o777 }); return 0; } catch (e) { return setErrno(e); }
       };
       case 'rmdir': return (p) => {
-        try { fs.rmdirSync(readCStrBuf(p)); return 0; } catch (e) { return setErrno(e); }
+        try { fs.rmdirSync(resolvePathBuf(p)); return 0; } catch (e) { return setErrno(e); }
       };
       case 'chmod': return (p, mode) => {
-        try { fs.chmodSync(readCStrBuf(p), Number(mode)); return 0; } catch (e) { return setErrno(e); }
+        try { fs.chmodSync(resolvePathBuf(p), Number(mode)); return 0; } catch (e) { return setErrno(e); }
       };
       case 'fsync': return (fd) => {
-        try { fs.fsyncSync(Number(fd)); return 0; } catch (e) { return setErrno(e); }
+        const obj = fileFd(Number(fd));
+        if (!obj) { setErrno(fdTable.has(Number(fd)) ? 29 : 9); return -1; }
+        try { fs.fsyncSync(obj.nodeFd); return 0; } catch (e) { return setErrno(e); }
       };
       case 'getcwd': return (buf, size) => {
         try {
-          const b = Buffer.from(process.cwd() + '\0', 'utf8');
+          const b = Buffer.from((cwd || '/') + '\0', 'utf8');
           if (Number(size) && b.length > Number(size)) { setErrno(34); return 0n; }
           if (buf) { writeBytes(buf, b); return BigInt(buf); }
           return BigInt(putBytes(b));
         } catch (e) { setErrno(e); return 0n; }
       };
       case 'chdir': return (p) => {
-        try { process.chdir(readCStr(p)); return 0; } catch (e) { return setErrno(e); }
+        try {
+          const rp = resolvePath(readCStr(p));
+          const st = fs.statSync(rp);
+          if (!st.isDirectory()) { setErrno(20); return -1; }
+          cwd = rp;
+          return 0;
+        } catch (e) { return setErrno(e); }
       };
       case 'getenv': return (p) => cEnvPointer(readCStr(p));
-      case 'getpid': return () => process.pid;
-      case 'getppid': return () => process.ppid;
+      case 'getpid': return () => BigInt(proc.pid);
+      case 'getppid': return () => BigInt(proc.ppid);
       case 'getuid': return () => (typeof process.getuid === 'function' ? process.getuid() : 1000);
       case 'geteuid': return () => (typeof process.geteuid === 'function' ? process.geteuid() : 1000);
       case 'getgid': return () => (typeof process.getgid === 'function' ? process.getgid() : 1000);
@@ -749,23 +886,75 @@ function main() {
       };
       case 'dup': return (fd) => {
         const o = Number(fd);
-        let n = 1000;
-        while (stateOf(n)) n++;
-        const st = stateOf(o) || newFdState(o, null, 0);
-        st.refs++;
-        fdAlias.set(n, st);
+        const obj = fdTable.get(o);
+        if (!obj) { setErrno(9); return -1; }
+        const n = allocFd();
+        obj.refs++;
+        fdTable.set(n, obj);
+        fdFlags.delete(n);
         return n;
       };
       case 'dup2': return (oldfd, newfd) => {
         const o = Number(oldfd), n = Number(newfd);
-        if (o === n) return n;
-        const st = stateOf(o) || newFdState(o, null, 0);
-        if (fdAlias.has(n)) dropFdRef(fdAlias.get(n));
-        else if (fds.has(n)) dropFdRef(fds.get(n));
-        st.refs++;
-        fdAlias.set(n, st);
+        if (o < 0 || n < 0) { setErrno(9); return -1; }
+        if (o === n) {
+          if (!fdTable.has(o)) { setErrno(9); return -1; }
+          fdFlags.delete(n);
+          return n;
+        }
+        const obj = fdTable.get(o);
+        if (!obj) { setErrno(9); return -1; }
+        const old = fdTable.get(n);
+        if (old) { fdTable.delete(n); fdFlags.delete(n); dropFdRef(old); }
+        obj.refs++;
+        fdTable.set(n, obj);
+        fdFlags.delete(n);
         return n;
       };
+      case 'pipe': return (fdsPtr) => {
+        const pipe = new Pipe();
+        const rd = { kind: 'pipe', pipe, readable: true, writable: false, refs: 0 };
+        const wr = { kind: 'pipe', pipe, readable: false, writable: true, refs: 0 };
+        pipe.addReader();
+        pipe.addWriter();
+        const r = installFdObj(allocFd(), rd);
+        const w = installFdObj(allocFd(), wr);
+        writeI32(Number(fdsPtr), r);
+        writeI32(Number(fdsPtr) + 4, w);
+        return 0;
+      };
+      case 'fork': return () => {
+        if (proc.pending && proc.pending.kind === 'fork') {
+          const pend = proc.pending;
+          proc.pending = null;
+          return pend.role === 'parent' ? BigInt(pend.pid) : 0n;
+        }
+        if (!meta.copy_stack) { setErrno(38); return -1n; }
+        proc.pending = { kind: 'fork' };
+        proc.suspend('forking');
+        return 0n;
+      };
+      case 'execve': return (pPath, argvPtr, envpPtr) => {
+        const argv = readPtrArray(argvPtr);
+        const envMap = Number(envpPtr)
+          ? new Map(readPtrArray(envpPtr).map((s) => {
+              const i = s.indexOf('=');
+              return i < 0 ? [s, ''] : [s.slice(0, i), s.slice(i + 1)];
+            }))
+          : new Map(env);
+        return startExec(proc, readCStr(pPath), argv, envMap);
+      };
+      case 'execv': return (pPath, argvPtr) => {
+        return startExec(proc, readCStr(pPath), readPtrArray(argvPtr), new Map(env));
+      };
+      case 'execvp': return (pFile, argvPtr) => {
+        const argv = readPtrArray(argvPtr);
+        const resolved = searchPath(proc, readCStr(pFile), new Map(env));
+        if (resolved.error) { setErrno(resolved.error); return -1; }
+        return startExec(proc, resolved.path, argv, new Map(env));
+      };
+      case 'waitpid': return (pid, statusPtr, opts) => doWaitProc(proc, Number(pid), statusPtr, Number(opts));
+      case 'wait': return (statusPtr) => doWaitProc(proc, -1, statusPtr, 0);
       case 'strftime': return (s, max, fmt, tp) => {
         const str = formatTm(readCStr(fmt), readTm(Number(tp)));
         const lim = Number(max);
@@ -791,7 +980,7 @@ function main() {
         writeI32(Number(ep), e);
         return x === 0 || !Number.isFinite(x) ? x : x / Math.pow(2, e);
       };
-      case 'frexpf': return (x, ep) => Math.fround(callbacks({ cfunc: 'frexp' })(Number(x), ep));
+      case 'frexpf': return (x, ep) => Math.fround(callbacks(proc, { cfunc: 'frexp' })(Number(x), ep));
       case 'time': return (tp) => {
         const t = Math.floor(Date.now() / 1000);
         if (Number(tp)) writeI64(tp, t);
@@ -824,7 +1013,21 @@ function main() {
         const nsec = Number(dv.getBigInt64(Number(req) + 8, true));
         if (sec < 0 || nsec < 0 || nsec >= 1000000000) { setErrno(22); return -1; }
         const ms = sec * 1000 + Math.floor(nsec / 1000000);
-        if (ms > 0) {
+        if (meta.copy_stack) {
+          if (proc.pending && proc.pending.kind === 'nanosleep') {
+            proc.pending = null;
+            if (Number(rem)) { writeI64(rem, 0); writeI64(Number(rem) + 8, 0); }
+            return 0;
+          }
+          if (ms > 0) {
+            proc.pending = {
+              kind: 'nanosleep', wakeAt: sched.clockMs + ms,
+              canRun: () => sched.clockMs >= proc.pending.wakeAt
+            };
+            proc.suspend('blocked');
+            return -1;
+          }
+        } else if (ms > 0) {
           try {
             const sab = new SharedArrayBuffer(4);
             Atomics.wait(new Int32Array(sab), 0, 0, ms);
@@ -833,8 +1036,47 @@ function main() {
         if (Number(rem)) { writeI64(rem, 0); writeI64(Number(rem) + 8, 0); }
         return 0;
       };
-      case 'sleep': return () => 0;
-      case 'usleep': return () => 0;
+      case 'sleep': return (sec) => {
+        const ms = Math.max(0, Number(sec) || 0) * 1000;
+        if (meta.copy_stack) {
+          if (proc.pending && proc.pending.kind === 'sleep') { proc.pending = null; return 0; }
+          if (ms > 0) {
+            proc.pending = {
+              kind: 'sleep', wakeAt: sched.clockMs + ms,
+              canRun: () => sched.clockMs >= proc.pending.wakeAt
+            };
+            proc.suspend('blocked');
+            return -1;
+          }
+        }
+        return 0;
+      };
+      case 'usleep': return (usec) => {
+        const ms = Math.ceil((Number(usec) || 0) / 1000);
+        if (meta.copy_stack) {
+          if (proc.pending && proc.pending.kind === 'usleep') { proc.pending = null; return 0; }
+          if (ms > 0) {
+            proc.pending = {
+              kind: 'usleep', wakeAt: sched.clockMs + ms,
+              canRun: () => sched.clockMs >= proc.pending.wakeAt
+            };
+            proc.suspend('blocked');
+            return -1;
+          }
+        }
+        return 0;
+      };
+      case 'clock': return () => BigInt(Number(process.hrtime.bigint() / 1000n));
+      case 'mktime': return (tp) => {
+        try {
+          const tm = readTm(Number(tp));
+          const d = new Date(tm.year + 1900, tm.mon, tm.mday, tm.hour, tm.min, tm.sec, 0);
+          const t = Math.floor(d.getTime() / 1000);
+          if (!Number.isFinite(t)) return -1n;
+          writeTm(Number(tp), d, true);
+          return BigInt(t);
+        } catch (e) { return -1n; }
+      };
       case 'sched_yield': return () => 0;
       case 'exit': return (code) => { throw new ExitError(Number(code)); };
       case '_exit': return (code) => { throw new ExitError(Number(code)); };
@@ -912,19 +1154,41 @@ function main() {
       };
       case 'kill': return (pid, sig) => {
         const p = Number(pid), s = Number(sig);
-        if (s === 0) return 0;
         if (s < 0 || s >= 65) { setErrno(22); return -1; }
-        if (p === process.pid) return raiseSignal(s);
-        try { process.kill(p, s); return 0; }
-        catch (e) { setErrno(e); return -1; }
+        if (p === proc.pid) {
+          if (s === 0) return 0;
+          return raiseSignal(s);
+        }
+        const target = sched ? sched.procs.get(p) : null;
+        if (!target || target.status === 'exited') {
+          if (s === 0) { setErrno(3); return -1; }
+          setErrno(3);
+          return -1;
+        }
+        if (s === 0) return 0;
+        const ta = target.rt ? (target.rt.sigActions.get(s) || { handler: 0n, mask: 0n, flags: 0 }) : { handler: 0n, mask: 0n, flags: 0 };
+        if (ta.handler === 1n) return 0;
+        if (ta.handler > 1n) {
+          target.rt.sigPending |= sigBit(s);
+          if (target.status === 'blocked') target.status = 'ready';
+          return 0;
+        }
+        // default disposition for another process
+        if ([17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28].includes(s)) return 0;
+        sched.finish(target, 0, s);
+        return 0;
       };
       case '__libpy_raise': return (sig) => raiseSignal(Number(sig));
       case 'isatty': return (fd) => {
         const f = Number(fd);
-        const tty = (f === 1 && process.stdout.isTTY) || (f === 2 && process.stderr.isTTY) || (f === 0 && process.stdin.isTTY);
+        const obj = fdTable.get(f);
+        if (!obj) { setErrno(9); return 0; }
+        if (obj.kind === 'pipe') { setErrno(25); return 0; }
+        const nf = obj.nodeFd;
+        const tty = (nf === 1 && process.stdout.isTTY) || (nf === 2 && process.stderr.isTTY) || (nf === 0 && process.stdin.isTTY);
         if (tty) return 1;
-        try { fs.fstatSync(f); setErrno(25); return 0; }
-        catch (e) { setErrno(e); return 0; }
+        setErrno(25);
+        return 0;
       };
       case '__errno_location': return () => BigInt(errnoAddr);
       case '__libpy_assert_fail': return (file, line, expr) => {
@@ -957,10 +1221,10 @@ function main() {
       case '__fidx_call': return (addr, ...args) => {
         const name = (meta.cabi || {})[hex(addr)];
         if (!name) {
-          const unk = callbacks({ cfunc: '__fidx_unknown' });
+          const unk = callbacks(proc, { cfunc: '__fidx_unknown' });
           return unk(addr);
         }
-        const fn = callbacks({ cfunc: name, name });
+        const fn = callbacks(proc, { cfunc: name, name });
         if (!fn) throw new Error(`wasm host: import ${name} is not supported in node`);
         return fn(...args);
       };
@@ -1012,14 +1276,26 @@ function main() {
           return 0;
         }
         if (Number(endp)) writeI64(endp, BigInt(Number(s) + m[0].length));
-        const v = parseFloat(m[1]);
+        const t = m[1];
+        if (/^[+-]?inf(inity)?$/i.test(t)) return t[0] === '-' ? -Infinity : Infinity;
+        if (/^[+-]?nan$/i.test(t)) return NaN;
+        const v = parseFloat(t);
         return Number.isNaN(v) ? NaN : v;
       };
-      case 'atof': return (s) => parseFloat(readCStr(s));
+      case 'atof': return (s) => {
+        // atof("") is 0 in C, not NaN (parseFloat("") would give NaN)
+        const str = readCStr(s);
+        const m = /^[\t\n\v\f\r ]*([+-]?(?:(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?|inf(?:inity)?|nan))/i.exec(str);
+        if (!m) return 0;
+        const t = m[1];
+        if (/^[+-]?inf(inity)?$/i.test(t)) return t[0] === '-' ? -Infinity : Infinity;
+        if (/^[+-]?nan$/i.test(t)) return NaN;
+        return parseFloat(t);
+      };
       case 'realpath': return (p, resolved) => realpathCopy(p, resolved);
       case 'readlink': return (p, buf, size) => {
         try {
-          const r = Buffer.from(fs.readlinkSync(readCStrBuf(p)), 'utf8');
+          const r = Buffer.from(fs.readlinkSync(resolvePathBuf(p)), 'utf8');
           const n = Math.min(r.length, Number(size));
           writeBytes(buf, r.subarray(0, n));
           return BigInt(n);
@@ -1076,8 +1352,10 @@ function main() {
         writeBytes(p, Buffer.alloc(size));
         if (!anonymous) {
           try {
+            const obj = fileFd(Number(fd));
+            if (!obj) { setErrno(fdTable.has(Number(fd)) ? 29 : 9); return -1n; }
             const b = Buffer.alloc(len);
-            const got = fs.readSync(Number(fd), b, 0, len, of);
+            const got = fs.readSync(obj.nodeFd, b, 0, len, of);
             if (got > 0) writeBytes(p, b.subarray(0, got));
           } catch (e) { setErrno(e); return -1n; }
         }
@@ -1091,24 +1369,38 @@ function main() {
         return 0;
       };
       case 'ftruncate': return (fd, n) => {
-        try { fs.ftruncateSync(Number(fd), Number(n)); return 0; } catch (e) { return setErrno(e); }
+        const obj = fileFd(Number(fd));
+        if (!obj) { setErrno(fdTable.has(Number(fd)) ? 29 : 9); return -1; }
+        try { fs.ftruncateSync(obj.nodeFd, Number(n)); return 0; } catch (e) { return setErrno(e); }
       };
       case 'fdatasync': return (fd) => {
+        const obj = fileFd(Number(fd));
+        if (!obj) { setErrno(fdTable.has(Number(fd)) ? 29 : 9); return -1; }
         try {
-          if (typeof fs.fdatasyncSync === 'function') fs.fdatasyncSync(Number(fd));
-          else fs.fsyncSync(Number(fd));
+          if (typeof fs.fdatasyncSync === 'function') fs.fdatasyncSync(obj.nodeFd);
+          else fs.fsyncSync(obj.nodeFd);
           return 0;
         } catch (e) { return setErrno(e); }
       };
       case 'fchmod': return (fd, mode) => {
-        try { fs.fchmodSync(Number(fd), Number(mode)); return 0; } catch (e) { return setErrno(e); }
+        const obj = fileFd(Number(fd));
+        if (!obj) { setErrno(fdTable.has(Number(fd)) ? 29 : 9); return -1; }
+        try { fs.fchmodSync(obj.nodeFd, Number(mode)); return 0; } catch (e) { return setErrno(e); }
+      };
+      case 'fchown': return (fd, uid, gid) => {
+        const obj = fileFd(Number(fd));
+        if (!obj) { setErrno(fdTable.has(Number(fd)) ? 29 : 9); return -1; }
+        try {
+          if (typeof fs.fchownSync === 'function') fs.fchownSync(obj.nodeFd, Number(uid), Number(gid));
+          return 0;
+        } catch (e) { return setErrno(e); }
       };
       case 'utimes': return (p, tv) => {
         try {
           const dv = new DataView(memory.buffer);
           const at = Number(dv.getBigInt64(Number(tv), true)) + Number(dv.getBigInt64(Number(tv) + 8, true)) / 1e6;
           const mt = Number(dv.getBigInt64(Number(tv) + 16, true)) + Number(dv.getBigInt64(Number(tv) + 24, true)) / 1e6;
-          fs.utimesSync(readCStrBuf(p), at, mt);
+          fs.utimesSync(resolvePathBuf(p), at, mt);
           return 0;
         } catch (e) { return setErrno(e); }
       };
@@ -1117,13 +1409,13 @@ function main() {
           const dv = new DataView(memory.buffer);
           const at = Number(dv.getBigInt64(Number(times), true));
           const mt = Number(dv.getBigInt64(Number(times) + 8, true));
-          fs.utimesSync(readCStrBuf(p), at, mt);
+          fs.utimesSync(resolvePathBuf(p), at, mt);
           return 0;
         } catch (e) { return setErrno(e); }
       };
       case 'fcntl': return (fd, cmd, arg) => {
         const f = Number(fd), c = Number(cmd);
-        if (f < 0) { setErrno(9); return -1; }
+        if (f < 0 || !fdTable.has(f)) { setErrno(9); return -1; }
         if (c === 5 || c === 6 || c === 7) {   // F_GETLK/F_SETLK/F_SETLKW
           if (c === 5 && Number(arg)) {
             const dv = new DataView(memory.buffer);
@@ -1133,6 +1425,16 @@ function main() {
         }
         if (c === 1) return fdFlags.get(f) || 0; // F_GETFD
         if (c === 2) { fdFlags.set(f, Number(arg) | 0); return 0; } // F_SETFD
+        if (c === 0) { // F_DUPFD
+          let n = Math.max(0, Number(arg) || 0);
+          while (fdTable.has(n)) n++;
+          const obj = fdTable.get(f);
+          obj.refs++;
+          fdTable.set(n, obj);
+          return n;
+        }
+        if (c === 3) { const obj = fileFd(f); return obj ? obj.flags : 0; } // F_GETFL
+        if (c === 4) { const obj = fileFd(f); if (obj) obj.flags = Number(arg) | 0; return 0; } // F_SETFL
         return 0;
       };
       case 'ioctl': return (fd, request, arg) => {
@@ -1147,18 +1449,17 @@ function main() {
         return 0;
       };
       case 'symlink': return (target, p) => {
-        try { fs.symlinkSync(readCStrBuf(target), readCStrBuf(p)); return 0; } catch (e) { return setErrno(e); }
+        try { fs.symlinkSync(readCStrBuf(target), resolvePathBuf(p)); return 0; } catch (e) { return setErrno(e); }
       };
       case 'creat': return (p, mode) => {
         try {
-          const fd = fs.openSync(readCStrBuf(p), fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_TRUNC, Number(mode) || 0o666);
-          fds.set(fd, newFdState(fd, 0, 1));
+          const fd = jsOpen(p, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_TRUNC, Number(mode) || 0o666);
           return fd;
         } catch (e) { return setErrno(e); }
       };
       case 'opendir': return (p) => {
         try {
-          const ents = fs.readdirSync(readCStrBuf(p), { withFileTypes: true });
+          const ents = fs.readdirSync(resolvePathBuf(p), { withFileTypes: true });
           const addr = alloc(280);
           dirState.set(addr, { ents, pos: 0, addr });
           return BigInt(addr);
@@ -1194,18 +1495,20 @@ function main() {
         return 0;
       };
       case 'mkstemp': return (tmpl) => {
-        const s = readCStr(tmpl);
+        const orig = readCStr(tmpl);
+        const s = resolvePath(orig);
         if (!s.endsWith('XXXXXX')) { setErrno(22); return -1; }
         const crypto = require('crypto');
         const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
         for (let attempt = 0; attempt < 1000; attempt++) {
           const rb = crypto.randomBytes(6);
-          let name = s.slice(0, -6);
-          for (let i = 0; i < 6; i++) name += alphabet[rb[i] % alphabet.length];
+          let suffix = '';
+          for (let i = 0; i < 6; i++) suffix += alphabet[rb[i] % alphabet.length];
+          const name = s.slice(0, -6) + suffix;
           try {
-            const fd = fs.openSync(name, fs.constants.O_RDWR | fs.constants.O_CREAT | fs.constants.O_EXCL, 0o600);
-            fds.set(fd, newFdState(fd, 0, 1));
-            writeBytes(tmpl, Buffer.from(name + '\0', 'utf8'));
+            const fd = jsOpen(name, fs.constants.O_RDWR | fs.constants.O_CREAT | fs.constants.O_EXCL, 0o600);
+            // write back the template with the same prefix (relative stays relative)
+            if (fd >= 0) writeBytes(tmpl, Buffer.from(orig.slice(0, -6) + suffix + '\0', 'utf8'));
             return fd;
           } catch (e) {
             if (e && e.code !== 'EEXIST') { return setErrno(e); }
@@ -1227,68 +1530,370 @@ function main() {
     }
   }
 
-  function hex(v) { return '0x' + BigInt.asUintN(64, BigInt(v)).toString(16); }
-
-  const imports = { env: {} };
-  for (const imp of meta.imports) {
-    const fn = callbacks(imp);
-    if (!fn) {
-      imports.env[imp.name] = () => { throw new Error(`wasm host: import ${imp.cfunc} is not supported in node`); };
-      continue;
+  // ---- processes: per-process runtime state, fork/exec/wait and the scheduler
+  const progCache = new Map();
+  function loadProgramModule(filePath) {
+    let real = filePath;
+    try { real = fs.realpathSync(filePath); } catch (e) {}
+    if (progCache.has(real)) return progCache.get(real);
+    const bytes = fs.readFileSync(real);
+    const rec = { bytes, meta: readMeta(bytes), module: new WebAssembly.Module(bytes), name: real };
+    progCache.set(real, rec);
+    return rec;
+  }
+  function makeImports(p) {
+    const imports = { env: {} };
+    for (const imp of p.moduleRec.meta.imports) {
+      const fn = callbacks(p, imp);
+      if (!fn) {
+        // Fail when the module is loaded, not only when the import is first
+        // called: a missing host function must be visible before any work.
+        throw new Error(`wasm host: import ${imp.cfunc || imp.name} is not supported in node`);
+      }
+      const result = imp.result;
+      imports.env[imp.name] = (...args) => {
+        const r = fn(...args);
+        if (result === 'void' || result === undefined || result === '') return undefined;
+        if (result === 'f64' || result === 'f32' || result === 'double' || result === 'float')
+          return Number(r);
+        // integers cross as wasm i64 (wasmmat's calling convention for imports)
+        return BigInt.asIntN(64, BigInt(r === undefined ? 0 : r));
+      };
     }
-    const result = imp.result;
-    imports.env[imp.name] = (...args) => {
-      const r = fn(...args);
-      if (result === 'void' || result === undefined || result === '') return undefined;
-      if (result === 'f64' || result === 'f32' || result === 'double' || result === 'float')
-        return Number(r);
-      // integers cross as wasm i64 (wasmmat's calling convention for imports)
-      return BigInt.asIntN(64, BigInt(r === undefined ? 0 : r));
+    return imports;
+  }
+  function saveRuntime(p) {
+    p.rt = {
+      meta, memory, exp, scratchBase, scratchOff, errnoAddr, lastErrno, ctimePtr,
+      fdFlags, mmapMaps, dirState, fdTable, popenFds, nextPopenFd,
+      sigActions, nodeSigHandlers, sigMask, sigPending, sjLive, sjLast,
+      atexitFns, strerrorCache, cwd, env, addrToName
     };
   }
-
-  const inst = new WebAssembly.Instance(new WebAssembly.Module(bytes), imports);
-  exp = inst.exports;
-  memory = exp.memory;
-  if (!memory) throw new Error('the wasm module does not export memory');
-  errnoAddr = alloc(8);
-
-  // argv layout: [argc, argv[0..argc-1], NULL]
-  const entry = meta.entry;
-  const einfo = (meta.functions || {})[entry];
-  let args = [];
-  if (einfo && einfo.params.length) {
-    const argv0 = path.basename(progArgs.length ? wasmPath : wasmPath);
-    const all = [argv0].concat(progArgs);
+  function loadRuntime(p) {
+    const rt = p.rt;
+    meta = rt.meta; memory = rt.memory; exp = rt.exp;
+    scratchBase = rt.scratchBase; scratchOff = rt.scratchOff;
+    errnoAddr = rt.errnoAddr; lastErrno = rt.lastErrno; ctimePtr = rt.ctimePtr;
+    fdFlags = rt.fdFlags; mmapMaps = rt.mmapMaps; dirState = rt.dirState;
+    fdTable = rt.fdTable; popenFds = rt.popenFds; nextPopenFd = rt.nextPopenFd;
+    sigActions = rt.sigActions; nodeSigHandlers = rt.nodeSigHandlers;
+    sigMask = rt.sigMask; sigPending = rt.sigPending;
+    sjLive = rt.sjLive; sjLast = rt.sjLast; atexitFns = rt.atexitFns;
+    strerrorCache = rt.strerrorCache; cwd = rt.cwd; env = rt.env;
+    addrToName = rt.addrToName;
+  }
+  function buildEntryArgs(p, argvNames, envMap) {
+    const entry = meta.entry;
+    const einfo = (meta.functions || {})[entry];
+    if (!einfo || !einfo.params.length) return [];
+    let all = (argvNames || []).slice();
+    if (all.length === 0) all = [path.basename(p.moduleRec.name || 'prog')];
     const ptrs = all.map((s) => putBytes(Buffer.from(s + '\0', 'utf8')));
     ptrs.push(0);
     const vec = alloc(ptrs.length * 8);
     const dv = new DataView(memory.buffer);
     for (let i = 0; i < ptrs.length; i++) dv.setBigUint64(vec + i * 8, BigInt(ptrs[i]), true);
-    const envs = Object.keys(process.env).map((k) => k + '=' + process.env[k]);
+    const envs = [...envMap.entries()].map(([k, v]) => k + '=' + v);
     const eptrs = envs.map((s) => putBytes(Buffer.from(s + '\0', 'utf8')));
     eptrs.push(0);
     const evec = alloc(eptrs.length * 8);
     const edv = new DataView(memory.buffer);
     for (let i = 0; i < eptrs.length; i++) edv.setBigUint64(evec + i * 8, BigInt(eptrs[i]), true);
-    args = [BigInt(all.length), BigInt(vec), BigInt(evec)].slice(0, einfo.params.length);
+    p.argv = all.slice();
+    p.env = new Map(envMap);
+    return [BigInt(all.length), BigInt(vec), BigInt(evec)].slice(0, einfo.params.length);
   }
-
-  let code = 0;
-  try {
-    if (!exp[entry]) throw new Error(`entry ${entry} is not exported`);
-    const r = exp[entry](...args);
-    if (meta.atexit && exp[meta.atexit]) exp[meta.atexit]();
-    code = r === undefined ? 0 : Number(BigInt.asIntN(64, BigInt(r))) & 0xff;
-  } catch (e) {
-    if (e instanceof ExitError) {
-      code = e.code;
+  function initRuntime(p, moduleRec, argvNames, envMap, opts) {
+    opts = opts || {};
+    p.moduleRec = moduleRec;
+    meta = moduleRec.meta;
+    addrToName = null;
+    const inst = new WebAssembly.Instance(moduleRec.module, makeImports(p));
+    exp = inst.exports;
+    memory = exp.memory;
+    if (!memory) throw new Error('the wasm module does not export memory');
+    scratchBase = meta.memory_pages * 65536;
+    scratchOff = 0;
+    errnoAddr = alloc(8);
+    lastErrno = 0;
+    ctimePtr = 0;
+    fdFlags = opts.fdFlags ? new Map(opts.fdFlags) : new Map();
+    mmapMaps = new Map();
+    dirState = new Map();
+    cwd = opts.cwd || '/';
+    env = new Map(envMap || []);
+    fdTable = new Map();
+    if (opts.fdTable) {
+      for (const [fd, obj] of opts.fdTable) fdTable.set(fd, obj);
     } else {
-      process.stderr.write(String(e && e.stack || e) + '\n');
-      code = 1;
+      for (const n of [0, 1, 2]) {
+        const obj = { kind: 'file', nodeFd: n, pos: null, flags: n === 0 ? 0 : 1, refs: 0 };
+        installFdObj(n, obj);
+      }
+    }
+    popenFds = new Map();
+    nextPopenFd = 1000;
+    sigActions = new Map();
+    nodeSigHandlers = new Map();
+    sigMask = 0n;
+    sigPending = 0n;
+    sjLive = new Set();
+    sjLast = 0;
+    atexitFns = [];
+    strerrorCache = new Map();
+    p.cwd = cwd;
+    p.entryArgs = buildEntryArgs(p, argvNames, envMap);
+    saveRuntime(p);
+  }
+  function searchPath(p, name, envMap) {
+    if (!name) return { error: 2 };
+    if (name.indexOf('/') >= 0) {
+      let rp = name;
+      if (!path.isAbsolute(rp)) rp = path.resolve(p.cwd || '/', rp);
+      let st;
+      try { st = fs.statSync(rp); } catch (e) { return { error: errnoOf(e) }; }
+      if (st.isDirectory()) return { error: 13 };
+      if ((st.mode & 0o111) === 0) return { error: 13 };
+      try { fs.accessSync(rp, fs.constants.X_OK); } catch (e) { return { error: errnoOf(e) }; }
+      return { path: rp };
+    }
+    const pathenv = envMap.get('PATH') || '/usr/local/bin:/usr/bin:/bin';
+    for (const dir of pathenv.split(':')) {
+      const cand = path.resolve(dir || '.', name);
+      let st;
+      try { st = fs.statSync(cand); } catch (e) { continue; }
+      if (st.isDirectory() || (st.mode & 0o111) === 0) continue;
+      return { path: cand };
+    }
+    return { error: 2 };
+  }
+  function findExecModule(p, resolvedPath) {
+    const base = path.basename(resolvedPath);
+    if (p.moduleRec && /^busybox(\.wasm)?$/.test(path.basename(p.moduleRec.name || ''))) return p.moduleRec;
+    const cands = [];
+    if (process.env.WASMGEN_PROGDIR) {
+      cands.push(path.join(process.env.WASMGEN_PROGDIR, base + '.wasm'));
+      cands.push(path.join(process.env.WASMGEN_PROGDIR, 'busybox.wasm'));
+    }
+    if (process.env.WASMGEN_BUSYBOX) cands.push(process.env.WASMGEN_BUSYBOX);
+    if (p.moduleRec && p.moduleRec.name) {
+      const d = path.dirname(p.moduleRec.name);
+      cands.push(path.join(d, base + '.wasm'));
+      cands.push(path.join(d, 'busybox.wasm'));
+    }
+    if (rootModule.name) {
+      const d = path.dirname(rootModule.name);
+      cands.push(path.join(d, base + '.wasm'));
+      cands.push(path.join(d, 'busybox.wasm'));
+    }
+    for (const c of cands) {
+      try {
+        if (fs.existsSync(c) && fs.statSync(c).isFile()) return loadProgramModule(c);
+      } catch (e) {}
+    }
+    return null;
+  }
+  function startExec(p, file, argv, envMap) {
+    const sp = searchPath(p, file, envMap);
+    if (sp.error) { setErrno(sp.error); return -1; }
+    const mrec = findExecModule(p, sp.path);
+    if (!mrec) { setErrno(8); return -1; }
+    p.pending = {
+      kind: 'exec', moduleRec: mrec, path: sp.path, envMap: new Map(envMap),
+      argv: (argv && argv.length) ? argv.slice() : [path.basename(sp.path)]
+    };
+    p.suspend('execing');
+    return 0;
+  }
+  function doWaitProc(p, pid, statusPtr, opts) {
+    // busybox's SIGCHLD/sigsuspend shim (vos port.c) calls
+    // waitpid(-1, &st, 0x1000000). It must sleep until some child changes
+    // state and return to the shell so its SIGCHLD handler runs; it must NOT
+    // reap the child, otherwise the status is lost.
+    const SIGSUSPEND = 0x1000000;
+    const oldPending = (p.pending && p.pending.kind === 'wait') ? p.pending : null;
+    if (oldPending) p.pending = null;
+    if (opts & SIGSUSPEND) {
+      if (oldPending && oldPending.sigsuspend) { setErrno(4); return -1; }
+      if (sched.hasWaitable(p, pid) || p.children.size === 0) { setErrno(4); return -1; }
+      if (!meta.copy_stack) { setErrno(11); return -1; }
+      p.pending = { kind: 'wait', sigsuspend: true, canRun: () => sched.hasWaitable(p, pid) };
+      p.suspend('blocked');
+      return -1;
+    }
+    const WNOHANG = 1;
+    if (pid < -1 || pid === 0) { setErrno(22); return -1; }
+    if (sched.hasWaitable(p, pid)) {
+      const res = sched.takeWait(p, pid);
+      if (res.err) { setErrno(10); return -1; }
+      if (res.done) {
+        if (Number(statusPtr)) writeI32(Number(statusPtr), res.status);
+        return res.pid;
+      }
+    }
+    if (pid > 0) {
+      if (!p.children.has(pid)) { setErrno(10); return -1; }   // ECHILD
+    } else {
+      if (p.children.size === 0) { setErrno(10); return -1; }  // ECHILD
+    }
+    if (opts & WNOHANG) return 0;
+    if (!meta.copy_stack) { setErrno(11); return -1; }         // cannot suspend without copyable stack
+    p.pending = { kind: 'wait', canRun: () => sched.hasWaitable(p, pid) };
+    p.suspend('blocked');
+    return 0;
+  }
+  function completeFork(p) {
+    saveRuntime(p);
+    const par = p.rt;
+    const pid = sched.allocatePid();
+    const child = new Process(sched, pid, p.pid, p.moduleRec);
+    child.parent = p;
+    child.cwd = par.cwd;
+    child.argv = p.argv.slice();
+    child.env = new Map(par.env);
+    child.entryArgs = p.entryArgs.slice();
+    const inst = new WebAssembly.Instance(p.moduleRec.module, makeImports(child));
+    const cexp = inst.exports;
+    const cmem = cexp.memory;
+    if (!cmem) throw new Error('the wasm module does not export memory');
+    const pmem = par.memory;
+    const needBytes = pmem.buffer.byteLength;
+    if (cmem.buffer.byteLength < needBytes)
+      cmem.grow(Math.ceil((needBytes - cmem.buffer.byteLength) / 65536));
+    copyChangedPages(pmem, cmem, needBytes);
+    for (const name of Object.keys(par.exp)) {
+      const pg = par.exp[name], cg = cexp[name];
+      if (pg instanceof WebAssembly.Global && cg instanceof WebAssembly.Global) {
+        try { cg.value = pg.value; } catch (e) {}
+      }
+    }
+    const cfd = new Map();
+    for (const [fd, obj] of par.fdTable) { obj.refs++; cfd.set(fd, obj); }
+    child.rt = {
+      meta: par.meta, memory: cmem, exp: cexp,
+      scratchBase: par.scratchBase, scratchOff: par.scratchOff,
+      errnoAddr: par.errnoAddr, lastErrno: par.lastErrno, ctimePtr: par.ctimePtr,
+      fdFlags: new Map(par.fdFlags), mmapMaps: new Map(par.mmapMaps),
+      dirState: new Map(par.dirState), fdTable: cfd,
+      popenFds: new Map(par.popenFds), nextPopenFd: par.nextPopenFd,
+      sigActions: new Map(par.sigActions), nodeSigHandlers: new Map(),
+      sigMask: par.sigMask, sigPending: par.sigPending,
+      sjLive: new Set(par.sjLive), sjLast: par.sjLast,
+      atexitFns: par.atexitFns.slice(), strerrorCache: new Map(par.strerrorCache),
+      cwd: par.cwd, env: new Map(par.env), addrToName: par.addrToName
+    };
+    child.fresh = false;
+    child.resuming = true;
+    child.pending = { kind: 'fork', role: 'child' };
+    child.status = 'ready';
+    p.pending = { kind: 'fork', role: 'parent', pid };
+    p.resuming = true;
+    p.status = 'ready';
+    sched.addChild(child);
+  }
+  function completeExec(p) {
+    const pend = p.pending;
+    p.pending = null;
+    if (!pend || pend.kind !== 'exec') throw new Error('wasm host: completeExec without exec');
+    const old = p.rt;
+    const oldFdTable = old.fdTable;
+    const oldFdFlags = old.fdFlags;
+    for (const [fd, flags] of [...oldFdFlags]) {
+      if (flags & 1) {            // FD_CLOEXEC
+        const obj = oldFdTable.get(fd);
+        oldFdTable.delete(fd);
+        oldFdFlags.delete(fd);
+        if (obj) dropFdRef(obj);
+      }
+    }
+    for (const fd of [...oldFdTable.keys()]) {
+      if (popenFds && popenFds.has(fd)) { oldFdTable.delete(fd); }
+    }
+    initRuntime(p, pend.moduleRec, pend.argv, pend.envMap,
+      { fdTable: oldFdTable, fdFlags: oldFdFlags, cwd: old.cwd });
+    p.fresh = true;
+    p.resuming = false;
+    p.status = 'ready';
+  }
+  function runProcess(p) {
+    currentProc = p;
+    loadRuntime(p);
+    p.resuming = false;
+    try {
+      // deliver signals received while this process was blocked
+      if (!p.fresh && sigPending !== 0n) {
+        if (meta.copy_stack && exp.__cs_suspend) exp.__cs_suspend.value = 0n;
+        drainPending();
+        if (p.status !== 'running') return;  // a handler exited or suspended the process
+        if (p.pending) { /* still suspended; replay the blocked call */ }
+      }
+      let r;
+      if (p.fresh) {
+        p.fresh = false;
+        if (meta.copy_stack && exp.__cs_top) {
+          exp.__cs_top.value = BigInt(meta.copy_stack.base);
+          if (exp.__cs_cur) exp.__cs_cur.value = 0n;
+          if (exp.__cs_suspend) exp.__cs_suspend.value = 0n;
+        }
+        const entry = meta.entry;
+        if (!exp[entry]) throw new Error(`entry ${entry} is not exported`);
+        r = exp[entry](...p.entryArgs);
+      } else {
+        if (meta.copy_stack) {
+          if (exp.__cs_cur) exp.__cs_cur.value = BigInt(meta.copy_stack.base);
+          if (exp.__cs_suspend) exp.__cs_suspend.value = 0n;
+        }
+        const entry = meta.entry;
+        if (!exp[entry]) throw new Error(`entry ${entry} is not exported`);
+        r = exp[entry](...p.entryArgs);
+      }
+      if (p.resuming) return;       // suspended inside fork/exec/blocking call
+      if (meta.atexit && exp[meta.atexit]) exp[meta.atexit]();
+      const code = r === undefined ? 0 : Number(BigInt.asIntN(64, BigInt(r))) & 0xff;
+      sched.finish(p, code, 0);
+    } catch (e) {
+      if (e instanceof ExitError) sched.finish(p, e.code, 0);
+      else if (e instanceof TerminateError) sched.finish(p, 0, e.signal);
+      else {
+        process.stderr.write(String(e && e.stack || e) + '\n');
+        sched.finish(p, 1, 0);
+      }
+    } finally {
+      saveRuntime(p);
     }
   }
-  process.exitCode = code;
+  function hex(v) { return '0x' + BigInt.asUintN(64, BigInt(v)).toString(16); }
+
+  const host = {
+    runProcess: (p) => runProcess(p),
+    closeAllFds: (p) => {
+      const rt = p.rt;
+      if (!rt || !rt.fdTable) return;
+      for (const [fd, obj] of [...rt.fdTable]) {
+        rt.fdTable.delete(fd);
+        if (rt.fdFlags) rt.fdFlags.delete(fd);
+        dropFdRef(obj);
+      }
+    },
+    completeFork: (p) => completeFork(p),
+    completeExec: (p) => completeExec(p),
+    childExited: (child) => {
+      const par = child.parent;
+      const rt = par && par.rt;
+      if (!rt || !rt.sigActions) return;
+      const act = rt.sigActions.get(17) || { handler: 0n };
+      // SIGCHLD default action is "ignore"; only a real handler cares.
+      if (act.handler > 1n) rt.sigPending = (rt.sigPending || 0n) | sigBit(17);
+    }
+  };
+  sched = new Scheduler(host);
+  const rootEnv = new Map(Object.entries(process.env));
+  const rootArgv = [path.basename(wasmPath)].concat(progArgs);
+  const rootProc = new Process(sched, process.pid, process.ppid || 1, rootModule);
+  sched.addRoot(rootProc);
+  initRuntime(rootProc, rootModule, rootArgv, rootEnv, { cwd: process.cwd() });
+  process.exitCode = sched.run();
 }
 
 main();

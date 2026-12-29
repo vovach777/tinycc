@@ -22,7 +22,7 @@ typedef __builtin_va_list va_list;
 #define va_copy(d, s) __builtin_va_copy((d), (s))
 
 /* ---------------------------------------------------------------- memory */
-void *memcpy(void *d, const void *s, size_t n)
+__attribute__((weak)) void *memcpy(void *d, const void *s, size_t n)
 {
     unsigned char *dd = (unsigned char *)d;
     const unsigned char *ss = (const unsigned char *)s;
@@ -34,7 +34,7 @@ void *memcpy(void *d, const void *s, size_t n)
     return d;
 }
 
-void *memmove(void *d, const void *s, size_t n)
+__attribute__((weak)) void *memmove(void *d, const void *s, size_t n)
 {
     unsigned char *dd = (unsigned char *)d;
     const unsigned char *ss = (const unsigned char *)s;
@@ -47,7 +47,7 @@ void *memmove(void *d, const void *s, size_t n)
     return d;
 }
 
-void *memset(void *d, int c, size_t n)
+__attribute__((weak)) void *memset(void *d, int c, size_t n)
 {
     unsigned char *dd = (unsigned char *)d;
     unsigned char b = (unsigned char)c;
@@ -61,7 +61,7 @@ void *memset(void *d, int c, size_t n)
     return d;
 }
 
-int memcmp(const void *a, const void *b, size_t n)
+__attribute__((weak)) int memcmp(const void *a, const void *b, size_t n)
 {
     const unsigned char *x = (const unsigned char *)a, *y = (const unsigned char *)b;
     while (n--) {
@@ -71,7 +71,7 @@ int memcmp(const void *a, const void *b, size_t n)
     return 0;
 }
 
-void *memchr(const void *s, int c, size_t n)
+__attribute__((weak)) void *memchr(const void *s, int c, size_t n)
 {
     const unsigned char *p = (const unsigned char *)s;
     unsigned char b = (unsigned char)c;
@@ -80,21 +80,21 @@ void *memchr(const void *s, int c, size_t n)
 }
 
 /* ---------------------------------------------------------------- strings */
-size_t strlen(const char *s)
+__attribute__((weak)) size_t strlen(const char *s)
 {
     const char *p = s;
     while (*p) p++;
     return (size_t)(p - s);
 }
 
-char *strcpy(char *d, const char *s)
+__attribute__((weak)) char *strcpy(char *d, const char *s)
 {
     char *r = d;
     while ((*d++ = *s++) != 0) ;
     return r;
 }
 
-char *strncpy(char *d, const char *s, size_t n)
+__attribute__((weak)) char *strncpy(char *d, const char *s, size_t n)
 {
     size_t i = 0;
     while (i < n && s[i]) { d[i] = s[i]; i++; }
@@ -102,7 +102,7 @@ char *strncpy(char *d, const char *s, size_t n)
     return d;
 }
 
-char *strcat(char *d, const char *s)
+__attribute__((weak)) char *strcat(char *d, const char *s)
 {
     char *r = d;
     while (*d) d++;
@@ -110,7 +110,7 @@ char *strcat(char *d, const char *s)
     return r;
 }
 
-char *strncat(char *d, const char *s, size_t n)
+__attribute__((weak)) char *strncat(char *d, const char *s, size_t n)
 {
     char *r = d;
     while (*d) d++;
@@ -119,20 +119,20 @@ char *strncat(char *d, const char *s, size_t n)
     return r;
 }
 
-int strcmp(const char *a, const char *b)
+__attribute__((weak)) int strcmp(const char *a, const char *b)
 {
     while (*a && *a == *b) { a++; b++; }
     return (int)(unsigned char)*a - (int)(unsigned char)*b;
 }
 
-int strncmp(const char *a, const char *b, size_t n)
+__attribute__((weak)) int strncmp(const char *a, const char *b, size_t n)
 {
     while (n && *a && *a == *b) { a++; b++; n--; }
     if (!n) return 0;
     return (int)(unsigned char)*a - (int)(unsigned char)*b;
 }
 
-char *strchr(const char *s, int c)
+__attribute__((weak)) char *strchr(const char *s, int c)
 {
     char ch = (char)c;
     for (;; s++) {
@@ -141,7 +141,7 @@ char *strchr(const char *s, int c)
     }
 }
 
-char *strrchr(const char *s, int c)
+__attribute__((weak)) char *strrchr(const char *s, int c)
 {
     const char *last = 0;
     char ch = (char)c;
@@ -151,7 +151,7 @@ char *strrchr(const char *s, int c)
     }
 }
 
-char *strstr(const char *h, const char *n)
+__attribute__((weak)) char *strstr(const char *h, const char *n)
 {
     size_t nl = strlen(n);
     if (!nl) return (char *)h;
@@ -162,27 +162,27 @@ char *strstr(const char *h, const char *n)
     return 0;
 }
 
-size_t strspn(const char *s, const char *a)
+__attribute__((weak)) size_t strspn(const char *s, const char *a)
 {
     size_t n = 0;
     while (s[n] && strchr(a, s[n])) n++;
     return n;
 }
 
-size_t strcspn(const char *s, const char *a)
+__attribute__((weak)) size_t strcspn(const char *s, const char *a)
 {
     size_t n = 0;
     while (s[n] && !strchr(a, s[n])) n++;
     return n;
 }
 
-char *strpbrk(const char *s, const char *a)
+__attribute__((weak)) char *strpbrk(const char *s, const char *a)
 {
     while (*s) { if (strchr(a, *s)) return (char *)s; s++; }
     return 0;
 }
 
-char *strtok_r(char *s, const char *delim, char **save)
+__attribute__((weak)) char *strtok_r(char *s, const char *delim, char **save)
 {
     char *tok;
     if (!s) s = *save;
@@ -197,28 +197,28 @@ char *strtok_r(char *s, const char *delim, char **save)
 }
 
 static char *strtok_save;
-char *strtok(char *s, const char *delim)
+__attribute__((weak)) char *strtok(char *s, const char *delim)
 {
     return strtok_r(s, delim, &strtok_save);
 }
 
 /* ---------------------------------------------------------------- ctype */
-int isdigit(int c) { return c >= '0' && c <= '9'; }
-int isalpha(int c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'); }
-int isalnum(int c) { return isalpha(c) || isdigit(c); }
-int isspace(int c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v'; }
-int isupper(int c) { return c >= 'A' && c <= 'Z'; }
-int islower(int c) { return c >= 'a' && c <= 'z'; }
-int isprint(int c) { return c >= 32 && c <= 126; }
-int isgraph(int c) { return c > 32 && c < 127; }
-int ispunct(int c) { return isgraph(c) && !isalnum(c); }
-int iscntrl(int c) { return (c >= 0 && c < 32) || c == 127; }
-int isxdigit(int c) { return isdigit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'); }
-int tolower(int c) { return (c >= 'A' && c <= 'Z') ? c + 32 : c; }
-int toupper(int c) { return (c >= 'a' && c <= 'z') ? c - 32 : c; }
-int abs(int x) { return x < 0 ? -x : x; }
-long labs(long x) { return x < 0 ? -x : x; }
-long long llabs(long long x) { return x < 0 ? -x : x; }
+__attribute__((weak)) int isdigit(int c) { return c >= '0' && c <= '9'; }
+__attribute__((weak)) int isalpha(int c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'); }
+__attribute__((weak)) int isalnum(int c) { return isalpha(c) || isdigit(c); }
+__attribute__((weak)) int isspace(int c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v'; }
+__attribute__((weak)) int isupper(int c) { return c >= 'A' && c <= 'Z'; }
+__attribute__((weak)) int islower(int c) { return c >= 'a' && c <= 'z'; }
+__attribute__((weak)) int isprint(int c) { return c >= 32 && c <= 126; }
+__attribute__((weak)) int isgraph(int c) { return c > 32 && c < 127; }
+__attribute__((weak)) int ispunct(int c) { return isgraph(c) && !isalnum(c); }
+__attribute__((weak)) int iscntrl(int c) { return (c >= 0 && c < 32) || c == 127; }
+__attribute__((weak)) int isxdigit(int c) { return isdigit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'); }
+__attribute__((weak)) int tolower(int c) { return (c >= 'A' && c <= 'Z') ? c + 32 : c; }
+__attribute__((weak)) int toupper(int c) { return (c >= 'a' && c <= 'z') ? c - 32 : c; }
+__attribute__((weak)) int abs(int x) { return x < 0 ? -x : x; }
+__attribute__((weak)) long labs(long x) { return x < 0 ? -x : x; }
+__attribute__((weak)) long long llabs(long long x) { return x < 0 ? -x : x; }
 
 /* ---------------------------------------------------------------- malloc */
 #define HEAP_SIZE (64UL * 1024UL * 1024UL)
@@ -226,67 +226,151 @@ static unsigned char wasm_heap[HEAP_SIZE];
 
 typedef struct Hdr {
     size_t size;          /* payload bytes */
-    struct Hdr *next;
+    struct Hdr *next;     /* next block in heap order */
+    struct Hdr *prev;     /* previous block in heap order */
+    struct Hdr *fnext;    /* next free block */
+    struct Hdr *fprev;    /* previous free block */
     int free;
     int pad;
 } Hdr;
 
 static Hdr *heap_head;
+static Hdr *free_head;
 static int heap_ready;
+
+static void free_insert(Hdr *h)
+{
+    h->fprev = 0;
+    h->fnext = free_head;
+    if (free_head) free_head->fprev = h;
+    free_head = h;
+}
+
+static void free_remove(Hdr *h)
+{
+    if (h->fprev) h->fprev->fnext = h->fnext;
+    else free_head = h->fnext;
+    if (h->fnext) h->fnext->fprev = h->fprev;
+    h->fnext = h->fprev = 0;
+}
 
 static void heap_init(void)
 {
     heap_head = (Hdr *)wasm_heap;
     heap_head->size = HEAP_SIZE - sizeof(Hdr);
     heap_head->next = 0;
+    heap_head->prev = 0;
+    heap_head->fnext = 0;
+    heap_head->fprev = 0;
     heap_head->free = 1;
     heap_head->pad = 0;
+    free_head = heap_head;
     heap_ready = 1;
 }
 
-void *malloc(size_t n)
+static void trim_tail(Hdr *h, size_t rn)
+{
+    /* keep h of payload size rn; return the tail to the free list and
+       coalesce it with the following free block when possible */
+    if (h->size >= rn + sizeof(Hdr) + 16) {
+        Hdr *nh = (Hdr *)((unsigned char *)(h + 1) + rn);
+        nh->size = h->size - rn - sizeof(Hdr);
+        nh->next = h->next;
+        nh->prev = h;
+        if (nh->next) nh->next->prev = nh;
+        nh->free = 1;
+        nh->pad = 0;
+        nh->fnext = nh->fprev = 0;
+        if (nh->next && nh->next->free) {
+            Hdr *nx = nh->next;
+            free_remove(nx);
+            nh->size += sizeof(Hdr) + nx->size;
+            nh->next = nx->next;
+            if (nh->next) nh->next->prev = nh;
+        }
+        h->next = nh;
+        h->size = rn;
+        free_insert(nh);
+    }
+}
+
+static void *malloc_impl(size_t n, int high)
 {
     Hdr *h, *best = 0;
-    size_t need;
     if (!heap_ready) heap_init();
     n = (n + 15UL) & ~15UL;
     if (n == 0) n = 16;
-    for (h = heap_head; h; h = h->next)
-        if (h->free && h->size >= n) { best = h; break; }
+    /* search only free blocks, not every allocated line in the heap */
+    for (h = free_head; h; h = h->fnext)
+        if (h->size >= n) { best = h; break; }
     if (!best) return 0;
-    need = n + sizeof(Hdr);
+    free_remove(best);
+    if (high && best->size >= n + sizeof(Hdr) + 16) {
+        /* take the block from the high end of the free chunk, leaving the
+           free remainder before it (a growing realloc buffer then sits at
+           the top of the heap and does not strand ever-larger free pieces) */
+        size_t rem = best->size - n - sizeof(Hdr);
+        Hdr *nh = (Hdr *)((unsigned char *)(best + 1) + rem);
+        nh->size = n;
+        nh->next = best->next;
+        nh->prev = best;
+        if (nh->next) nh->next->prev = nh;
+        nh->free = 0;
+        nh->pad = 0;
+        nh->fnext = nh->fprev = 0;
+        best->size = rem;
+        best->next = nh;
+        free_insert(best);
+        return (void *)(nh + 1);
+    }
     if (best->size >= n + sizeof(Hdr) + 16) {
         Hdr *nh = (Hdr *)((unsigned char *)(best + 1) + n);
         nh->size = best->size - n - sizeof(Hdr);
         nh->next = best->next;
+        nh->prev = best;
+        if (nh->next) nh->next->prev = nh;
         nh->free = 1;
         nh->pad = 0;
+        nh->fnext = nh->fprev = 0;
         best->next = nh;
         best->size = n;
+        free_insert(nh);
     }
     best->free = 0;
     return (void *)(best + 1);
 }
 
-void free(void *p)
+__attribute__((weak)) void *malloc(size_t n)
 {
-    Hdr *h = ((Hdr *)p) - 1;
-    Hdr *q;
-    if (!p) return;
-    h->free = 1;
-    q = heap_head;
-    while (q && q->next) {
-        if (q->free && q->next->free &&
-            (unsigned char *)(q + 1) + q->size == (unsigned char *)q->next) {
-            q->size += sizeof(Hdr) + q->next->size;
-            q->next = q->next->next;
-        } else {
-            q = q->next;
-        }
-    }
+    return malloc_impl(n, 0);
 }
 
-void *calloc(size_t n, size_t m)
+__attribute__((weak)) void free(void *p)
+{
+    Hdr *h;
+    if (!p) return;
+    h = ((Hdr *)p) - 1;
+    if (h->free) return;
+    if (h->next && h->next->free) {
+        Hdr *nh = h->next;
+        free_remove(nh);
+        h->size += sizeof(Hdr) + nh->size;
+        h->next = nh->next;
+        if (h->next) h->next->prev = h;
+    }
+    if (h->prev && h->prev->free) {
+        Hdr *ph = h->prev;
+        free_remove(ph);
+        ph->size += sizeof(Hdr) + h->size;
+        ph->next = h->next;
+        if (h->next) h->next->prev = ph;
+        h = ph;
+    }
+    h->free = 1;
+    free_insert(h);
+}
+
+__attribute__((weak)) void *calloc(size_t n, size_t m)
 {
     size_t total = n * m;
     void *p = malloc(total);
@@ -294,22 +378,52 @@ void *calloc(size_t n, size_t m)
     return p;
 }
 
-void *realloc(void *p, size_t n)
+__attribute__((weak)) void *realloc(void *p, size_t n)
 {
     Hdr *h;
     void *q;
+    size_t rn;
     if (!p) return malloc(n);
     if (!n) { free(p); return 0; }
     h = ((Hdr *)p) - 1;
-    if (h->size >= n) return p;
-    q = malloc(n);
-    if (!q) return 0;
+    rn = (n + 15UL) & ~15UL;
+    if (rn == 0) rn = 16;
+    if (h->size >= rn) {
+        /* Shrink in place only when the request is much smaller than the
+           capacity.  A small shrink (realloc growing below the doubled
+           capacity) keeps the slack so that linear array growth stays
+           amortised; a temporary 256-byte line buffer still returns its
+           tail to the heap. */
+        if (rn <= h->size / 2)
+            trim_tail(h, rn);
+        return p;
+    }
+    /* grow inside the next free block when there is one */
+    if (h->next && h->next->free &&
+        h->size + sizeof(Hdr) + h->next->size >= rn) {
+        Hdr *nx = h->next;
+        free_remove(nx);
+        h->size += sizeof(Hdr) + nx->size;
+        h->next = nx->next;
+        if (h->next) h->next->prev = h;
+        trim_tail(h, rn);
+        return p;
+    }
+    {
+        size_t cap = h->size;
+        if (cap <= ((size_t)-1) / 2) cap *= 2;
+        if (cap < rn) cap = rn;
+        if (cap == 0) cap = 16;
+        q = malloc_impl(cap, 1);
+        if (!q) q = malloc_impl(rn, 1);
+        if (!q) return 0;
+    }
     memcpy(q, p, h->size);
     free(p);
     return q;
 }
 
-void *aligned_alloc(size_t align, size_t n)
+__attribute__((weak)) void *aligned_alloc(size_t align, size_t n)
 {
     unsigned char *p, *a;
     if (align < sizeof(void *)) align = sizeof(void *);
@@ -320,9 +434,9 @@ void *aligned_alloc(size_t align, size_t n)
     return a;
 }
 
-void *memalign(size_t align, size_t n) { return aligned_alloc(align, n); }
+__attribute__((weak)) void *memalign(size_t align, size_t n) { return aligned_alloc(align, n); }
 
-int posix_memalign(void **out, size_t align, size_t n)
+__attribute__((weak)) int posix_memalign(void **out, size_t align, size_t n)
 {
     void *p = aligned_alloc(align, n);
     if (!p) return 12;
@@ -330,9 +444,9 @@ int posix_memalign(void **out, size_t align, size_t n)
     return 0;
 }
 
-void aligned_free(void *p) { if (p) free(((void **)p)[-1]); }
+__attribute__((weak)) void aligned_free(void *p) { if (p) free(((void **)p)[-1]); }
 
-char *strdup(const char *s)
+__attribute__((weak)) char *strdup(const char *s)
 {
     size_t n = strlen(s) + 1;
     char *p = (char *)malloc(n);
@@ -340,7 +454,7 @@ char *strdup(const char *s)
     return p;
 }
 
-char *strndup(const char *s, size_t n)
+__attribute__((weak)) char *strndup(const char *s, size_t n)
 {
     size_t l = 0;
     char *p;
@@ -408,7 +522,7 @@ static u64 parse_int_mag(const char *s, char **end, int base, int *negp, int *ov
     return v;
 }
 
-unsigned long long strtoull(const char *s, char **end, int base)
+__attribute__((weak)) unsigned long long strtoull(const char *s, char **end, int base)
 {
     int neg = 0, ov = 0;
     u64 v = parse_int_mag(s, end, base, &neg, &ov);
@@ -430,46 +544,97 @@ static long long strto_signed(const char *s, char **end, int base, u64 maxpos, u
     return neg ? (long long)(0ULL - v) : (long long)v;
 }
 
-long long strtoll(const char *s, char **end, int base)
+__attribute__((weak)) long long strtoll(const char *s, char **end, int base)
 {
     return strto_signed(s, end, base, 9223372036854775807ULL, 9223372036854775808ULL);
 }
 
-unsigned long strtoul(const char *s, char **end, int base)
+__attribute__((weak)) unsigned long strtoul(const char *s, char **end, int base)
 {
     return (unsigned long)strtoull(s, end, base);
 }
 
-long strtol(const char *s, char **end, int base)
+__attribute__((weak)) long strtol(const char *s, char **end, int base)
 {
     u64 lmax = (u64)((unsigned long)~0UL >> 1);
     return (long)strto_signed(s, end, base, lmax, lmax + 1);
 }
 
-int atoi(const char *s) { return (int)strtoll(s, 0, 10); }
-long atol(const char *s) { return (long)strtoll(s, 0, 10); }
-long long atoll(const char *s) { return strtoll(s, 0, 10); }
+__attribute__((weak)) int atoi(const char *s) { return (int)strtoll(s, 0, 10); }
+__attribute__((weak)) long atol(const char *s) { return (long)strtoll(s, 0, 10); }
+__attribute__((weak)) long long atoll(const char *s) { return strtoll(s, 0, 10); }
 
-/* simple qsort/bsearch */
-void qsort(void *base, size_t n, size_t sz, int (*cmp)(const void *, const void *))
+/* atof: fast path for plain decimal integers (busybox sort calls this for
+   every comparison); anything else is handed to strtod so that decimal
+   rounding stays the same as before. */
+extern double strtod(const char *s, char **endp);
+__attribute__((weak)) double atof(const char *s)
+{
+    const char *p = s;
+    int neg = 0, digits = 0, overflow = 0;
+    unsigned long long v = 0;
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' || *p == '\f' || *p == '\v') p++;
+    if (*p == '+' || *p == '-') { neg = (*p == '-'); p++; }
+    while (*p >= '0' && *p <= '9') {
+        digits++;
+        if (v > (0xffffffffffffffffULL - (unsigned)(*p - '0')) / 10ULL) { overflow = 1; break; }
+        v = v * 10ULL + (unsigned)(*p - '0');
+        p++;
+    }
+    if (!digits) return 0.0;
+    if (*p != '\0' || overflow) return strtod(s, 0);
+    return neg ? -(double)v : (double)v;
+}
+
+/* qsort: heapsort, O(n log n) in the worst case (descending, equal and
+   sawtooth data included); the old insertion sort was quadratic on descending */
+__attribute__((weak)) void qsort(void *base, size_t n, size_t sz, int (*cmp)(const void *, const void *))
 {
     unsigned char *a = (unsigned char *)base;
-    size_t i, j;
-    unsigned char *tmp = (unsigned char *)malloc(sz);
+    unsigned char *tmp;
+    size_t i, j, child, start;
+    if (n < 2 || sz == 0) return;
+    tmp = (unsigned char *)malloc(sz);
     if (!tmp) return;
-    for (i = 1; i < n; i++) {
-        memcpy(tmp, a + i * sz, sz);
-        j = i;
-        while (j > 0 && cmp(a + (j - 1) * sz, tmp) > 0) {
-            memcpy(a + j * sz, a + (j - 1) * sz, sz);
-            j--;
+    /* build a max-heap */
+    start = n / 2;
+    while (start > 0) {
+        start--;
+        i = start;
+        for (;;) {
+            child = 2 * i + 1;
+            if (child >= n) break;
+            if (child + 1 < n && cmp(a + child * sz, a + (child + 1) * sz) < 0)
+                child++;
+            if (cmp(a + i * sz, a + child * sz) >= 0) break;
+            memcpy(tmp, a + i * sz, sz);
+            memcpy(a + i * sz, a + child * sz, sz);
+            memcpy(a + child * sz, tmp, sz);
+            i = child;
         }
-        memcpy(a + j * sz, tmp, sz);
+    }
+    /* repeatedly move the maximum to the end */
+    for (j = n; j-- > 1; ) {
+        memcpy(tmp, a + j * sz, sz);
+        memcpy(a + j * sz, a, sz);
+        memcpy(a, tmp, sz);
+        i = 0;
+        for (;;) {
+            child = 2 * i + 1;
+            if (child >= j) break;
+            if (child + 1 < j && cmp(a + child * sz, a + (child + 1) * sz) < 0)
+                child++;
+            if (cmp(a + i * sz, a + child * sz) >= 0) break;
+            memcpy(tmp, a + i * sz, sz);
+            memcpy(a + i * sz, a + child * sz, sz);
+            memcpy(a + child * sz, tmp, sz);
+            i = child;
+        }
     }
     free(tmp);
 }
 
-void *bsearch(const void *key, const void *base, size_t n, size_t sz,
+__attribute__((weak)) void *bsearch(const void *key, const void *base, size_t n, size_t sz,
                int (*cmp)(const void *, const void *))
 {
     const unsigned char *a = (const unsigned char *)base;
@@ -937,7 +1102,7 @@ static int fmt_double(Out *o, double x, char spec, int flags, int width, int pre
     return 0;
 }
 
-int vsnprintf(char *buf, size_t cap, const char *fmt, va_list ap)
+__attribute__((weak)) int vsnprintf(char *buf, size_t cap, const char *fmt, va_list ap)
 {
     Out o;
     const char *p = fmt;
@@ -1044,7 +1209,7 @@ int vsnprintf(char *buf, size_t cap, const char *fmt, va_list ap)
     return (int)o.len;
 }
 
-int snprintf(char *buf, size_t cap, const char *fmt, ...)
+__attribute__((weak)) int snprintf(char *buf, size_t cap, const char *fmt, ...)
 {
     int r;
     va_list ap;
@@ -1054,12 +1219,12 @@ int snprintf(char *buf, size_t cap, const char *fmt, ...)
     return r;
 }
 
-int vsprintf(char *buf, const char *fmt, va_list ap)
+__attribute__((weak)) int vsprintf(char *buf, const char *fmt, va_list ap)
 {
     return vsnprintf(buf, 0x7fffffffUL, fmt, ap);
 }
 
-int sprintf(char *buf, const char *fmt, ...)
+__attribute__((weak)) int sprintf(char *buf, const char *fmt, ...)
 {
     int r;
     va_list ap;
@@ -1101,12 +1266,12 @@ static WFile *get_file(int f, int *fd)
     return &wfiles[f - 4];
 }
 
-int fileno(void *f)
+__attribute__((weak)) int fileno(void *f)
 {
     int fd; get_file((int)(long)f, &fd); return fd;
 }
 
-void *fopen(const char *path, const char *mode)
+__attribute__((weak)) void *fopen(const char *path, const char *mode)
 {
     int flags = 0, i;
     const char *m = mode;
@@ -1132,7 +1297,7 @@ void *fopen(const char *path, const char *mode)
     }
 }
 
-void *fdopen(int fd, const char *mode)
+__attribute__((weak)) void *fdopen(int fd, const char *mode)
 {
     int i;
     for (i = 0; i < NFILE; i++) if (wfiles[i].fd == 0) break;
@@ -1178,7 +1343,7 @@ static int wfile_write(int fd, WFile *wf, const char *p, size_t n)
     return 0;
 }
 
-int fclose(void *f)
+__attribute__((weak)) int fclose(void *f)
 {
     int fd, r; WFile *wf = get_file((int)(long)f, &fd);
     if (fd < 0) return -1;
@@ -1188,7 +1353,7 @@ int fclose(void *f)
     return r;
 }
 
-int fflush(void *f)
+__attribute__((weak)) int fflush(void *f)
 {
     int i, r = 0;
     if (!f) {
@@ -1206,19 +1371,19 @@ int fflush(void *f)
 }
 
 /* called by the wasmmat entry wrapper after main returns */
-void __wasmgen_atexit(void)
+__attribute__((weak)) void __wasmgen_atexit(void)
 {
     fflush(0);
 }
 
-int ferror(void *f) { int fd; WFile *wf = get_file((int)(long)f, &fd); return wf ? wf->err : 0; }
-int feof(void *f) { int fd; WFile *wf = get_file((int)(long)f, &fd); return wf ? wf->eof : 0; }
-void clearerr(void *f) { int fd; WFile *wf = get_file((int)(long)f, &fd); if (wf) { wf->err = 0; wf->eof = 0; } }
-void rewind(void *f) { int fd; get_file((int)(long)f, &fd); lseek(fd, 0, 0); }
-int fseek(void *f, long off, int whence) { int fd; WFile *wf = get_file((int)(long)f, &fd); if (fd < 0) return -1; if (wf) { wf->rpos = wf->rlen = 0; wf->ungot = -1; wf->eof = 0; } return lseek(fd, off, whence) < 0 ? -1 : 0; }
-long ftell(void *f) { int fd; WFile *wf = get_file((int)(long)f, &fd); if (fd < 0) return -1; return lseek(fd, 0, 1) - (wf ? (long)(wf->rlen - wf->rpos) : 0); }
+__attribute__((weak)) int ferror(void *f) { int fd; WFile *wf = get_file((int)(long)f, &fd); return wf ? wf->err : 0; }
+__attribute__((weak)) int feof(void *f) { int fd; WFile *wf = get_file((int)(long)f, &fd); return wf ? wf->eof : 0; }
+__attribute__((weak)) void clearerr(void *f) { int fd; WFile *wf = get_file((int)(long)f, &fd); if (wf) { wf->err = 0; wf->eof = 0; } }
+__attribute__((weak)) void rewind(void *f) { int fd; get_file((int)(long)f, &fd); lseek(fd, 0, 0); }
+__attribute__((weak)) int fseek(void *f, long off, int whence) { int fd; WFile *wf = get_file((int)(long)f, &fd); if (fd < 0) return -1; if (wf) { wf->rpos = wf->rlen = 0; wf->ungot = -1; wf->eof = 0; } return lseek(fd, off, whence) < 0 ? -1 : 0; }
+__attribute__((weak)) long ftell(void *f) { int fd; WFile *wf = get_file((int)(long)f, &fd); if (fd < 0) return -1; return lseek(fd, 0, 1) - (wf ? (long)(wf->rlen - wf->rpos) : 0); }
 
-size_t fread(void *ptr, size_t sz, size_t n, void *f)
+__attribute__((weak)) size_t fread(void *ptr, size_t sz, size_t n, void *f)
 {
     int fd; WFile *wf = get_file((int)(long)f, &fd);
     size_t want = sz * n, got = 0;
@@ -1242,7 +1407,7 @@ size_t fread(void *ptr, size_t sz, size_t n, void *f)
     return got / sz;
 }
 
-size_t fwrite(const void *ptr, size_t sz, size_t n, void *f)
+__attribute__((weak)) size_t fwrite(const void *ptr, size_t sz, size_t n, void *f)
 {
     int fd; WFile *wf = get_file((int)(long)f, &fd);
     size_t want = sz * n;
@@ -1251,7 +1416,7 @@ size_t fwrite(const void *ptr, size_t sz, size_t n, void *f)
     return n;
 }
 
-int fgetc(void *f)
+__attribute__((weak)) int fgetc(void *f)
 {
     unsigned char c; int fd; WFile *wf = get_file((int)(long)f, &fd);
     if (fd < 0) return -1;
@@ -1260,10 +1425,10 @@ int fgetc(void *f)
     return c;
 }
 
-int getc(void *f) { return fgetc(f); }
-int getchar(void) { return fgetc((void *)1); }
+__attribute__((weak)) int getc(void *f) { return fgetc(f); }
+__attribute__((weak)) int getchar(void) { return fgetc((void *)1); }
 
-int ungetc(int c, void *f)
+__attribute__((weak)) int ungetc(int c, void *f)
 {
     int fd; WFile *wf = get_file((int)(long)f, &fd);
     if (c < 0 || !wf) return -1;
@@ -1271,7 +1436,7 @@ int ungetc(int c, void *f)
     return (unsigned char)c;
 }
 
-char *fgets(char *s, int n, void *f)
+__attribute__((weak)) char *fgets(char *s, int n, void *f)
 {
     int i = 0, c;
     if (n <= 0) return 0;
@@ -1285,7 +1450,7 @@ char *fgets(char *s, int n, void *f)
     return i ? s : 0;
 }
 
-int fputc(int c, void *f)
+__attribute__((weak)) int fputc(int c, void *f)
 {
     int fd; WFile *wf = get_file((int)(long)f, &fd);
     unsigned char b = (unsigned char)c;
@@ -1294,10 +1459,10 @@ int fputc(int c, void *f)
     return b;
 }
 
-int putc(int c, void *f) { return fputc(c, f); }
-int putchar(int c) { return fputc(c, (void *)2); }
+__attribute__((weak)) int putc(int c, void *f) { return fputc(c, f); }
+__attribute__((weak)) int putchar(int c) { return fputc(c, (void *)2); }
 
-int fputs(const char *s, void *f)
+__attribute__((weak)) int fputs(const char *s, void *f)
 {
     int fd; WFile *wf = get_file((int)(long)f, &fd);
     if (fd < 0) return -1;
@@ -1305,14 +1470,14 @@ int fputs(const char *s, void *f)
     return 0;
 }
 
-int puts(const char *s)
+__attribute__((weak)) int puts(const char *s)
 {
     if (fputs(s, (void *)2) < 0) return -1;
     if (fputc('\n', (void *)2) < 0) return -1;
     return 0;
 }
 
-int vfprintf(void *f, const char *fmt, va_list ap)
+__attribute__((weak)) int vfprintf(void *f, const char *fmt, va_list ap)
 {
     int fd; WFile *wf = get_file((int)(long)f, &fd);
     char sbuf[2048];
@@ -1337,7 +1502,7 @@ int vfprintf(void *f, const char *fmt, va_list ap)
     }
 }
 
-int fprintf(void *f, const char *fmt, ...)
+__attribute__((weak)) int fprintf(void *f, const char *fmt, ...)
 {
     int r; va_list ap;
     va_start(ap, fmt);
@@ -1346,12 +1511,12 @@ int fprintf(void *f, const char *fmt, ...)
     return r;
 }
 
-int vprintf(const char *fmt, va_list ap)
+__attribute__((weak)) int vprintf(const char *fmt, va_list ap)
 {
     return vfprintf((void *)2, fmt, ap);
 }
 
-int printf(const char *fmt, ...)
+__attribute__((weak)) int printf(const char *fmt, ...)
 {
     int r; va_list ap;
     va_start(ap, fmt);
@@ -1812,7 +1977,7 @@ static int scan_core(ScanSrc *src, const char *fmt, va_list ap)
     return scan_done(&st, 0, convs, assigned);
 }
 
-int vsscanf(const char *s, const char *fmt, va_list ap)
+__attribute__((weak)) int vsscanf(const char *s, const char *fmt, va_list ap)
 {
     ScanSrc sc;
     sc.kind = 1;
@@ -1822,7 +1987,7 @@ int vsscanf(const char *s, const char *fmt, va_list ap)
     return scan_core(&sc, fmt, ap);
 }
 
-int vfscanf(void *f, const char *fmt, va_list ap)
+__attribute__((weak)) int vfscanf(void *f, const char *fmt, va_list ap)
 {
     ScanSrc sc;
     sc.kind = 0;
@@ -1832,12 +1997,12 @@ int vfscanf(void *f, const char *fmt, va_list ap)
     return scan_core(&sc, fmt, ap);
 }
 
-int vscanf(const char *fmt, va_list ap)
+__attribute__((weak)) int vscanf(const char *fmt, va_list ap)
 {
     return vfscanf((void *)1, fmt, ap);
 }
 
-int sscanf(const char *s, const char *fmt, ...)
+__attribute__((weak)) int sscanf(const char *s, const char *fmt, ...)
 {
     int r;
     va_list ap;
@@ -1847,7 +2012,7 @@ int sscanf(const char *s, const char *fmt, ...)
     return r;
 }
 
-int fscanf(void *f, const char *fmt, ...)
+__attribute__((weak)) int fscanf(void *f, const char *fmt, ...)
 {
     int r;
     va_list ap;
@@ -1857,7 +2022,7 @@ int fscanf(void *f, const char *fmt, ...)
     return r;
 }
 
-int scanf(const char *fmt, ...)
+__attribute__((weak)) int scanf(const char *fmt, ...)
 {
     int r;
     va_list ap;
@@ -1867,7 +2032,7 @@ int scanf(const char *fmt, ...)
     return r;
 }
 
-int dprintf(int fd, const char *fmt, ...)
+__attribute__((weak)) int dprintf(int fd, const char *fmt, ...)
 {
     char sbuf[2048];
     int n; va_list ap;
@@ -2157,7 +2322,7 @@ __attribute__((weak)) int getopt_long_only(int argc, char **argv, const char *sp
 }
 
 extern void _exit(int);
-void exit(int status)
+__attribute__((weak)) void exit(int status)
 {
     __wasmgen_atexit();
     _exit(status);
@@ -3257,7 +3422,7 @@ static RxProg *rx_find(unsigned long id)
     return 0;
 }
 
-int regcomp(void *preg, const char *pattern, int cflags)
+__attribute__((weak)) int regcomp(void *preg, const char *pattern, int cflags)
 {
     RxProg *prog;
     RxEntry *e;
@@ -3282,7 +3447,7 @@ int regcomp(void *preg, const char *pattern, int cflags)
     return 0;
 }
 
-void regfree(void *preg)
+__attribute__((weak)) void regfree(void *preg)
 {
     unsigned long id;
     RxEntry **pp = &rx_entries;
@@ -3304,7 +3469,7 @@ void regfree(void *preg)
 
 typedef struct { int rm_so, rm_eo; } RxMatch;
 
-int regexec(const void *preg, const char *str, unsigned long nmatch, void *pmatch, int eflags)
+__attribute__((weak)) int regexec(const void *preg, const char *str, unsigned long nmatch, void *pmatch, int eflags)
 {
     RxProg *prog;
     RxMatch *pm = (RxMatch *)pmatch;
@@ -3349,7 +3514,7 @@ int regexec(const void *preg, const char *str, unsigned long nmatch, void *pmatc
     return rc;
 }
 
-unsigned long regerror(int code, const void *preg, char *buf, unsigned long size)
+__attribute__((weak)) unsigned long regerror(int code, const void *preg, char *buf, unsigned long size)
 {
     const char *msg = (code >= 0 && code <= 16) ? rx_messages[code] : "Unknown error";
     unsigned long n = (unsigned long)strlen(msg) + 1;
@@ -3368,7 +3533,7 @@ unsigned long regerror(int code, const void *preg, char *buf, unsigned long size
 
 char *strerror(int errnum);
 
-void perror(const char *s)
+__attribute__((weak)) void perror(const char *s)
 {
     int e = *__errno_location();
     char *msg = strerror(e);
@@ -3381,14 +3546,14 @@ static int lower_ascii(int c)
     return (c >= 'A' && c <= 'Z') ? c + ('a' - 'A') : c;
 }
 
-int strcasecmp(const char *a, const char *b)
+__attribute__((weak)) int strcasecmp(const char *a, const char *b)
 {
     const unsigned char *x = (const unsigned char *)a, *y = (const unsigned char *)b;
     while (*x && lower_ascii(*x) == lower_ascii(*y)) { x++; y++; }
     return lower_ascii(*x) - lower_ascii(*y);
 }
 
-int strncasecmp(const char *a, const char *b, size_t n)
+__attribute__((weak)) int strncasecmp(const char *a, const char *b, size_t n)
 {
     const unsigned char *x = (const unsigned char *)a, *y = (const unsigned char *)b;
     while (n && *x && lower_ascii(*x) == lower_ascii(*y)) { x++; y++; n--; }
@@ -3399,14 +3564,14 @@ int strncasecmp(const char *a, const char *b, size_t n)
 int __wasmgen_popen(const char *cmd, const char *mode);
 int __wasmgen_pclose(int fd);
 
-void *popen(const char *cmd, const char *mode)
+__attribute__((weak)) void *popen(const char *cmd, const char *mode)
 {
     int fd = __wasmgen_popen(cmd, mode);
     if (fd < 0) return 0;
     return fdopen(fd, mode);
 }
 
-int pclose(void *f)
+__attribute__((weak)) int pclose(void *f)
 {
     int fd;
     if (!f) return -1;

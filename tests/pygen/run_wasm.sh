@@ -185,6 +185,21 @@ else
     no "libc printf/strtol/strings fuzz (compile/materialize)"
 fi
 
+# qsort: descending, equal, sawtooth and pseudo-random inputs, 200000 elements
+if $CC -w -O0 "$here/qsort.c" -o "$t/qsort_ref" &&
+   "$t/qsort_ref" > "$t/qsort_ref.txt" &&
+   $LCC "$here/qsort.c" "$t/wasm_libc.o" "$t/libpy.a" -o "$t/qsort.elf" &&
+   $WASMMAT "$t/qsort.elf" -o "$t/qsort.wasm"; then
+    rc2=0; run_wasm "$t/qsort.wasm" > "$t/qsort.txt" || rc2=$?
+    if [ "$rc2" = 0 ] && cmp -s "$t/qsort_ref.txt" "$t/qsort.txt"; then
+        ok "qsort (200000: descending, equal, sawtooth, random)"
+    else
+        no "qsort (exit $rc2)"
+    fi
+else
+    no "qsort (compile/materialize)"
+fi
+
 # the same grid and control-flow fuzz as a whole program that prints the table itself
 if $PYTCC -w -nostdlib -nostdinc -I"$LIBPY/libpy/include" -I"$top/include" -I"$t" "$t/fuzz_ref.c" \
         "$t/wasm_libc.o" "$t/libpy.a" -o "$t/fuzz_w.elf" &&
@@ -295,6 +310,22 @@ if $CC -w "$here/posix.c" -o "$t/px_ref" &&
     if [ "$rc" = 7 ] && [ "$rc2" = 7 ] && cmp -s "$t/px_ref.txt" "$t/px.txt"; then ok "posix"; else no "posix (gcc $rc, wasm $rc2)"; fi
 else
     no "posix (compile/materialize)"
+fi
+
+# fork/exec/pipe/dup2/waitpid as a shell uses them; forks.c and pipes.c need
+# pthread_create and are listed at the end
+if $CC -w "$here/procs.c" -o "$t/procs_ref" &&
+   "$t/procs_ref" > "$t/procs_ref.txt" &&
+   $LCC "$here/procs.c" "$t/wasm_libc.o" "$t/libpy.a" -o "$t/procs.elf" &&
+   $WASMMAT "$t/procs.elf" -o "$t/procs.wasm"; then
+    rc2=0; run_wasm "$t/procs.wasm" > "$t/procs.txt" || rc2=$?
+    if [ "$rc2" = 0 ] && cmp -s "$t/procs_ref.txt" "$t/procs.txt"; then
+        ok "procs (fork/exec/pipe/dup2/waitpid)"
+    else
+        no "procs (exit $rc2)"
+    fi
+else
+    no "procs (compile/materialize)"
 fi
 
 # signals: handlers and masks; without a handler the signal ends the program
@@ -427,6 +458,32 @@ else
     no "link (gcc reference)"
 fi
 
+# real programs from vos/programs, built without the network by tools/build_wasm.sh:
+# busybox applets and shell scenarios against busybox.native, ffmpeg against build/ffmpeg.py
+if sh "$top/tools/build_wasm.sh" "$t/wbuild" busybox ffmpeg > "$t/wbuild.log" 2>&1; then
+    if $PY "$here/busybox_wasm_check.py" --native "$t/wbuild/busybox.native" \
+            --node "$NODE" --host "$WASMHOST" --wasm "$t/wbuild/busybox.wasm" > "$t/bb.txt" 2>&1; then
+        ok "busybox applets vs native"
+    else
+        cat "$t/bb.txt"; no "busybox applets vs native"
+    fi
+    if $PY "$here/busybox_sh_check.py" --native "$t/wbuild/busybox.native" \
+            --node "$NODE" --host "$WASMHOST" --wasm "$t/wbuild/busybox.wasm" > "$t/bsh.txt" 2>&1; then
+        ok "busybox sh: pipes, fork, wait, trap, 200 processes vs native"
+    else
+        cat "$t/bsh.txt"; no "busybox sh"
+    fi
+    if $PY "$here/ffmpeg_wasm_check.py" --node "$NODE" --host "$WASMHOST" \
+            --wasm "$t/wbuild/ffmpeg.wasm" --ffmpeg-py "$top/../build/ffmpeg.py" \
+            --libpy "$LIBPY" > "$t/ff.txt" 2>&1; then
+        ok "ffmpeg ppm->bmp vs build/ffmpeg.py"
+    else
+        cat "$t/ff.txt"; no "ffmpeg"
+    fi
+else
+    tail -20 "$t/wbuild.log"; no "build_wasm.sh busybox ffmpeg"
+fi
+
 # tcc in wasm compiling hello.c, tcc.c and foldub.c byte by byte as its native twin
 if PYTCC="$PYTCC" sh "$here/selfhost_wasm.sh" "$t/sh" "$t/libpy.a" "$t/wasm_libc.o"; then
     ok "selfhost wasm: hello.o, tcc.o, foldub.o, target PY tcc.o"
@@ -463,6 +520,8 @@ gates of tests/pygen/run.sh not covered by run_wasm.sh:
         supported in node" (no threads without SharedArrayBuffer);
         90_struct-init and 119_random_stuff are outside tests2.pass and give
         ERR compile
+    forks.c, pipes.c: multithreaded fork and pipe tests; pthread_create is not
+        supported in node without SharedArrayBuffer/threads (procs.c passes)
 EOF
 if [ -n "$failed" ]; then
     echo "wasm gates failed:$failed"

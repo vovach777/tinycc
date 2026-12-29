@@ -945,6 +945,31 @@ class FuncGen:
             c.op(RETURN)
 
     # ---- optional copyable-stack instrumentation (--copy-stack)
+    def cs_preallocate_locals(self):
+        """Create every wasm local the body can use before any code is emitted.
+
+        Blocks are emitted in reverse order and a shadow frame is written just
+        before a call; a local first created while emitting a later block (in
+        code order) would otherwise be missing from the spills of the blocks
+        emitted earlier, and a resumed frame would restore stale bytes."""
+        maxarg = -1
+        for ins in self.f.body:
+            work = list(ins.args)
+            while work:
+                a = work.pop()
+                if isinstance(a, (list, tuple)):
+                    work.extend(a)
+                elif isinstance(a, str):
+                    if len(a) > 1 and a[0] == "r" and a[1:].isdigit():
+                        self.ilocal(a)
+                    elif ins.op == "arg" and a.startswith("#") and a[1:].isdigit():
+                        maxarg = max(maxarg, int(a[1:]))
+        for k in range(maxarg + 1):
+            self.arg_i(k)
+        self.tmp_i64(0)
+        self.tmp_i64(1)
+        self.tmp_f64()
+
     def cs_frame_locals(self):
         """Wasm locals spilled into the shadow frame, in a stable order."""
         out = [(k, self.fi.wparams[k]) for k in range(self.nparams)]
@@ -1055,6 +1080,27 @@ class FuncGen:
         self.emit_default_value()
         c.op(END)
 
+    def emit_cs_save(self, block_idx):
+        """Spill the frame before a call: the call instruction writes its
+        result into a local, and that local may be one of the call's inputs
+        (tinycc reuses the argument register for the result), so the state to
+        re-execute the call on resume must be the state before it, not after."""
+        c = self.c
+        c.i32c(block_idx)
+        c.set(self.pc)
+        self._emit_cs_store_locals()
+
+    def emit_cs_after_call(self):
+        """If the call suspended, return a default value; the frame was
+        already spilled by emit_cs_save before the call."""
+        c = self.c
+        c.gget(G_CS_SUSP)
+        c.op(I64_EQZ)
+        c.op(I32_EQZ)
+        c.op(IF, VOID)
+        self.emit_default_value()
+        c.op(END)
+
     # ---- compiling
     def compile(self):
         f = self.f
@@ -1090,6 +1136,7 @@ class FuncGen:
             return
         if self.cs_active:
             # emit the body first, then prepend the restore/normal entry code
+            self.cs_preallocate_locals()
             self.c = Code()
             self.emit_machine()
             body = bytes(self.c.b)
@@ -1164,10 +1211,10 @@ class FuncGen:
         for j in range(blk[0], blk[1]):
             self.insn_index = j
             if self.cs_active and body[j].op == "call":
-                self.emit_cs_check(i)
+                self.emit_cs_save(i)
             self.emit_insn(body[j])
             if self.cs_active and body[j].op == "call":
-                self.emit_cs_check(i)
+                self.emit_cs_after_call()
             if self.gen.has_sj and body[j].op == "call":
                 # a longjmp may have been delivered by this call
                 self.emit_lj_check(i)
@@ -2836,6 +2883,11 @@ class WasmGen:
                     "cur": "__cs_cur",
                     "saved_top": "__cs_saved_top",
                     "suspend": "__cs_suspend",
+                    "sp": "__cs_sp",
+                    "sl": "__cs_sl",
+                    "lj": "__cs_lj",
+                    "ljv": "__cs_ljv",
+                    "vla_seq": "__cs_vla_seq",
                 },
             }
         if self.has_sj:
@@ -2934,6 +2986,12 @@ class WasmGen:
             exps.append(("__cs_cur", 0x03, G_CS_CUR))
             exps.append(("__cs_saved_top", 0x03, G_CS_SAVED_TOP))
             exps.append(("__cs_suspend", 0x03, G_CS_SUSP))
+            # exported so that a forked child can copy the parent's wasm globals
+            exps.append(("__cs_sp", 0x03, G_SP))
+            exps.append(("__cs_sl", 0x03, G_SL))
+            exps.append(("__cs_lj", 0x03, G_LJ))
+            exps.append(("__cs_ljv", 0x03, G_LJV))
+            exps.append(("__cs_vla_seq", 0x03, G_VLA_SEQ))
         p = bytearray(uleb(len(exps)))
         for nm, kind, idx in exps:
             p += wstr(nm)

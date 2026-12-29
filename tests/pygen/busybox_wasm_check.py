@@ -23,6 +23,16 @@ def make_fixture(d):
         f.write("a\na\nb\nb\nb\nc\n")
     with open(os.path.join(d, "bin.dat"), "wb") as f:
         f.write(bytes(range(256)) * 2)
+    with open(os.path.join(d, "n"), "w") as f:
+        f.write("".join(f"{i}\n" for i in range(1, 5001)))
+    with open(os.path.join(d, "big.txt"), "w") as f:
+        f.write("".join(f"line {i} abc {i*i}\n" for i in range(1, 5001)))
+    with open(os.path.join(d, "long.txt"), "w") as f:
+        f.write(("0123456789abcdefghijklmnopqrstuvwxyz" * 600) + "\n")
+    with open(os.path.join(d, "utf8.txt"), "w", encoding="utf-8") as f:
+        f.write("привет мир\n日本語テスト\nmixed ascii\n")
+    with open(os.path.join(d, "empty.txt"), "w") as f:
+        pass
     os.symlink("a.txt", os.path.join(d, "link.txt"))
 
 def cases(d):
@@ -91,6 +101,54 @@ def cases(d):
         (["stat", "-c", "%s %f %u %g %h", d + "/a.txt"], b""),
         (["du", d], b""), (["env"], b""), (["which", "ls"], b""),
         (["bc"], b"2+3\nsqrt(9)\n"),
+        # larger inputs: 5000-line files
+        (["sort", "-rn", "-k1.2", d + "/n"], b""),
+        (["sort", "-n", d + "/n"], b""),
+        (["sort", "-rn", d + "/n"], b""),
+        (["awk", "{a[$1%7]+=$1}END{for(i=0;i<7;i++)print i,a[i]}", d + "/n"], b""),
+        (["sed", "-E", "s/([0-9])([0-9])/\\2\\1/g;5,10d;$!N;P;D", d + "/n"], b""),
+        (["grep", "-c", "abc", d + "/big.txt"], b""),
+        (["grep", "-n", "5000", d + "/big.txt"], b""),
+        (["sed", "s/abc/XYZ/g", d + "/big.txt"], b""),
+        (["wc", "-l", "-w", "-c", d + "/big.txt"], b""),
+        (["md5sum", d + "/big.txt"], b""),
+        (["sha256sum", d + "/big.txt"], b""),
+        # a 21600-character line
+        (["head", "-n", "2", d + "/long.txt"], b""),
+        (["tail", "-n", "1", d + "/long.txt"], b""),
+        (["cut", "-c", "1-40", d + "/long.txt"], b""),
+        (["fold", "-w", "72", d + "/long.txt"], b""),
+        (["tr", "-d", "\\n", d + "/long.txt"], b""),
+        (["wc", "-c", d + "/long.txt"], b""),
+        (["md5sum", d + "/long.txt"], b""),
+        # an empty file
+        (["cat", d + "/empty.txt"], b""),
+        (["grep", ".", d + "/empty.txt"], b""),
+        (["wc", "-l", "-w", "-c", d + "/empty.txt"], b""),
+        (["sort", d + "/empty.txt"], b""),
+        (["uniq", d + "/empty.txt"], b""),
+        (["head", "-n", "1", d + "/empty.txt"], b""),
+        (["tail", "-n", "1", d + "/empty.txt"], b""),
+        (["md5sum", d + "/empty.txt"], b""),
+        (["sed", "-n", "1p", d + "/empty.txt"], b""),
+        # UTF-8
+        (["grep", "\u043f\u0440\u0438\u0432\u0435\u0442", d + "/utf8.txt"], b""),
+        (["grep", "-c", "\u30c6\u30b9\u30c8", d + "/utf8.txt"], b""),
+        (["sed", "s/\u043f\u0440\u0438\u0432\u0435\u0442/\u041f\u0420\u0418\u0412\u0415\u0422/", d + "/utf8.txt"], b""),
+        (["wc", "-c", d + "/utf8.txt"], b""),
+        (["md5sum", d + "/utf8.txt"], b""),
+        # applets from the extra list
+        (["date", "-u", "-d", "@1700000000", "+%Y-%m-%d %H:%M:%S %j %a"], b""),
+        (["date", "-u", "-d", "@0", "+%s %Y"], b""),
+        (["cal", "2", "2028"], b""),
+        (["printf", "%05.1f|%-6s|%x\\n", "3.14159", "ab", "255"], b""),
+        (["dc", "-e", "2 200 ^ p"], b""),
+        (["factor", "1234567890123"], b""),
+        (["expr", "length", "hello"], b""),
+        (["sha3sum", d + "/a.txt"], b""),
+        (["gzip", "-9", "-c", d + "/a.txt"], b""),
+        (["bzip2", "-c", d + "/a.txt"], b""),
+        (["unzip", "-l", d + "/no-such.zip"], b""),
     ]
 
 def norm(name, out):
