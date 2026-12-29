@@ -258,6 +258,45 @@ function create(host, options) {
   let interactiveMode = false;
   let hostSigintPending = false;
   let idleWake = null;
+  let terminal = null;
+  let terminalWaiters = [];
+  let terminalWaitPromise = null;
+  function waitForTerminal() {
+    if (!terminalWaitPromise) {
+      terminalWaitPromise = new Promise((resolve) => { terminalWaiters.push(resolve); });
+    }
+    return terminalWaitPromise;
+  }
+  function wakeTerminalWaiters() {
+    const ws = terminalWaiters;
+    terminalWaiters = [];
+    terminalWaitPromise = null;
+    for (const r of ws) r();
+  }
+  function isTtyFd(nodeFd) {
+    if (!terminal || typeof H.isatty !== 'function') return false;
+    try { return !!H.isatty(nodeFd); } catch (e) { if (e === HOST_SUSPEND) throw e; return false; }
+  }
+
+  // Controlling terminal, if the host has one.  The line discipline lives in
+  // tools/wasmterm.js (pure JS); the host only feeds bytes and accepts bytes.
+  const termLib = (typeof globalThis !== 'undefined') ? globalThis.WasmGenTerm : null;
+  if (termLib && typeof termLib.Terminal === 'function') {
+    let rows = 24, cols = 80;
+    try {
+      const ts = typeof H.ttySize === 'function' ? H.ttySize(0) : null;
+      if (ts) { rows = ts.rows || rows; cols = ts.cols || cols; }
+    } catch (e) { if (e === HOST_SUSPEND) throw e; }
+    terminal = new termLib.Terminal({
+      rows, cols,
+      write: (bytes, fd) => {
+        if (typeof H.writeTerminal === 'function') return H.writeTerminal(fd, bytes);
+        if (typeof H.write === 'function') return H.write(fd, bytes, 0, bytes.length, undefined);
+        return bytes.length;
+      },
+      signal: (sig) => { deliverHostSigint(sched); wakeTerminalWaiters(); }
+    });
+  }
 
   // scratch arena above the module's initial memory (its stack is below that)
   let scratchBase = meta.memory_pages * 65536;
@@ -395,7 +434,9 @@ function create(host, options) {
   function pollFd(proc, f, ms) {
     const obj = f < 0 ? null : fdTable.get(f);
     if (!obj) { setErrno(9); return -1; }
+    const isTty = (o) => o.kind === 'file' && isTtyFd(o.nodeFd);
     const isReady = (o) => {
+      if (isTty(o)) return !terminal || terminal.hasInput() || terminal._eof;
       if (o.kind !== 'pipe') return true;
       const pipe = o.pipe;
       return o.readable ? (pipe.len > 0 || pipe.writers <= 0)
@@ -410,6 +451,7 @@ function create(host, options) {
     if (deadline !== undefined && currentClockMs() >= deadline) return 0;
     proc.pending = {
       kind: 'poll',
+      tty: isTty(obj),
       canRun: () => isReady(obj) ||
         (deadline !== undefined && currentClockMs() >= deadline),
       wakeAt: deadline,
@@ -882,6 +924,21 @@ function create(host, options) {
         }
         const obj = fdTable.get(f);
         if (!obj) { setErrno(9); return -1n; }
+        if (obj.kind === 'file' && isTtyFd(obj.nodeFd)) {
+          if (proc.pending && proc.pending.kind === 'ttyread') proc.pending = null;
+          const data = terminal.read(len);
+          if (data === null) {
+            proc.pending = {
+              kind: 'ttyread',
+              canRun: () => terminal.hasInput() || terminal._eof
+            };
+            proc.suspend('blocked');
+            return 0n;
+          }
+          if (data.length === 0) return 0n;
+          writeBytes(buf, data);
+          return BigInt(data.length);
+        }
         if (obj.kind === 'pipe') {
           if (obj.pipe.len === 0 && obj.pipe.writers > 0) {
             proc.pending = {
@@ -932,6 +989,10 @@ function create(host, options) {
             return 0n;
           }
           return BigInt(res.n);
+        }
+        if (obj.kind === 'file' && isTtyFd(obj.nodeFd)) {
+          terminal.outputBytes(b, obj.nodeFd);
+          return BigInt(len);
         }
         const r = jsWrite(f, b, 0, len);
         if (r < 0 && lastErrno === 32) raiseSignal(13);
@@ -1635,6 +1696,53 @@ function create(host, options) {
           target.pgid = gg === 0 ? target.pid : gg;
           return 0;
         }
+        if (c === 1781 || c === 1782) {  // tcgetattr / tcsetattr (struct termios *)
+          const obj = fdTable.get(f);
+          if (!obj || obj.kind !== 'file' || !isTtyFd(obj.nodeFd)) { setErrno(25); return -1; }
+          const ptr = Number(arg);
+          if (!ptr) { setErrno(14); return -1; }
+          const dv = new DataView(memory.buffer);
+          const u8 = new Uint8Array(memory.buffer);
+          if (c === 1781) {
+            const s = terminal.snapshot();
+            dv.setUint32(ptr, s.iflag >>> 0, true);
+            dv.setUint32(ptr + 4, s.oflag >>> 0, true);
+            dv.setUint32(ptr + 8, s.cflag >>> 0, true);
+            dv.setUint32(ptr + 12, s.lflag >>> 0, true);
+            u8[ptr + 16] = 0;
+            u8.set(s.cc, ptr + 17);
+            dv.setUint32(ptr + 52, 38400, true);
+            dv.setUint32(ptr + 56, 38400, true);
+            return 0;
+          }
+          const cc = [];
+          for (let i = 0; i < 32; i++) cc.push(u8[ptr + 17 + i]);
+          terminal.setAttr({
+            iflag: dv.getUint32(ptr, true),
+            oflag: dv.getUint32(ptr + 4, true),
+            cflag: dv.getUint32(ptr + 8, true),
+            lflag: dv.getUint32(ptr + 12, true),
+            cc
+          });
+          return 0;
+        }
+        if (c === 1783) {                // TIOCGWINSZ via fcntl (port.c ioctl)
+          const obj = fdTable.get(f);
+          if (!obj || obj.kind !== 'file' || !isTtyFd(obj.nodeFd)) { setErrno(25); return -1; }
+          const ptr = Number(arg);
+          if (!ptr) { setErrno(14); return -1; }
+          const ws = terminal.winsize();
+          const b = Bytes.alloc(8);
+          b.writeUInt16LE(ws.rows, 0); b.writeUInt16LE(ws.cols, 2);
+          writeBytes(ptr, b);
+          return 0;
+        }
+        if (c === 1784) {                // tcflush(fd, queue)
+          const obj = fdTable.get(f);
+          if (!obj || obj.kind !== 'file' || !isTtyFd(obj.nodeFd)) { setErrno(25); return -1; }
+          terminal.flush(Number(arg));
+          return 0;
+        }
         if (f < 0 || !fdTable.has(f)) { setErrno(9); return -1; }
         if (c === 5 || c === 6 || c === 7) {   // F_GETLK/F_SETLK/F_SETLKW
           if (c === 5 && Number(arg)) {
@@ -1660,9 +1768,10 @@ function create(host, options) {
       case 'ioctl': return (fd, request, arg) => {
         if (Number(request) !== 0x5413) { setErrno(25); return -1; }
         const f = Number(fd);
-        const tty = H.isatty ? !!H.isatty(f) : false;
-        if (!tty) { setErrno(25); return -1; }
-        const tsz = (H.ttySize ? H.ttySize(f) : null) || { rows: 24, cols: 80 };
+        const obj = fdTable.get(f);
+        if (!obj || obj.kind !== 'file' || !isTtyFd(obj.nodeFd)) { setErrno(25); return -1; }
+        const tsz = terminal ? terminal.winsize()
+          : ((H.ttySize ? H.ttySize(obj.nodeFd) : null) || { rows: 24, cols: 80 });
         const rows = tsz.rows || 24, cols = tsz.cols || 80;
         const b = Bytes.alloc(8);
         b.writeUInt16LE(rows, 0); b.writeUInt16LE(cols, 2);
@@ -1764,6 +1873,52 @@ function create(host, options) {
 
   // ---- processes: per-process runtime state, fork/exec/wait and the scheduler
   const progCache = new Map();
+  // Instances of exited fork children are reused: building a WebAssembly.Instance
+  // and letting its 70 MB memory be garbage collected was most of fork's cost.
+  // A reused instance keeps its wasm memory and imports; the import closures see
+  // the current owner through a proxy, and a fork overwrites every page the
+  // parent can have touched (static data, touched heap pages, stack, copy stack,
+  // scratch), so no state leaks from the previous child.
+  const instancePools = new Map();
+  const MAX_POOLED_INSTANCES = 2;
+  function makeProcProxy(p) {
+    const box = { proc: p };
+    const proxy = new Proxy({}, {
+      get(_t, k) {
+        const o = box.proc;
+        const v = o[k];
+        return typeof v === 'function' ? v.bind(o) : v;
+      },
+      set(_t, k, v) { box.proc[k] = v; return true; }
+    });
+    return { proxy, box };
+  }
+  function instantiateFor(p, moduleRec, procArg) {
+    const { proxy, box } = makeProcProxy(procArg || p);
+    const inst = new WebAssembly.Instance(moduleRec.module, makeImports(p, proxy));
+    const exports = inst.exports;
+    const memory = exports.memory;
+    if (!memory) throw new Error('the wasm module does not export memory');
+    return { exports, memory, box };
+  }
+  function acquireForkInstance(p, moduleRec, procArg) {
+    const pool = instancePools.get(moduleRec);
+    if (pool && pool.length) {
+      const rec = pool.pop();
+      rec.box.proc = procArg || p;
+      return rec;
+    }
+    return instantiateFor(p, moduleRec, procArg || p);
+  }
+  function releaseInstance(p) {
+    const rt = p && p.rt;
+    if (!rt || !rt.exp || !rt.memory || rt.instanceReleased) return;
+    rt.instanceReleased = true;
+    const pool = instancePools.get(p.moduleRec);
+    if (pool && pool.length >= MAX_POOLED_INSTANCES) return;
+    const rec = { exports: rt.exp, memory: rt.memory, box: p.procBox || rt.procBox };
+    if (pool) pool.push(rec); else instancePools.set(p.moduleRec, [rec]);
+  }
   function loadProgramModule(filePath, bytesOpt) {
     let real = filePath;
     if (!bytesOpt) {
@@ -1778,10 +1933,10 @@ function create(host, options) {
     progCache.set(key, rec);
     return rec;
   }
-  function makeImports(p) {
+  function makeImports(p, procArg) {
     const imports = { env: {} };
     for (const imp of p.moduleRec.meta.imports) {
-      const fn = callbacks(p, imp);
+      const fn = callbacks(procArg || p, imp);
       if (!fn) {
         // Fail when the module is loaded, not only when the import is first
         // called: a missing host function must be visible before any work.
@@ -1847,10 +2002,10 @@ function create(host, options) {
     p.moduleRec = moduleRec;
     meta = moduleRec.meta;
     addrToName = null;
-    const inst = new WebAssembly.Instance(moduleRec.module, makeImports(p));
-    exp = inst.exports;
-    memory = exp.memory;
-    if (!memory) throw new Error('the wasm module does not export memory');
+    const made = instantiateFor(p, moduleRec, p);
+    exp = made.exports;
+    memory = made.memory;
+    p.procBox = made.box;
     scratchBase = meta.memory_pages * 65536;
     scratchOff = 0;
     errnoAddr = heapBytes(Bytes.alloc(8));
@@ -2020,31 +2175,21 @@ function create(host, options) {
     if ([17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28].includes(s)) return;
     sc.finish(target, 0, s);
   }
-  // Ctrl-C: signal the foreground job only.  Busybox ash puts a background
-  // job (started with &) into its own process group; the foreground job
-  // inherits the root shell's group.  When there is no foreground child, the
-  // root shell gets it.
+  // Ctrl-C: signal the whole foreground process group, including the shell
+  // itself.  Busybox ash puts a background job (started with &) into its own
+  // process group; the foreground job and the root shell share the root
+  // group.  What to do with SIGINT is decided by each process (the shell's
+  // handler at an interactive prompt does not exit).
   function deliverHostSigint(sc) {
     hostSigintPending = false;
     if (!sc) { if (H.exit) H.exit(130); return; }
     const root = sc.root;
     const rootPgid = root ? (root.pgid || root.pid) : 0;
+    const fgPgid = terminal && terminal.foregroundPgid ? terminal.foregroundPgid : rootPgid;
     const targets = [];
     for (const p of sc.procs.values()) {
-      if (p === root || p.status === 'exited') continue;
-      let a = p, child = false;
-      while (a) { if (a.parent === root) { child = true; break; } a = a.parent; }
-      if (child && (p.pgid || p.pid) === rootPgid) targets.push(p);
-    }
-    if (targets.length === 0 && root && root.status !== 'exited') {
-      // No foreground job.  If background jobs exist, Ctrl-C at the prompt
-      // must not touch them nor kill the shell; only signal the root when it
-      // is the only live process.
-      let anyLive = false;
-      for (const p of sc.procs.values()) {
-        if (p !== root && p.status !== 'exited') { anyLive = true; break; }
-      }
-      if (!anyLive) targets.push(root);
+      if (p.status === 'exited') continue;
+      if ((p.pgid || p.pid) === fgPgid) targets.push(p);
     }
     for (const t of targets) signalProcessFromHost(sc, t, 2);
   }
@@ -2142,11 +2287,16 @@ function create(host, options) {
     }
     const src = new Uint8Array(srcMem.buffer, 0, nbytes);
     const dst = new Uint8Array(dstMem.buffer, 0, nbytes);
+    // Compare 4 bytes at a time: byte-by-byte comparison of the static data
+    // pages was the largest single cost of fork.  Only changed pages are copied.
+    const src32 = new Uint32Array(srcMem.buffer, 0, nbytes >>> 2);
+    const dst32 = new Uint32Array(dstMem.buffer, 0, nbytes >>> 2);
     for (const off of pageSet) {
       const end = Math.min(off + PAGE, nbytes);
-      let same = true;
-      for (let i = off; i < end; i++) { if (src[i] !== dst[i]) { same = false; break; } }
-      if (!same) dst.set(src.subarray(off, end), off);
+      const w0 = off >>> 2, w1 = end >>> 2;
+      let i = w0;
+      while (i < w1 && src32[i] === dst32[i]) i++;
+      if (i < w1) dst.set(src.subarray(off, end), off);
     }
   }
   function completeFork(p) {
@@ -2160,10 +2310,10 @@ function create(host, options) {
     child.argv = p.argv.slice();
     child.env = new Map(par.env);
     child.entryArgs = p.entryArgs.slice();
-    const inst = new WebAssembly.Instance(p.moduleRec.module, makeImports(child));
-    const cexp = inst.exports;
-    const cmem = cexp.memory;
-    if (!cmem) throw new Error('the wasm module does not export memory');
+    const made = acquireForkInstance(p, p.moduleRec, child);
+    const cexp = made.exports;
+    const cmem = made.memory;
+    child.procBox = made.box;
     const pmem = par.memory;
     const needBytes = pmem.buffer.byteLength;
     if (cmem.buffer.byteLength < needBytes)
@@ -2189,7 +2339,8 @@ function create(host, options) {
       sjLive: new Set(par.sjLive), sjLast: par.sjLast,
       atexitFns: par.atexitFns.slice(), strerrorCache: new Map(par.strerrorCache),
       envPtrs: new Map(), procUmask: par.procUmask,
-      cwd: par.cwd, env: new Map(par.env), addrToName: par.addrToName
+      cwd: par.cwd, env: new Map(par.env), addrToName: par.addrToName,
+      procBox: made.box, instanceReleased: false
     };
     child.fresh = false;
     child.resuming = true;
@@ -2219,6 +2370,7 @@ function create(host, options) {
     for (const fd of [...oldFdTable.keys()]) {
       if (popenFds && popenFds.has(fd)) { oldFdTable.delete(fd); }
     }
+    releaseInstance(p);
     initRuntime(p, pend.moduleRec, pend.argv, pend.envMap,
       { fdTable: oldFdTable, fdFlags: oldFdFlags, cwd: old.cwd, umask: old.procUmask });
     // POSIX: dispositions set to SIG_IGN stay ignored across execve(2)
@@ -2299,17 +2451,24 @@ function create(host, options) {
           hostWaits.push(p.pending.promise);
       }
       let next = null;
+      let ttyWait = false;
       for (const p of sc.procs.values()) {
         if (p.status !== 'blocked' || !p.pending) continue;
+        if (p.pending.kind === 'ttyread' || p.pending.tty) ttyWait = true;
         if (p.pending.wakeAt !== undefined && (next === null || p.pending.wakeAt < next))
           next = p.pending.wakeAt;
       }
       if (!realTime) {
-        if (hostWaits.length) return Promise.race(hostWaits);
+        if (hostWaits.length || ttyWait) {
+          const ps = hostWaits.slice();
+          if (ttyWait) ps.push(waitForTerminal());
+          return Promise.race(ps);
+        }
         return null;
       }
-      if (next === null && hostWaits.length === 0) return null;
+      if (next === null && hostWaits.length === 0 && !ttyWait) return null;
       const promises = hostWaits.slice();
+      if (ttyWait) promises.push(waitForTerminal());
       if (next !== null) {
         const diff = Math.max(0, next - currentClockMs());
         const waitMs = Math.min(diff, 20);
@@ -2330,6 +2489,7 @@ function create(host, options) {
         if (rt.fdFlags) rt.fdFlags.delete(fd);
         dropFdRef(obj);
       }
+      releaseInstance(p);
     },
     completeFork: (p) => completeFork(p),
     completeExec: (p) => completeExec(p),
@@ -2362,7 +2522,21 @@ function create(host, options) {
   return {
     run: () => sched.runAsync(),
     scheduler: () => sched,
-    host: schedHost
+    host: schedHost,
+    terminal: () => terminal,
+    feedTerminal: (bytes) => {
+      if (!terminal) return;
+      terminal.feed(bytes);
+      wakeTerminalWaiters();
+    },
+    endTerminal: () => {
+      if (!terminal) return;
+      terminal.end();
+      wakeTerminalWaiters();
+    },
+    resizeTerminal: (cols, rows) => {
+      if (terminal) terminal.resize(cols, rows);
+    }
   };
 }
 

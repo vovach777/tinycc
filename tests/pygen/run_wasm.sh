@@ -390,6 +390,20 @@ if sh "$top/tools/build_wasm.sh" "$t/wbuild" busybox ffmpeg sqlite3 tinycc > "$t
     else
         cat "$t/bsh.txt"; no "busybox sh"
     fi
+    # Interactive terminal through a real pty: prompt, arrows/history, Tab,
+    # Backspace, Ctrl-C, Ctrl-D, stty, less, vi.  Without /dev/ptmx the script
+    # prints SKIP and is not counted as a pass.
+    if $PY "$here/wasmterm_pty_check.py" --native "$t/wbuild/busybox.native" \
+            --node "$NODE" --host "$WASMHOST" --wasm "$t/wbuild/busybox.wasm" \
+            > "$t/pty.txt" 2>&1; then
+        if grep -q '^SKIP ' "$t/pty.txt"; then
+            cat "$t/pty.txt"
+        else
+            ok "busybox pty: prompt, history, Tab, Ctrl-C, Ctrl-D, stty, less, vi vs native"
+        fi
+    else
+        cat "$t/pty.txt"; no "busybox pty"
+    fi
     if $PY "$here/ffmpeg_wasm_check.py" --node "$NODE" --host "$WASMHOST" \
             --wasm "$t/wbuild/ffmpeg.wasm" --ffmpeg-py "$top/../build/ffmpeg.py" \
             --libpy "$LIBPY" > "$t/ff.txt" 2>&1; then

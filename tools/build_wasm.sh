@@ -51,7 +51,9 @@ build_busybox() {
     S=$B/busybox-1.36.1
     M=$B/musl-1.2.6
     O=$B/obj
-    if [ ! -d "$S" ] || [ ! -d "$M" ] || [ ! -f "$B/files.txt" ]; then
+    cfg_sig=$(cat "$VOS_PROGRAMS/busybox/config" "$VOS_PROGRAMS/busybox/busybox.diff" "$VOS_PROGRAMS/busybox/musl.diff" | cksum)
+    old_sig=$(cat "$B/config.sig" 2>/dev/null || true)
+    if [ ! -d "$S" ] || [ ! -d "$M" ] || [ ! -f "$B/files.txt" ] || [ "$cfg_sig" != "$old_sig" ]; then
         rm -rf "$B"; mkdir -p "$B" "$O"
         tar --no-same-owner -xf "$BUILD_SRC/busybox-1.36.1.tar.bz2" -C "$B"
         tar --no-same-owner -xf "$BUILD_SRC/musl-1.2.6.tar.gz" -C "$B"
@@ -60,6 +62,7 @@ build_busybox() {
         cp "$VOS_PROGRAMS/busybox/config" "$S/.config"
         (cd "$S" && yes '' | make oldconfig > "$B/make.log" 2>&1; make -j"$JOBS" SKIP_STRIP=y busybox_unstripped >> "$B/make.log" 2>&1) \
             || { tail -n 20 "$B/make.log"; exit 1; }
+        printf '%s\n' "$cfg_sig" > "$B/config.sig"
     fi
     mkdir -p "$O"
     if [ -f "$S/busybox" ]; then cp "$S/busybox" "$OUT/busybox.native"
@@ -77,7 +80,7 @@ build_busybox() {
     while read -r f; do
         case $f in
             ./libbb/appletlib.c) continue;;
-            ./libbb/herror_msg.c|./libbb/inet_common.c|./libbb/xconnect.c|./libbb/login.c|./libbb/speed_table.c)
+            ./libbb/herror_msg.c|./libbb/inet_common.c|./libbb/xconnect.c|./libbb/login.c)
                 continue;;
         esac
         [ ! -f "$S/$f" ] || src_bb "$f" "$(echo "$f" | sed 's,^\./,,; s,/,_,g; s,\.c$,.o,')"

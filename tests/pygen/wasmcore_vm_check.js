@@ -29,6 +29,7 @@ const tccBytes = new Uint8Array(fs.readFileSync(arg('tcc')));
 const pytcc = arg('pytcc');
 const toolsDir = path.resolve(__dirname, '..', '..', 'tools');
 const wasmprocSrc = fs.readFileSync(path.join(toolsDir, 'wasmproc.js'), 'utf8');
+const wasmtermSrc = fs.readFileSync(path.join(toolsDir, 'wasmterm.js'), 'utf8');
 const wasmcoreSrc = fs.readFileSync(path.join(toolsDir, 'wasmcore.js'), 'utf8');
 
 const APPLETS = new Set([
@@ -39,7 +40,7 @@ const APPLETS = new Set([
   'pwd', 'readlink', 'realpath', 'rm', 'rmdir', 'sed', 'seq', 'sh', 'sha1sum',
   'sha256sum', 'sha512sum', 'sleep', 'sort', 'split', 'stat', 'strings', 'tail',
   'tar', 'tee', 'test', 'timeout', 'touch', 'tr', 'true', 'uname', 'uniq',
-  'usleep', 'wc', 'which', 'xargs', 'xxd', 'yes'
+  'usleep', 'wc', 'which', 'xargs', 'xxd', 'yes', 'stty', 'vi', 'less'
 ]);
 
 const S_IFREG = 0o100000, S_IFDIR = 0o040000, S_IFLNK = 0o120000, S_IFCHR = 0o020000;
@@ -73,7 +74,13 @@ class MemoryFs {
     return e;
   }
   mkdirp(p) {
-    const segs = norm(p).split('/').filter(Boolean);
+    p = norm(p);
+    if (p === '/') {
+      if (!this.files.has('/'))
+        this.add('/', { type: 'dir', mode: S_IFDIR | 0o755, data: new Uint8Array(0), ino: this.ino++ });
+      return;
+    }
+    const segs = p.split('/').filter(Boolean);
     let cur = '';
     for (const s of segs) {
       cur += '/' + s;
@@ -147,7 +154,8 @@ class MemoryFs {
   }
 }
 
-function makeHost(mem, programMap, io) {
+function makeHost(mem, programMap, io, extra) {
+  extra = extra || {};
   const fds = new Map();
   let nextFd = 10;
   function alloc(obj) { const fd = nextFd++; fds.set(fd, obj); return fd; }
@@ -362,8 +370,14 @@ function makeHost(mem, programMap, io) {
     getgid() { return 1000; },
     userInfo() { return { uid: 1000, gid: 1000, username: 'user', homedir: '/work', shell: '/bin/sh' }; },
     memoryUsageRss() { return process.memoryUsage().rss; },
-    isatty() { return false; },
-    ttySize() { return null; },
+    isatty(fd) { return extra.tty ? (fd === 0 || fd === 1 || fd === 2) : false; },
+    ttySize(fd) {
+      return extra.tty ? { rows: extra.rows || 24, cols: extra.cols || 80 } : null;
+    },
+    writeTerminal(fd, bytes) {
+      for (let i = 0; i < bytes.length; i++) io.ttyOut.push(bytes[i]);
+      return bytes.length;
+    },
     watchSignal() { return false; },
     unwatchSignal() {},
     killSelf() {},
@@ -394,9 +408,10 @@ function makeHost(mem, programMap, io) {
 async function runProgram(mem, rootBytes, rootName, argv, env, stdin, extra) {
   extra = extra || {};
   const io = {
-    stdin: Uint8Array.from(stdin || []), stdinPos: 0, stdout: [], stderr: [], hostExit: null
+    stdin: Uint8Array.from(stdin || []), stdinPos: 0, stdout: [], stderr: [],
+    ttyOut: [], hostExit: null
   };
-  const host = makeHost(mem, null, io);
+  const host = makeHost(mem, null, io, extra);
   // std descriptors as the core expects to find them in its own table?  The
   // core installs 0/1/2 itself; the host only sees nodeFd 1/2 through write.
   const context = vm.createContext({
@@ -418,15 +433,37 @@ async function runProgram(mem, rootBytes, rootName, argv, env, stdin, extra) {
     "['require','process','Buffer','fs','os','child_process','setTimeout','module','exports','__dirname','__filename']" +
     ".filter(function (n) { return typeof globalThis[n] !== 'undefined'; }).join(',')", context);
   vm.runInContext('(function(){\n' + strip(wasmprocSrc) + '\n})()', context, { filename: 'wasmproc.js' });
+  vm.runInContext('(function(){\n' + strip(wasmtermSrc) + '\n})()', context, { filename: 'wasmterm.js' });
   vm.runInContext('(function(){\n' + strip(wasmcoreSrc) + '\n})()', context, { filename: 'wasmcore.js' });
   let code;
   try {
-    code = await vm.runInContext('globalThis.WasmGenCore.create(__host, __options).run()', context);
+    const core = vm.runInContext('globalThis.WasmGenCore.create(__host, __options)', context);
+    if (extra.feeds) {
+      for (const f of extra.feeds) {
+        const bytes = typeof f.bytes === 'string'
+          ? Array.from(Buffer.from(f.bytes, 'latin1')) : Array.from(f.bytes);
+        setTimeout(() => {
+          try { core.feedTerminal(Uint8Array.from(bytes)); } catch (e) {}
+        }, f.afterMs || 0);
+      }
+    }
+    let timer = null, timedOut = false;
+    if (extra.timeoutMs) {
+      timer = setTimeout(() => {
+        timedOut = true;
+        try { core.endTerminal(); } catch (e) {}
+      }, extra.timeoutMs);
+    }
+    code = await core.run();
+    if (timer) clearTimeout(timer);
+    if (timedOut && extra.timeoutFails) code = 'timeout';
   } catch (e) {
-    return { code: 1, stdout: Buffer.from(io.stdout), stderr: Buffer.from(io.stderr), error: e };
+    return { code: 1, stdout: Buffer.from(io.stdout), stderr: Buffer.from(io.stderr),
+      ttyOut: Buffer.from(io.ttyOut), error: e };
   }
   if (io.hostExit !== null && (code === undefined || code === null)) code = io.hostExit;
-  return { code, stdout: Buffer.from(io.stdout), stderr: Buffer.from(io.stderr), nodeGlobals };
+  return { code, stdout: Buffer.from(io.stdout), stderr: Buffer.from(io.stderr),
+    ttyOut: Buffer.from(io.ttyOut), nodeGlobals };
 }
 
 (async () => {
@@ -506,6 +543,148 @@ async function runProgram(mem, rootBytes, rootName, argv, env, stdin, extra) {
   check('tcc -c hello.c in vm equals py-tcc', r.code === 0 && same,
     `rc=${r.code} out=${JSON.stringify(r.stdout.toString())} err=${JSON.stringify(r.stderr.toString())} ` +
     `obj=${obj ? obj.data.length : 'none'} ref=${refBytes ? refBytes.length : 'none'}`);
+
+  // ---------------- terminal (tty) scenarios in the vm ----------------
+  // The host only feeds bytes and collects output; line discipline, termios,
+  // echo, signals and canonical/raw modes all live in tools/wasmterm.js.
+  const ttyEnv = Object.assign({}, env, { PS1: '# ', TERM: 'dumb' });
+  function ttyOutOf(r) { return r.ttyOut.toString('latin1'); }
+
+  mem.put('/work/hello.txt', Buffer.from('contents of hello\n'), 0o644);
+  mem.put('/work/tabfile.txt', Buffer.from('tab completion worked\n'), 0o644);
+  let longText = '';
+  for (let i = 1; i <= 100; i++) longText += 'line ' + i + '\n';
+  mem.put('/work/long.txt', Buffer.from(longText), 0o644);
+  mem.put('/work/v.txt', Buffer.from('line one\n'), 0o644);
+
+  r = await runProgram(mem, busyboxBytes, 'busybox.wasm', ['busybox.wasm', 'sh', '-i'],
+    ttyEnv, null, {
+      tty: true, rows: 24, cols: 80, timeoutMs: 5000, timeoutFails: true,
+      feeds: [
+        { afterMs: 100, bytes: 'echo hello\n' },
+        { afterMs: 250, bytes: 'echo abX\x7f\n' },
+        { afterMs: 400, bytes: 'echo one\n' },
+        { afterMs: 550, bytes: 'echo two\n' },
+        { afterMs: 700, bytes: '\x1b[A\n' },
+        { afterMs: 850, bytes: 'cat tabf\t\n' },
+        { afterMs: 1000, bytes: 'exit\n' }
+      ]
+    });
+  let tout = ttyOutOf(r);
+  const twoCount = (tout.match(/two\r\n/g) || []).length;
+  check('tty: prompt, echo, backspace, history, tab completion',
+    r.code === 0 && tout.includes('# ') && tout.includes('hello\r\n') &&
+    tout.includes('ab\r\n') && !tout.includes('abX\r\n') && twoCount >= 2 &&
+    tout.includes('tab completion worked\r\n'),
+    `rc=${r.code} two=${twoCount} out=${JSON.stringify(tout)} err=${JSON.stringify(r.stderr.toString())}`);
+
+  r = await runProgram(mem, busyboxBytes, 'busybox.wasm', ['busybox.wasm', 'sh', '-i'],
+    ttyEnv, null, {
+      tty: true, timeoutMs: 3000, timeoutFails: true,
+      feeds: [
+        { afterMs: 100, bytes: '\x03' },
+        { afterMs: 250, bytes: 'echo alive\n' },
+        { afterMs: 400, bytes: 'exit\n' }
+      ]
+    });
+  tout = ttyOutOf(r);
+  check('tty: Ctrl-C at prompt keeps the shell',
+    r.code === 0 && tout.includes('alive\r\n') && tout.includes('^C'),
+    `rc=${r.code} out=${JSON.stringify(tout)}`);
+
+  r = await runProgram(mem, busyboxBytes, 'busybox.wasm', ['busybox.wasm', 'sh', '-i'],
+    ttyEnv, null, {
+      tty: true, timeoutMs: 3000, timeoutFails: true,
+      feeds: [
+        { afterMs: 100, bytes: 'cat\n' },
+        { afterMs: 250, bytes: 'abc\n' },
+        { afterMs: 400, bytes: '\x03' },
+        { afterMs: 550, bytes: 'echo back\n' },
+        { afterMs: 700, bytes: 'exit\n' }
+      ]
+    });
+  tout = ttyOutOf(r);
+  check('tty: Ctrl-C interrupts foreground cat, shell survives',
+    r.code === 0 && tout.includes('abc\r\n') && tout.includes('back\r\n'),
+    `rc=${r.code} out=${JSON.stringify(tout)} err=${JSON.stringify(r.stderr.toString())}`);
+
+  r = await runProgram(mem, busyboxBytes, 'busybox.wasm', ['busybox.wasm', 'sh', '-i'],
+    ttyEnv, null, {
+      tty: true, timeoutMs: 3000, timeoutFails: true,
+      feeds: [{ afterMs: 100, bytes: '\x04' }]
+    });
+  check('tty: Ctrl-D at prompt exits the shell', r.code === 0,
+    `rc=${r.code} out=${JSON.stringify(ttyOutOf(r))} err=${JSON.stringify(r.stderr.toString())}`);
+
+  r = await shell('stty size', { tty: true, rows: 24, cols: 80, timeoutMs: 3000, timeoutFails: true });
+  check('tty: stty size reports the window size',
+    r.code === 0 && ttyOutOf(r).includes('24 80\r\n'),
+    `rc=${r.code} out=${JSON.stringify(ttyOutOf(r))} err=${JSON.stringify(r.stderr.toString())}`);
+
+  r = await shell('stty -a', { tty: true, rows: 30, cols: 100, timeoutMs: 3000, timeoutFails: true });
+  tout = ttyOutOf(r);
+  check('tty: stty -a reports window size and flags',
+    r.code === 0 && tout.includes('rows 30') && tout.includes('columns 100') &&
+    tout.includes('icanon') && tout.includes('echo'),
+    `rc=${r.code} out=${JSON.stringify(tout)} err=${JSON.stringify(r.stderr.toString())}`);
+
+  r = await shell('less /work/long.txt', {
+    tty: true, rows: 24, cols: 80, timeoutMs: 3000, timeoutFails: true,
+    feeds: [{ afterMs: 250, bytes: 'q' }]
+  });
+  tout = ttyOutOf(r);
+  check('tty: less displays a file and quits on q',
+    r.code === 0 && tout.includes('line 1') && !tout.includes('line 100'),
+    `rc=${r.code} out=${JSON.stringify(tout.slice(0, 600))} err=${JSON.stringify(r.stderr.toString())}`);
+
+  r = await shell('vi /work/v.txt', {
+    tty: true, rows: 24, cols: 80, timeoutMs: 4000, timeoutFails: true,
+    feeds: [
+      { afterMs: 250, bytes: 'ihello ' },
+      { afterMs: 400, bytes: '\x1b' },
+      { afterMs: 600, bytes: ':wq\n' }
+    ]
+  });
+  const v = mem.get('/work/v.txt');
+  const vtext = v ? Buffer.from(v.data).toString('latin1') : '';
+  check('tty: vi insert, escape, :wq writes the file',
+    r.code === 0 && vtext.includes('line one') && vtext.includes('hello '),
+    `rc=${r.code} file=${JSON.stringify(vtext)} out=${JSON.stringify(ttyOutOf(r))} err=${JSON.stringify(r.stderr.toString())}`);
+
+  r = await shell("sh -c 'sleep 5; echo no'", {
+    tty: true, timeoutMs: 3000, timeoutFails: true,
+    feeds: [{ afterMs: 250, bytes: '\x03' }]
+  });
+  tout = ttyOutOf(r);
+  check('tty: Ctrl-C kills a non-interactive sh -c before its next command',
+    r.code !== 0 && !tout.includes('no\r\n'),
+    `rc=${r.code} out=${JSON.stringify(tout)} err=${JSON.stringify(r.stderr.toString())}`);
+
+  r = await shell("sh -c \"trap 'echo caught' INT; sleep 5; echo after\"", {
+    tty: true, timeoutMs: 3000, timeoutFails: true,
+    feeds: [{ afterMs: 250, bytes: '\x03' }]
+  });
+  tout = ttyOutOf(r);
+  check('tty: trap INT runs in the shell and the script continues',
+    r.code === 0 && tout.includes('caught\r\n') && tout.includes('after\r\n'),
+    `rc=${r.code} out=${JSON.stringify(tout)} err=${JSON.stringify(r.stderr.toString())}`);
+
+  r = await runProgram(mem, busyboxBytes, 'busybox.wasm', ['busybox.wasm', 'sh', '-i'],
+    ttyEnv, null, {
+      tty: true, timeoutMs: 5000, timeoutFails: true,
+      feeds: [
+        { afterMs: 100, bytes: 'sleep 1 &\n' },
+        { afterMs: 250, bytes: 'cat\n' },
+        { afterMs: 400, bytes: '\x03' },
+        { afterMs: 550, bytes: 'wait; echo status=$?\n' },
+        { afterMs: 1800, bytes: 'echo alive\n' },
+        { afterMs: 1950, bytes: 'exit\n' }
+      ]
+    });
+  tout = ttyOutOf(r);
+  check('tty: Ctrl-C does not touch a background job',
+    r.code === 0 && tout.includes('status=0') && tout.includes('alive\r\n'),
+    `rc=${r.code} out=${JSON.stringify(tout)} err=${JSON.stringify(r.stderr.toString())}`);
 
   console.log(`wasm core in vm: ${good}/${total}`);
   process.exit(good === total ? 0 : 1);

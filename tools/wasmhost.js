@@ -20,6 +20,7 @@ const tty = require('tty');
 const child_process = require('child_process');
 
 require(path.join(__dirname, 'wasmproc.js'));
+require(path.join(__dirname, 'wasmterm.js'));
 require(path.join(__dirname, 'wasmcore.js'));
 
 const BUSYBOX_APPLETS = ["[", "[[", "ash", "awk", "base32", "base64", "basename", "bc", "bunzip2", "bzcat", "cat", "chmod", "cksum", "cmp", "comm", "cp", "crc32", "cut", "date", "dc", "dd", "diff", "dirname", "du", "echo", "ed", "egrep", "env", "expand", "expr", "factor", "false", "fgrep", "find", "fold", "grep", "groups", "gunzip", "gzip", "head", "hexdump", "id", "install", "kill", "link", "ln", "ls", "md5sum", "mkdir", "mktemp", "mv", "nl", "nohup", "nproc", "od", "paste", "patch", "pipe_progress", "printenv", "printf", "pwd", "readlink", "realpath", "rev", "rm", "rmdir", "run-parts", "sed", "seq", "sh", "sha1sum", "sha256sum", "sha512sum", "shuf", "sleep", "sort", "split", "stat", "strings", "sum", "sync", "tac", "tail", "tar", "tee", "test", "timeout", "touch", "tr", "tree", "true", "truncate", "tsort", "tty", "uname", "unexpand", "uniq", "unlink", "unzip", "usleep", "uudecode", "uuencode", "wc", "which", "whoami", "xargs", "xxd", "yes", "zcat"];
@@ -217,6 +218,9 @@ function main() {
     writeStderr: (bytes) => {
       try { return fs.writeSync(2, bytes); } catch (e) { return -1; }
     },
+    writeTerminal: (fd, bytes) => {
+      try { return fs.writeSync(fd, bytes); } catch (e) { return -1; }
+    },
 
     // time
     now: () => Date.now(),
@@ -291,9 +295,32 @@ function main() {
     ppid: process.ppid || 1,
     umask: process.umask()
   };
-  globalThis.WasmGenCore.create(host, options).run().then(
-    (code) => { process.exitCode = code; },
-    (e) => { console.error(e && e.stack || e); process.exit(1); }
+  const core = globalThis.WasmGenCore.create(host, options);
+  let ttyStarted = false;
+  if (process.stdin.isTTY) {
+    try { process.stdin.setRawMode(true); } catch (e) {}
+    process.stdin.resume();
+    process.stdin.on('data', (buf) => {
+      try {
+        core.feedTerminal(new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength));
+      } catch (e) {
+        console.error(e && e.stack || e);
+      }
+    });
+    process.stdin.on('end', () => { try { core.endTerminal(); } catch (e) {} });
+    process.on('SIGWINCH', () => {
+      try { core.resizeTerminal(process.stdout.columns, process.stdout.rows); } catch (e) {}
+    });
+    ttyStarted = true;
+  }
+  const cleanupTty = () => {
+    if (!ttyStarted) return;
+    try { process.stdin.setRawMode(false); } catch (e) {}
+    try { process.stdin.pause(); } catch (e) {}
+  };
+  core.run().then(
+    (code) => { cleanupTty(); process.exitCode = code; },
+    (e) => { cleanupTty(); console.error(e && e.stack || e); process.exit(1); }
   );
 }
 
