@@ -159,6 +159,47 @@ def run_ctrlc(native, node, host, wasm, name, cmd):
     return ok
 
 
+def run_ctrlc_bg(native, node, host, wasm, name):
+    # A background job started with & must be in its own process group and
+    # survive Ctrl-C; the shell and the job finish normally afterwards.
+    pre = "sleep 2 & echo started\n"
+    post = "echo alive\nwait\necho done\nexit 7\n"
+    def one(argv, extra_env):
+        env = os.environ.copy()
+        env.pop("PWD", None)
+        env.update(extra_env)
+        p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, env=env, start_new_session=True)
+        try:
+            p.stdin.write(pre.encode())
+            p.stdin.flush()
+            time.sleep(0.5)
+            os.killpg(p.pid, signal.SIGINT)
+            time.sleep(0.3)
+            p.stdin.write(post.encode())
+            p.stdin.flush()
+        except BrokenPipeError:
+            pass
+        try:
+            out, err = p.communicate(timeout=8)
+            return p.returncode, out, err, False
+        except subprocess.TimeoutExpired:
+            p.kill()
+            out, err = p.communicate()
+            return p.returncode, out, err, True
+    rn, on, en, timedn = one([native, "sh", "-i"], {})
+    rw, ow, ew, timedw = one([node, host, wasm, "sh", "-i"],
+                              {"WASMGEN_INTERACTIVE": "1"})
+    ok = (rn == rw == 7 and on == ow == b"started\nalive\ndone\n" and
+          not timedn and not timedw)
+    print(("PASS" if ok else "FAIL"), name,
+          f"native_rc={rn} wasm_rc={rw} native_out={on!r} wasm_out={ow!r}")
+    if not ok:
+        print("  native err:", en[-300:])
+        print("  wasm   err:", ew[-300:])
+    return ok
+
+
 def run_one(native, node, host, wasm, name, cmd, opts):
     env = os.environ.copy()
     env.pop("PWD", None)
@@ -235,6 +276,8 @@ def main():
         base_res = list(ex.map(lambda x: run_one(a.native, a.node, a.host, a.wasm, *x), base))
         mysh_res = list(ex.map(lambda x: run_one(a.native, a.node, a.host, a.wasm, *x), mysh))
         ctrlc_res = list(ex.map(lambda x: run_ctrlc(a.native, a.node, a.host, a.wasm, *x), ctrlc))
+        ctrlc_bg_ok = run_ctrlc_bg(a.native, a.node, a.host, a.wasm,
+                                    "ctrl-c: background job survives")
     bad = 0
     for res in base_res:
         if not show(res):
@@ -251,10 +294,12 @@ def main():
         if not ok:
             bad += 1
     print(f"ctrl-c: {ctrlc_ok}/{len(ctrlc_res)} interrupted the foreground job")
+    if not ctrlc_bg_ok:
+        bad += 1
     total = len(base_res) + len(mysh_res)
     good = sum(1 for r in base_res + mysh_res if r[0])
     print(f"busybox sh: {good}/{total} match native (stdout and exit code)")
-    return 1 if good != total or ctrlc_ok != len(ctrlc_res) else 0
+    return 1 if good != total or ctrlc_ok != len(ctrlc_res) or not ctrlc_bg_ok else 0
 
 
 if __name__ == "__main__":

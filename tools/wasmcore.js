@@ -1625,10 +1625,11 @@ function create(host, options) {
         if (c === 1779) {            // vos port.c: getpgrp() via fcntl(0, 1779, 0)
           return proc.pgid || proc.pid;
         }
-        if (c === 1780) {            // vos port.c: setpgid(p, g) via fcntl(0, 1780, (p<<32)|g)
-          const n = Number(arg);
-          const pp = Math.floor(n / 4294967296);
-          const gg = n - pp * 4294967296;
+        if (c === 1780) {            // vos port.c: setpgid(p, g) via fcntl(0, 1780, &int[2]{p,g})
+          const dv = new DataView(memory.buffer);
+          const ptr = Number(arg);
+          const pp = dv.getInt32(ptr, true);
+          const gg = dv.getInt32(ptr + 4, true);
           const target = pp === 0 ? proc : (sched ? sched.procs.get(pp) : null);
           if (!target) { setErrno(3); return -1; }
           target.pgid = gg === 0 ? target.pid : gg;
@@ -2035,7 +2036,16 @@ function create(host, options) {
       while (a) { if (a.parent === root) { child = true; break; } a = a.parent; }
       if (child && (p.pgid || p.pid) === rootPgid) targets.push(p);
     }
-    if (targets.length === 0 && root && root.status !== 'exited') targets.push(root);
+    if (targets.length === 0 && root && root.status !== 'exited') {
+      // No foreground job.  If background jobs exist, Ctrl-C at the prompt
+      // must not touch them nor kill the shell; only signal the root when it
+      // is the only live process.
+      let anyLive = false;
+      for (const p of sc.procs.values()) {
+        if (p !== root && p.status !== 'exited') { anyLive = true; break; }
+      }
+      if (!anyLive) targets.push(root);
+    }
     for (const t of targets) signalProcessFromHost(sc, t, 2);
   }
   function doWaitProc(p, pid, statusPtr, opts) {
