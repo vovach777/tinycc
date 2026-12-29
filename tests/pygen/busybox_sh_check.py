@@ -6,7 +6,7 @@ find -exec, a long pipeline with big data and 200 processes.
 
 Usage: busybox_sh_check.py --native build/busybox.native            --node tools/node --host tinycc/tools/wasmhost.js            --wasm /path/to/busybox.wasm
 """
-import argparse, os, shutil, signal, subprocess, sys, tempfile, time
+import argparse, os, re, shutil, signal, subprocess, sys, tempfile, time
 
 
 def make_fixture(d, wasm):
@@ -55,7 +55,8 @@ CASES = [
     ("read: two lines", 'read a; read b; echo "$a/$b"', {"stdin": "one\ntwo\n"}),
     ("read: /dev/null", "read x; echo rc=$? x=$x"),
     ("sh from pipe", "sh", {"stdin": "cd /\npwd\necho alive\n"}),
-    ("sh -i from pipe", "sh -i", {"stdin": "cd /\npwd\necho alive\n"}),
+    ("sh -i from pipe", "sh -i", {"stdin": "cd /\npwd\necho alive\n",
+                                    "env": {"PS1": ""}}),
     ("sh script", r"printf 'echo script $1\n' > s.sh; sh s.sh arg"),
     ("sh script cd", r"mkdir d; printf 'cd d; pwd\n' > d/s.sh; sh d/s.sh",
      {"env": {"PWD": "/wrong"}}),
@@ -149,10 +150,13 @@ def run_ctrlc(native, node, host, wasm, name, cmd):
     rn, on, en, tn, timedn = one([native, "sh", "-i"], {})
     rw, ow, ew, tw, timedw = one([node, host, wasm, "sh", "-i"],
                                   {"WASMGEN_INTERACTIVE": "1"})
-    # -i prints the prompt (which includes the working directory), so compare
-    # the whole output between native and wasm and require that the shell
-    # survived and read the next command.
-    ok = (rn == rw == 7 and on == ow and b"alive\n" in on and
+    # The wasm shell is built with FEATURE_EDITING (for the interactive
+    # terminal), whose line editor prints the prompt to stdout; the given
+    # native busybox has no line editing and prints it to stderr.  Compare
+    # the command output itself, like run_ctrlc_bg does, and require that the
+    # shell survived and read the next command.
+    words = lambda b: re.findall(rb'alive', b)
+    ok = (rn == rw == 7 and words(on) == words(ow) == [b'alive'] and
           not timedn and not timedw and tn < 3.0 and tw < 3.0)
     print(("PASS" if ok else "FAIL"), name,
           f"native_rc={rn} wasm_rc={rw} native_t={tn:.2f}s wasm_t={tw:.2f}s")

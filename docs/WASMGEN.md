@@ -798,9 +798,16 @@ sh -c` (`trap 'echo caught' INT; sleep 5; echo after` печатает `caught` 
 отсутствуют, поэтому гейт печатает
 `SKIP pty: no pseudo-terminal available in this environment: out of pty devices` и не
 засчитывается как прохождение. Та же дисциплина терминала проверена без pty в vm-гейте
-`wasmcore_vm_check.js` (12 терминальных проверок: приглашение, эхо, backspace, история, Tab,
-Ctrl-C на приглашении, Ctrl-C во время `cat`, Ctrl-D, `stty size`, `stty -a`, `less`, `vi
-:wq`, Ctrl-C для `sh -c` без trap и с trap, сохранность фонового задания).
+`wasmcore_vm_check.js` — 11 строк терминальных проверок (приглашение, эхо, backspace,
+история, Tab, Ctrl-C на приглашении, Ctrl-C во время `cat`, Ctrl-D, `stty size`, `stty -a`,
+`less`, `vi :wq`, Ctrl-C для `sh -c` без trap и с trap, сохранность фонового задания), всего
+22/22 проверок vm-гейта.
+
+В `busybox_sh_check.py` сценарий `sh -i from pipe` запускается с `PS1=""`, а в Ctrl-C
+сравнивается вывод команд (`alive`, `started/alive/done`, `caught/after`), а не приглашение:
+wasm-сборка busybox включает `FEATURE_EDITING` (нужен для pty), и его `lineedit` печатает
+приглашение в stdout, а заданный `build/busybox.native` собран без `FEATURE_EDITING` и
+печатает простое приглашение в stderr. Код возврата и вывод команд при этом совпадают.
 Программы по PATH
 (`tests/pygen/busybox_programs_check.py`): **`7/7`** — `sqlite3` через канал
 (`echo 'select 1;' | sqlite3`), база между запусками, `ffmpeg` ppm→bmp, `tcc -c hello.c`
